@@ -25,7 +25,23 @@ export interface UnifiedVideo {
   publishedAt?: string;                // Date/time published
   playbackAvailability: PlaybackAvailability;
   aspectRatio: '16:9' | '9:16' | '1:1' | '4:5';
-  category?: 'bangladesh' | 'trending' | 'music' | 'gaming' | 'tech' | 'culture' | 'news';
+  category?:
+    | 'bangladesh'
+    | 'trending'
+    | 'music'
+    | 'gaming'
+    | 'tech'
+    | 'culture'
+    | 'news'
+    | 'comedy'
+    | 'sports'
+    | 'science'
+    | 'nature'
+    | 'travel'
+    | 'food'
+    | 'education'
+    | 'entertainment'
+    | (string & {});
   tags?: string[];
   description?: string;
   sourceMetadata?: {

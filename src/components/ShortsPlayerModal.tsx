@@ -2,7 +2,6 @@ import React, { useState, useEffect, useRef, useCallback } from 'react';
 import {
   X,
   ArrowLeft,
-  Heart,
   MoreVertical,
   Volume2,
   VolumeX,
@@ -94,7 +93,7 @@ export const ShortsPlayerModal: React.FC<ShortsPlayerModalProps> = ({
   const [isMuted, setIsMuted] = useState(false);
   const [controlsVisible, setControlsVisible] = useState(true);
   const [playPulseIcon, setPlayPulseIcon] = useState<'play' | 'pause' | null>(null);
-  const [showHeartBurst, setShowHeartBurst] = useState<{ x: number; y: number } | null>(null);
+  const [fireBursts, setFireBursts] = useState<Array<{ id: number; x: number; y: number; tilt: number }>>([]);
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
   // Per-short local interaction state
@@ -137,6 +136,8 @@ export const ShortsPlayerModal: React.FC<ShortsPlayerModalProps> = ({
   const lastTouchHandledAtRef = useRef<number>(0);
   const tapTimerRef = useRef<number | null>(null);
   const lastTapTimeRef = useRef<number>(0);
+  const lastBurstTimeRef = useRef<number>(0);
+  const burstIdRef = useRef<number>(0);
   const hideControlsTimerRef = useRef<number | null>(null);
 
   // Register global edge-swipe / Android back handler
@@ -220,22 +221,20 @@ export const ShortsPlayerModal: React.FC<ShortsPlayerModalProps> = ({
       if (reportedShortRef.current || w < 4) return;
       reportedShortRef.current = true;
       recordWatchedSuppression(activeShort.id, activeShort.youtubeId);
-      if (api.getToken()) {
-        api
-          .recordWatchProgress({
-            videoId: activeShort.id,
-            youtubeId: activeShort.youtubeId,
-            videoType: 'short',
-            source: activeShort.source,
-            title: activeShort.title,
-            thumbnailUrl: activeShort.thumbnailUrl,
-            channelTitle: activeShort.creator.name,
-            watchSeconds: Math.round(w),
-            durationSeconds: Math.round(duration || 30),
-            completed: duration > 0 ? currentTime / duration >= 0.85 : w >= 12,
-          })
-          .catch(() => {});
-      }
+      api
+        .recordWatchProgress({
+          videoId: activeShort.id,
+          youtubeId: activeShort.youtubeId,
+          videoType: 'short',
+          source: activeShort.source,
+          title: activeShort.title,
+          thumbnailUrl: activeShort.thumbnailUrl,
+          channelTitle: activeShort.creator.name,
+          watchSeconds: Math.round(w),
+          durationSeconds: Math.round(duration || 30),
+          completed: duration > 0 ? currentTime / duration >= 0.85 : w >= 12,
+        })
+        .catch(() => {});
     };
     const tick = window.setInterval(() => {
       if (isPlaying) {
@@ -570,18 +569,9 @@ export const ShortsPlayerModal: React.FC<ShortsPlayerModalProps> = ({
   const toggleLike = async (forceLike = false) => {
     if (!currentShort) return;
     if (isYouTube) {
-      if (!api.getToken()) {
-        setActionNotice({
-          text: 'Sign in and connect Google YouTube permission to like on YouTube.',
-          url: currentShort.youtubeId ? `https://youtube.com/shorts/${currentShort.youtubeId}` : undefined,
-        });
-        return;
-      }
       const alreadyLiked = Boolean(currentShort.userInteractions?.isLiked);
       const nextLiked = forceLike ? true : !alreadyLiked;
-      try {
-        await api.rateYouTubeVideo(currentShort.youtubeId || currentShort.id, nextLiked ? 'like' : 'none');
-        setActionNotice(null);
+      const applyOptimisticYouTubeLike = () => {
         setItems((prev) =>
           prev.map((item, idx) =>
             idx === currentIndex
@@ -589,14 +579,38 @@ export const ShortsPlayerModal: React.FC<ShortsPlayerModalProps> = ({
                   ...item,
                   stats: {
                     ...item.stats,
-                    likes: Math.max(0, item.stats.likes + (nextLiked === alreadyLiked ? 0 : nextLiked ? 1 : -1)),
+                    likes: Math.max(
+                      0,
+                      item.stats.likes + (nextLiked === Boolean(item.userInteractions?.isLiked) ? 0 : nextLiked ? 1 : -1)
+                    ),
                   },
                   userInteractions: { ...item.userInteractions, isLiked: nextLiked },
                 }
               : item
           )
         );
+      };
+
+      if (!api.getToken()) {
+        if (forceLike) {
+          applyOptimisticYouTubeLike();
+          return;
+        }
+        setActionNotice({
+          text: 'Sign in and connect Google YouTube permission to like on YouTube.',
+          url: currentShort.youtubeId ? `https://youtube.com/shorts/${currentShort.youtubeId}` : undefined,
+        });
+        return;
+      }
+      try {
+        await api.rateYouTubeVideo(currentShort.youtubeId || currentShort.id, nextLiked ? 'like' : 'none');
+        setActionNotice(null);
+        applyOptimisticYouTubeLike();
       } catch (err: any) {
+        if (forceLike) {
+          applyOptimisticYouTubeLike();
+          return;
+        }
         setActionNotice({
           text: err?.message || 'YouTube OAuth authorization required to like on YouTube.',
           url: currentShort.youtubeId ? `https://youtube.com/shorts/${currentShort.youtubeId}` : undefined,
@@ -699,24 +713,28 @@ export const ShortsPlayerModal: React.FC<ShortsPlayerModalProps> = ({
     }
 
     const now = Date.now();
-    if (now - lastTapTimeRef.current < 250) {
+    const isMultiTapBurst = now - lastTapTimeRef.current < 280 || now - lastBurstTimeRef.current < 380;
+    if (isMultiTapBurst) {
       if (tapTimerRef.current) {
         window.clearTimeout(tapTimerRef.current);
         tapTimerRef.current = null;
       }
       lastTapTimeRef.current = 0;
-      if (!isYouTube) {
-        void toggleLike(true);
+      lastBurstTimeRef.current = now;
+      void toggleLike(true);
 
-        const rect = stageRef.current?.getBoundingClientRect();
-        setShowHeartBurst({
-          x: rect ? clientX - rect.left : 180,
-          y: rect ? clientY - rect.top : 300,
-        });
-        setTimeout(() => setShowHeartBurst(null), 700);
-      } else {
-        void toggleLike(true);
-      }
+      const rect = stageRef.current?.getBoundingClientRect();
+      const burstId = ++burstIdRef.current;
+      const burst = {
+        id: burstId,
+        x: rect ? clientX - rect.left : 180,
+        y: rect ? clientY - rect.top : 300,
+        tilt: ((burstId % 3) - 1) * 12,
+      };
+      setFireBursts((prev) => [...prev.slice(-5), burst]);
+      window.setTimeout(() => {
+        setFireBursts((prev) => prev.filter((item) => item.id !== burstId));
+      }, 750);
       return;
     }
 
@@ -724,7 +742,7 @@ export const ShortsPlayerModal: React.FC<ShortsPlayerModalProps> = ({
     tapTimerRef.current = window.setTimeout(() => {
       tapTimerRef.current = null;
       togglePlayPause();
-    }, 240);
+    }, 260);
   };
 
   // Native non-passive touch handling on the middle interactive capture zone
@@ -1176,15 +1194,28 @@ export const ShortsPlayerModal: React.FC<ShortsPlayerModalProps> = ({
             }
           />
 
-          {/* Double-Tap Heart Burst */}
-          {showHeartBurst && (
+          {/* Double / Multi-Tap MOTHERLAND Fire Emoji Burst */}
+          {fireBursts.map((burst) => (
             <div
-              className="absolute pointer-events-none z-30 -translate-x-1/2 -translate-y-1/2 animate-ping"
-              style={{ left: showHeartBurst.x, top: showHeartBurst.y }}
+              key={burst.id}
+              className="absolute pointer-events-none z-30 select-none"
+              style={{ left: burst.x, top: burst.y, transform: `translate(-50%, -50%) rotate(${burst.tilt}deg)` }}
             >
-              <Heart className="w-20 h-20 text-[#E05858] fill-current drop-shadow-2xl" />
+              <img
+                src="/assets/fire-emojis/reactions/like.png"
+                alt=""
+                aria-hidden="true"
+                className="w-24 h-24 object-contain opacity-60 animate-ping drop-shadow-[0_0_24px_rgba(249,115,22,0.95)]"
+                draggable={false}
+              />
+              <img
+                src="/assets/fire-emojis/reactions/like.png"
+                alt="Fire Like"
+                className="absolute inset-0 m-auto w-20 h-20 object-contain animate-bounce drop-shadow-[0_6px_20px_rgba(249,115,22,0.9)]"
+                draggable={false}
+              />
             </div>
-          )}
+          ))}
 
           {/* Honest Quota / Feed Exhaustion Notice ONLY when genuine */}
           {atFeedBoundary && exhaustedNotice && (
@@ -1451,21 +1482,19 @@ export const ShortsPlayerModal: React.FC<ShortsPlayerModalProps> = ({
               onClick={() => {
                 const next = !savedMap[currentShort.id];
                 setSavedMap((prev) => ({ ...prev, [currentShort.id]: next }));
-                if (api.getToken()) {
-                  api
-                    .toggleSaveVideo({
-                      videoId: currentShort.id,
-                      videoType: 'short',
-                      source: currentShort.source,
-                      youtubeId: currentShort.youtubeId,
-                      title: currentShort.title,
-                      thumbnailUrl: currentShort.thumbnailUrl,
-                      channelTitle: currentShort.creator.name,
-                      channelAvatar: currentShort.creator.avatar,
-                      videoUrl: currentShort.videoUrl,
-                    })
-                    .catch(() => {});
-                }
+                api
+                  .toggleSaveVideo({
+                    videoId: currentShort.id,
+                    videoType: 'short',
+                    source: currentShort.source,
+                    youtubeId: currentShort.youtubeId,
+                    title: currentShort.title,
+                    thumbnailUrl: currentShort.thumbnailUrl,
+                    channelTitle: currentShort.creator.name,
+                    channelAvatar: currentShort.creator.avatar,
+                    videoUrl: currentShort.videoUrl,
+                  })
+                  .catch(() => {});
               }}
               className={`w-11 h-11 rounded-2xl backdrop-blur-md flex items-center justify-center active:scale-90 transition-all ${
                 isSaved

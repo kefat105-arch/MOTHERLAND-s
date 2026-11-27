@@ -127,6 +127,7 @@ import {
 import {
   filterUnsuppressed,
   recordShownFeedIds,
+  rotateSessionSeed,
   WATCH_SUPPRESSED_EVENT,
 } from '../services/watchSuppression';
 import type { CreatorProfileTarget } from './CreatorProfileModal';
@@ -157,14 +158,46 @@ interface VideoSectionProps {
   refreshSignal?: number;
 }
 
+function interleaveMixedVideos(ytItems: LongVideo[], localItems: LongVideo[]): LongVideo[] {
+  const result: LongVideo[] = [];
+  const seen = new Set<string>();
+  let yi = 0;
+  let li = 0;
+  while (yi < ytItems.length || li < localItems.length) {
+    for (let k = 0; k < 2 && yi < ytItems.length; k++) {
+      const item = ytItems[yi++];
+      const key = item.youtubeId || item.id;
+      if (key && !seen.has(key)) {
+        seen.add(key);
+        result.push(item);
+      }
+    }
+    if (li < localItems.length) {
+      const item = localItems[li++];
+      const key = item.youtubeId || item.id;
+      if (key && !seen.has(key)) {
+        seen.add(key);
+        result.push(item);
+      }
+    }
+  }
+  return result;
+}
+
 const CATEGORIES = [
-  { id: 'all', label: 'All' },
+  { id: 'all', label: 'All Mix' },
   { id: 'trending', label: 'Trending' },
   { id: 'bangla', label: 'Bangla' },
   { id: 'music', label: 'Music' },
+  { id: 'comedy', label: 'Comedy' },
+  { id: 'sports', label: 'Sports' },
   { id: 'tech', label: 'Tech' },
-  { id: 'gaming', label: 'Gaming' },
+  { id: 'science', label: 'Science' },
   { id: 'nature', label: '4K Nature' },
+  { id: 'food', label: 'Food' },
+  { id: 'travel', label: 'Travel' },
+  { id: 'gaming', label: 'Gaming' },
+  { id: 'news', label: 'News' },
 ];
 
 export const VideoSection: React.FC<VideoSectionProps> = ({
@@ -358,21 +391,17 @@ export const VideoSection: React.FC<VideoSectionProps> = ({
 
   const refreshRecommendationsOnly = useCallback(async () => {
     setIsRefreshingFeed(true);
+    rotateSessionSeed();
     try {
       const [localLong, ytLong, ytShorts] = await Promise.all([
         api.getLongVideos(false).catch(() => ({ videos: initialLongVideos })),
         api.getYouTubeFeed({ type: 'long', category: selectedCategory, page: 1, pageSize: 16 }).catch(() => ({ items: [] })),
         api.getYouTubeFeed({ type: 'shorts', category: 'shorts', page: 1, pageSize: 12 }).catch(() => ({ items: [] })),
       ]);
-      const merged: LongVideo[] = [...(localLong.videos || [])];
-      const seen = new Set(merged.map((v) => v.youtubeId || v.id));
-      for (const item of ytLong.items || []) {
-        const key = item.youtubeId || item.id;
-        if (!seen.has(key)) {
-          merged.push(item);
-          seen.add(key);
-        }
-      }
+      const merged =
+        selectedCategory === 'all'
+          ? interleaveMixedVideos(ytLong.items || [], localLong.videos || [])
+          : interleaveMixedVideos(ytLong.items || [], []);
       if (merged.length > 0) {
         const cleaned = filterUnsuppressed(merged);
         if (watchingVideo && !cleaned.some((v) => v.id === watchingVideo.id || (watchingVideo.youtubeId && v.youtubeId === watchingVideo.youtubeId))) {
@@ -454,14 +483,7 @@ export const VideoSection: React.FC<VideoSectionProps> = ({
         });
         if (mounted) {
           if (longRes.items && longRes.items.length > 0) {
-            const combined = [...initialLongVideos];
-            const seen = new Set(combined.map((v) => v.youtubeId || v.id));
-            for (const yt of longRes.items) {
-              if (!seen.has(yt.youtubeId || yt.id)) {
-                combined.push(yt);
-                seen.add(yt.youtubeId || yt.id);
-              }
-            }
+            const combined = interleaveMixedVideos(longRes.items, initialLongVideos);
             const filteredLong = filterUnsuppressed(combined);
             setLongVideosList(filteredLong);
             recordShownFeedIds('video', filteredLong.map((v) => v.youtubeId || v.id));
@@ -624,7 +646,7 @@ export const VideoSection: React.FC<VideoSectionProps> = ({
 
       if (feedRes.items && feedRes.items.length > 0) {
         const filteredCat = filterUnsuppressed(
-          cat.id === 'all' ? [...initialLongVideos, ...feedRes.items] : feedRes.items
+          cat.id === 'all' ? interleaveMixedVideos(feedRes.items, initialLongVideos) : feedRes.items
         );
         setLongVideosList(filteredCat);
         recordShownFeedIds('video', filteredCat.map((v) => v.youtubeId || v.id));
@@ -1198,22 +1220,20 @@ export const VideoSection: React.FC<VideoSectionProps> = ({
                 onClick={() => {
                   const next = !isSaved;
                   setSavedMap((m) => ({ ...m, [watchingVideo.id]: next }));
-                  if (api.getToken()) {
-                    api
-                      .toggleSaveVideo({
-                        videoId: watchingVideo.id,
-                        videoType: 'long',
-                        source: watchingVideo.source,
-                        youtubeId: watchingVideo.youtubeId,
-                        title: watchingVideo.title,
-                        thumbnailUrl: watchingVideo.thumbnailUrl,
-                        channelTitle: watchingVideo.channel.title,
-                        channelAvatar: watchingVideo.channel.avatar,
-                        duration: watchingVideo.duration,
-                        videoUrl: watchingVideo.videoUrl,
-                      })
-                      .catch(() => {});
-                  }
+                  api
+                    .toggleSaveVideo({
+                      videoId: watchingVideo.id,
+                      videoType: 'long',
+                      source: watchingVideo.source,
+                      youtubeId: watchingVideo.youtubeId,
+                      title: watchingVideo.title,
+                      thumbnailUrl: watchingVideo.thumbnailUrl,
+                      channelTitle: watchingVideo.channel.title,
+                      channelAvatar: watchingVideo.channel.avatar,
+                      duration: watchingVideo.duration,
+                      videoUrl: watchingVideo.videoUrl,
+                    })
+                    .catch(() => {});
                 }}
                 className={`min-h-[40px] px-4 rounded-xl text-xs font-bold flex items-center gap-1.5 flex-shrink-0 ${
                   isSaved ? FIRE_ACTION_BOX_ACTIVE_CLASS : FIRE_ACTION_BOX_CLASS
@@ -1464,22 +1484,20 @@ export const VideoSection: React.FC<VideoSectionProps> = ({
                 onClick={() => {
                   const next = !isSaved;
                   setSavedMap((m) => ({ ...m, [watchingVideo.id]: next }));
-                  if (api.getToken()) {
-                    api
-                      .toggleSaveVideo({
-                        videoId: watchingVideo.id,
-                        videoType: 'long',
-                        source: watchingVideo.source,
-                        youtubeId: watchingVideo.youtubeId,
-                        title: watchingVideo.title,
-                        thumbnailUrl: watchingVideo.thumbnailUrl,
-                        channelTitle: watchingVideo.channel.title,
-                        channelAvatar: watchingVideo.channel.avatar,
-                        duration: watchingVideo.duration,
-                        videoUrl: watchingVideo.videoUrl,
-                      })
-                      .catch(() => {});
-                  }
+                  api
+                    .toggleSaveVideo({
+                      videoId: watchingVideo.id,
+                      videoType: 'long',
+                      source: watchingVideo.source,
+                      youtubeId: watchingVideo.youtubeId,
+                      title: watchingVideo.title,
+                      thumbnailUrl: watchingVideo.thumbnailUrl,
+                      channelTitle: watchingVideo.channel.title,
+                      channelAvatar: watchingVideo.channel.avatar,
+                      duration: watchingVideo.duration,
+                      videoUrl: watchingVideo.videoUrl,
+                    })
+                    .catch(() => {});
                 }}
                 className={`min-h-[40px] px-4 rounded-xl text-xs font-bold flex items-center gap-1.5 flex-shrink-0 ${
                   isSaved ? FIRE_ACTION_BOX_ACTIVE_CLASS : FIRE_ACTION_BOX_CLASS

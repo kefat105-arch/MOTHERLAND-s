@@ -75,9 +75,14 @@ export function buildMediaObjectKey(params: {
   visibility: 'public' | 'private';
   ownerId: string;
   safeFilename: string;
+  category?: string;
 }): string {
   const cleanOwner = params.ownerId.replace(/[^a-zA-Z0-9_-]/g, '_') || 'user';
   const cleanFile = params.safeFilename.replace(/[^a-zA-Z0-9._-]/g, '_');
+  if (params.category && params.category.trim()) {
+    const cleanCat = params.category.trim().replace(/[^a-zA-Z0-9_-]/g, '_') || 'general';
+    return `media/${params.visibility}/${cleanCat}/${cleanOwner}/${cleanFile}`;
+  }
   return `media/${params.visibility}/${cleanOwner}/${cleanFile}`;
 }
 

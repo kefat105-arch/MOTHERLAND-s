@@ -31,6 +31,7 @@ import {
   filterUnsuppressed,
   recordWatchedSuppression,
   recordShownFeedIds,
+  rotateSessionSeed,
   WATCH_SUPPRESSED_EVENT,
 } from '../../services/watchSuppression';
 import { FireLikeIcon, FireDislikeIcon, TalkIcon, BoostIcon } from '../fire/MotherlandIcons';
@@ -89,8 +90,14 @@ export const YouTubeShortsFeed: React.FC<YouTubeShortsFeedProps> = ({
   const touchEndX = useRef<number>(0);
   const isSwipingRef = useRef<boolean>(false);
   const containerRef = useRef<HTMLDivElement>(null);
+  const stageRef = useRef<HTMLDivElement>(null);
   const seenIdsRef = useRef<Set<string>>(new Set());
   const shortsAbortRef = useRef<AbortController | null>(null);
+  const [fireBursts, setFireBursts] = useState<Array<{ id: number; x: number; y: number; tilt: number }>>([]);
+  const tapTimerRef = useRef<number | null>(null);
+  const lastTapTimeRef = useRef<number>(0);
+  const lastBurstTimeRef = useRef<number>(0);
+  const burstIdRef = useRef<number>(0);
 
   // 2-Slot Pooled YouTube IFrames for instant zero-black-screen swipe transitions
   const [ytFrameReady, setYtFrameReady] = useState(false);
@@ -207,6 +214,9 @@ export const YouTubeShortsFeed: React.FC<YouTubeShortsFeedProps> = ({
     // Only run full reset on initial mount or when list is empty; never destroy active playing Short on background refreshSignal
     if (refreshSignal > 0 && shortsLengthRef.current > 0) {
       return;
+    }
+    if (refreshSignal > 0) {
+      rotateSessionSeed();
     }
     seenIdsRef.current.clear();
     loadInitialShorts();
@@ -560,16 +570,58 @@ export const YouTubeShortsFeed: React.FC<YouTubeShortsFeedProps> = ({
     }
   };
 
-  const toggleLike = (id: string) => {
+  const toggleLike = (id: string, forceLike = false) => {
     const isLiked = !!likedMap[id];
-    setLikedMap((prev) => ({ ...prev, [id]: !isLiked }));
+    if (forceLike && isLiked) {
+      if (dislikedMap[id]) {
+        setDislikedMap((prev) => ({ ...prev, [id]: false }));
+      }
+      return;
+    }
+    const nextLiked = forceLike ? true : !isLiked;
+    setLikedMap((prev) => ({ ...prev, [id]: nextLiked }));
     setLikeCountMap((prev) => ({
       ...prev,
-      [id]: Math.max(0, (prev[id] ?? 0) + (isLiked ? -1 : 1)),
+      [id]: Math.max(0, (prev[id] ?? 0) + (nextLiked ? 1 : -1)),
     }));
-    if (dislikedMap[id]) {
+    if (nextLiked && dislikedMap[id]) {
       setDislikedMap((prev) => ({ ...prev, [id]: false }));
     }
+  };
+
+  const handleStageTap = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (!activeShort) return;
+    const now = Date.now();
+    const isMultiTapBurst = now - lastTapTimeRef.current < 280 || now - lastBurstTimeRef.current < 380;
+    if (isMultiTapBurst) {
+      if (tapTimerRef.current) {
+        window.clearTimeout(tapTimerRef.current);
+        tapTimerRef.current = null;
+      }
+      lastTapTimeRef.current = 0;
+      lastBurstTimeRef.current = now;
+      toggleLike(activeShort.videoId, true);
+
+      const rect = stageRef.current?.getBoundingClientRect();
+      const burstId = ++burstIdRef.current;
+      const burst = {
+        id: burstId,
+        x: rect ? e.clientX - rect.left : 180,
+        y: rect ? e.clientY - rect.top : 300,
+        tilt: ((burstId % 3) - 1) * 12,
+      };
+      setFireBursts((prev) => [...prev.slice(-5), burst]);
+      window.setTimeout(() => {
+        setFireBursts((prev) => prev.filter((item) => item.id !== burstId));
+      }, 750);
+      return;
+    }
+
+    lastTapTimeRef.current = now;
+    tapTimerRef.current = window.setTimeout(() => {
+      tapTimerRef.current = null;
+      setIsPlaying((p) => !p);
+    }, 260);
   };
 
   const toggleDislike = (id: string) => {
@@ -661,7 +713,10 @@ export const YouTubeShortsFeed: React.FC<YouTubeShortsFeedProps> = ({
       style={{ touchAction: 'pan-y' }}
     >
       {/* 2-Slot Pre-Warmed Short Video Player Stage (Instant Swipe · Zero Black-Screen) */}
-      <div className="absolute inset-0 w-full h-full bg-black z-0 flex items-center justify-center overflow-hidden">
+      <div
+        ref={stageRef}
+        className="absolute inset-0 w-full h-full bg-black z-0 flex items-center justify-center overflow-hidden"
+      >
         {([0, 1] as const).map((slot) => {
           const isActive = slot === activeYtSlot;
           const slotShort = isActive ? activeShort : nextShortForPreload;
@@ -715,9 +770,9 @@ export const YouTubeShortsFeed: React.FC<YouTubeShortsFeedProps> = ({
           />
         )}
 
-        {/* Click-to-Play/Pause Overlay + Branded Paused/Buffering Original Logo Overlay */}
+        {/* Click-to-Play/Pause + Multi-Tap Fire Emoji Overlay */}
         <div
-          onClick={() => setIsPlaying((p) => !p)}
+          onClick={handleStageTap}
           className="absolute inset-0 z-10 cursor-pointer flex items-center justify-center bg-transparent"
         >
           <VideoBrandOverlay
@@ -725,6 +780,29 @@ export const YouTubeShortsFeed: React.FC<YouTubeShortsFeedProps> = ({
             visible={!isPlaying || (isPlaying && ytBuffering && !ytFrameReady)}
           />
         </div>
+
+        {/* Double / Multi-Tap MOTHERLAND Fire Emoji Burst */}
+        {fireBursts.map((burst) => (
+          <div
+            key={burst.id}
+            className="absolute pointer-events-none z-30 select-none"
+            style={{ left: burst.x, top: burst.y, transform: `translate(-50%, -50%) rotate(${burst.tilt}deg)` }}
+          >
+            <img
+              src="/assets/fire-emojis/reactions/like.png"
+              alt=""
+              aria-hidden="true"
+              className="w-24 h-24 object-contain opacity-60 animate-ping drop-shadow-[0_0_24px_rgba(249,115,22,0.95)]"
+              draggable={false}
+            />
+            <img
+              src="/assets/fire-emojis/reactions/like.png"
+              alt="Fire Like"
+              className="absolute inset-0 m-auto w-20 h-20 object-contain animate-bounce drop-shadow-[0_6px_20px_rgba(249,115,22,0.9)]"
+              draggable={false}
+            />
+          </div>
+        ))}
       </div>
 
       {/* Top Overlay: Category / Volume / Counter */}

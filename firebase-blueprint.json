@@ -1,0 +1,304 @@
+{
+  "entities": {
+    "PublicUserProfile": {
+      "title": "PublicUserProfile",
+      "description": "Publicly visible MOTHERLAND social profile synced to Firebase without PII.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the user",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]{1,128}$"
+        },
+        "motherlandUserId": {
+          "type": "string",
+          "description": "Corresponding MOTHERLAND PostgreSQL user ID",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]{1,128}$"
+        },
+        "username": {
+          "type": "string",
+          "description": "Public MOTHERLAND handle",
+          "minLength": 2,
+          "maxLength": 40,
+          "pattern": "^[a-zA-Z0-9_.]{2,40}$"
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Public display name",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "avatar": {
+          "type": "string",
+          "description": "Profile avatar URL",
+          "maxLength": 512
+        },
+        "bio": {
+          "type": "string",
+          "description": "Short user bio",
+          "maxLength": 300
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last profile sync"
+        }
+      },
+      "required": [
+        "uid",
+        "motherlandUserId",
+        "username",
+        "displayName",
+        "updatedAt"
+      ]
+    },
+    "PrivateUserAccount": {
+      "title": "PrivateUserAccount",
+      "description": "Owner-only PII and Firebase account link metadata.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth UID",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]{1,128}$"
+        },
+        "motherlandUserId": {
+          "type": "string",
+          "description": "Corresponding MOTHERLAND PostgreSQL user ID",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]{1,128}$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "description": "Verified Google account email",
+          "minLength": 3,
+          "maxLength": 160
+        },
+        "provider": {
+          "type": "string",
+          "enum": ["google"],
+          "description": "Authentication provider"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of link creation"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last account sync"
+        }
+      },
+      "required": [
+        "uid",
+        "motherlandUserId",
+        "email",
+        "provider",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "SocialPost": {
+      "title": "SocialPost",
+      "description": "MOTHERLAND social post mirrored to Cloud Firestore.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]{1,128}$"
+        },
+        "motherlandPostId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]{1,128}$"
+        },
+        "authorUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]{1,128}$"
+        },
+        "authorName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "authorUsername": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 40
+        },
+        "authorAvatar": {
+          "type": "string",
+          "maxLength": 512
+        },
+        "content": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2000
+        },
+        "mediaType": {
+          "type": "string",
+          "enum": ["none", "image", "video"]
+        },
+        "mediaUrl": {
+          "type": "string",
+          "maxLength": 512
+        },
+        "audience": {
+          "type": "string",
+          "enum": ["public", "only_me"]
+        },
+        "likesCount": {
+          "type": "integer",
+          "description": "Total likes synchronized atomically with likes subcollection"
+        },
+        "commentsCount": {
+          "type": "integer",
+          "description": "Total comments synchronized atomically with comments subcollection"
+        },
+        "lastCommentId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]{1,128}$",
+          "description": "Most recent comment ID used to enforce atomic batch creation"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "motherlandPostId",
+        "authorUid",
+        "authorName",
+        "authorUsername",
+        "content",
+        "mediaType",
+        "audience",
+        "likesCount",
+        "commentsCount",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "PostLike": {
+      "title": "PostLike",
+      "description": "Individual user like record under a SocialPost.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]{1,128}$"
+        },
+        "postId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]{1,128}$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["userId", "postId", "createdAt"]
+    },
+    "PostComment": {
+      "title": "PostComment",
+      "description": "Comment under a SocialPost in Firestore.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]{1,128}$"
+        },
+        "postId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]{1,128}$"
+        },
+        "postAuthorUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]{1,128}$"
+        },
+        "postAudience": {
+          "type": "string",
+          "enum": ["public", "only_me"]
+        },
+        "authorUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]{1,128}$"
+        },
+        "authorName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "authorAvatar": {
+          "type": "string",
+          "maxLength": 512
+        },
+        "text": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1000
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "postId", "postAuthorUid", "postAudience", "authorUid", "authorName", "text", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/public_profiles/{userId}": {
+      "schema": { "$ref": "#/entities/PublicUserProfile" },
+      "description": "Public social profiles without PII"
+    },
+    "/users/{userId}/private/account": {
+      "schema": { "$ref": "#/entities/PrivateUserAccount" },
+      "description": "Owner-only PII and MOTHERLAND account link metadata"
+    },
+    "/social_posts/{postId}": {
+      "schema": { "$ref": "#/entities/SocialPost" },
+      "description": "Social posts mirrored between MOTHERLAND PostgreSQL and Firestore"
+    },
+    "/social_posts/{postId}/likes/{userId}": {
+      "schema": { "$ref": "#/entities/PostLike" },
+      "description": "Per-user like markers for social posts"
+    },
+    "/social_posts/{postId}/comments/{commentId}": {
+      "schema": { "$ref": "#/entities/PostComment" },
+      "description": "Comments on social posts"
+    }
+  }
+}

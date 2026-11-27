@@ -179,23 +179,21 @@ export const PersistentWatchPlayer: React.FC<PersistentWatchPlayerProps> = ({
       if (!force && watched - lastReportedSecRef.current < 5) return;
       lastReportedSecRef.current = watched;
       recordWatchedSuppression(video.id, video.youtubeId);
-      if (api.getToken()) {
-        api
-          .recordWatchProgress({
-            videoId: video.id,
-            youtubeId: video.youtubeId,
-            videoType: 'long',
-            source: video.source,
-            title: video.title,
-            thumbnailUrl: video.thumbnailUrl,
-            channelTitle: video.channel.title,
-            duration: video.duration,
-            watchSeconds: Math.round(Math.max(watched, pos)),
-            durationSeconds: Math.round(dur),
-            completed: ratio >= 0.9,
-          })
-          .catch(() => {});
-      }
+      api
+        .recordWatchProgress({
+          videoId: video.id,
+          youtubeId: video.youtubeId,
+          videoType: 'long',
+          source: video.source,
+          title: video.title,
+          thumbnailUrl: video.thumbnailUrl,
+          channelTitle: video.channel.title,
+          duration: video.duration,
+          watchSeconds: Math.round(Math.max(watched, pos)),
+          durationSeconds: Math.round(dur),
+          completed: ratio >= 0.9,
+        })
+        .catch(() => {});
     };
 
     const tick = window.setInterval(() => {

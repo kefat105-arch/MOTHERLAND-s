@@ -176,22 +176,20 @@ export const PostCard: React.FC<PostCardProps> = ({
         if (inlineWatchedSecRef.current >= 5) {
           inlineSuppressedRef.current = true;
           recordWatchedSuppression(post.id, ytId);
-          if (api.getToken()) {
-            api
-              .recordWatchProgress({
-                videoId: post.id,
-                youtubeId: ytId,
-                videoType: 'long',
-                source: 'youtube',
-                title: post.content || 'YouTube Video',
-                thumbnailUrl: post.thumbnailUrl,
-                channelTitle: post.author.displayName,
-                watchSeconds: inlineWatchedSecRef.current,
-                durationSeconds: 60,
-                completed: false,
-              })
-              .catch(() => {});
-          }
+          api
+            .recordWatchProgress({
+              videoId: post.id,
+              youtubeId: ytId,
+              videoType: 'long',
+              source: 'youtube',
+              title: post.content || 'YouTube Video',
+              thumbnailUrl: post.thumbnailUrl,
+              channelTitle: post.author.displayName,
+              watchSeconds: inlineWatchedSecRef.current,
+              durationSeconds: 60,
+              completed: false,
+            })
+            .catch(() => {});
         }
       }
     }, 1000);
@@ -215,21 +213,19 @@ export const PostCard: React.FC<PostCardProps> = ({
         if (inlineWatchedSecRef.current >= 5 || (dur > 0 && pos / dur >= 0.25)) {
           inlineSuppressedRef.current = true;
           recordWatchedSuppression(post.id);
-          if (api.getToken()) {
-            api
-              .recordWatchProgress({
-                videoId: post.id,
-                videoType: 'long',
-                source: 'motherland',
-                title: post.content || 'MOTHERLAND Video',
-                thumbnailUrl: post.thumbnailUrl,
-                channelTitle: post.author.displayName,
-                watchSeconds: Math.round(Math.max(inlineWatchedSecRef.current, pos)),
-                durationSeconds: Math.round(dur),
-                completed: dur > 0 ? pos / dur >= 0.85 : false,
-              })
-              .catch(() => {});
-          }
+          api
+            .recordWatchProgress({
+              videoId: post.id,
+              videoType: 'long',
+              source: 'motherland',
+              title: post.content || 'MOTHERLAND Video',
+              thumbnailUrl: post.thumbnailUrl,
+              channelTitle: post.author.displayName,
+              watchSeconds: Math.round(Math.max(inlineWatchedSecRef.current, pos)),
+              durationSeconds: Math.round(dur),
+              completed: dur > 0 ? pos / dur >= 0.85 : false,
+            })
+            .catch(() => {});
         }
       }
     }, 1000);

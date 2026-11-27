@@ -103,6 +103,7 @@ export interface UserProfile {
   pendingRequestId?: string;
   mutualFriendsCount?: number;
   isOnline?: boolean;
+  isFollowing?: boolean;
 }
 
 

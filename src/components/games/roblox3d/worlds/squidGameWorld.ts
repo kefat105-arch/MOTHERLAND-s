@@ -736,8 +736,8 @@ export function createSquidGameWorld(
     _forward.set(Math.sin(yaw), 0, Math.cos(yaw)).normalize();
     _right.set(-Math.cos(yaw), 0, Math.sin(yaw)).normalize();
 
-    // Natural deliberate Roblox stride speed (not frantic!)
-    const moveSpeed = input.sprint ? 9.4 : 6.4;
+    // Crisp authentic Roblox run speed
+    const moveSpeed = input.sprint ? 15.8 : 12.4;
     const isMovementDisabled = currentStageId === 's1_tug_of_war' || currentStageId === 's1_dalgona';
 
     let targetVx = 0;
@@ -747,8 +747,8 @@ export function createSquidGameWorld(
       targetVz = (_forward.z * -input.moveZ + _right.z * input.moveX) * moveSpeed;
     }
 
-    vx = THREE.MathUtils.damp(vx, targetVx, 9.5, dt);
-    vz = THREE.MathUtils.damp(vz, targetVz, 9.5, dt);
+    vx = THREE.MathUtils.damp(vx, targetVx, 16, dt);
+    vz = THREE.MathUtils.damp(vz, targetVz, 16, dt);
 
     if (input.jumpPressed && grounded && !isMovementDisabled) {
       vy = 11.4;

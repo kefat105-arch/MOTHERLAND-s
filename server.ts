@@ -39,8 +39,21 @@ import {
   computeSha256,
   ensureDirExists,
   inferMimeFromFilename,
+  normalizeMediaCategory,
   resolvePersistencePaths,
+  resolveUploadedMediaPath,
 } from './src/server/persistence.ts';
+import {
+  readLiveChannelLikes,
+  writeLiveChannelLikes,
+  readLiveChannelComments,
+  writeLiveChannelComments,
+  type LiveChannelComment,
+} from './src/server/liveTvStore.ts';
+import {
+  loadCustomGamesStore,
+  saveCustomGamesStore,
+} from './src/server/customGamesStore.ts';
 import {
   isS3Configured,
   getS3Config,
@@ -60,6 +73,10 @@ import {
   LiveSpyEngine,
 } from './src/server/liveSpyEngine.ts';
 import { RobloxWorldServerEngine } from './src/server/robloxWorldServer.ts';
+import { REFERENCE_GAMES_CATALOG } from './src/shared/gameCenterCatalog.ts';
+import { gameCenterStore } from './src/server/gameCenterStore.ts';
+import { GameCenterEngine } from './src/server/gameCenterEngine.ts';
+import { VoiceRoomEngine } from './src/server/voiceRoomEngine.ts';
 import {
   GLOBAL_VIDEO_CATEGORIES,
   YOUTUBE_CHART_CATEGORY_IDS,
@@ -95,7 +112,31 @@ const ah =
 
 const app = express();
 app.set('trust proxy', 1);
-const PORT = Number(process.env.PORT) || 3000;
+
+function resolveServerPort(): number {
+  for (let i = 0; i < process.argv.length; i++) {
+    const arg = process.argv[i];
+    if (arg === '--port' && process.argv[i + 1]) {
+      const p = Number(process.argv[i + 1]);
+      if (Number.isFinite(p) && p > 0) return p;
+    } else if (arg.startsWith('--port=')) {
+      const p = Number(arg.slice(7));
+      if (Number.isFinite(p) && p > 0) return p;
+    }
+  }
+  const envPort = Number(process.env.PORT);
+  const nginxPort = Number(process.env.NGINX_PORT);
+  const defaultPort = Number(process.env.DEFAULT_APP_PORT) || 3000;
+  if (Number.isFinite(envPort) && envPort > 0) {
+    if (Number.isFinite(nginxPort) && nginxPort > 0 && envPort === nginxPort) {
+      return defaultPort;
+    }
+    return envPort;
+  }
+  return defaultPort;
+}
+
+const PORT = resolveServerPort();
 
 const AUTH_COOKIE_NAME = 'ml_session';
 const REFRESH_COOKIE_NAME = 'ml_refresh';
@@ -272,6 +313,14 @@ const liveSpyEngine = new LiveSpyEngine((uid, event, payload) => {
 });
 
 const robloxWorldServer = new RobloxWorldServerEngine((uid, event, payload) => {
+  sendWsToUser(uid, event, payload);
+});
+
+const gameCenterEngine = new GameCenterEngine((uid, event, payload) => {
+  sendWsToUser(uid, event, payload);
+});
+
+const voiceRoomEngine = new VoiceRoomEngine((uid, event, payload) => {
   sendWsToUser(uid, event, payload);
 });
 
@@ -1443,7 +1492,11 @@ app.get('/api/youtube/search', async (req: Request, res: Response) => {
 app.get('/api/youtube/feed', async (req: Request, res: Response) => {
   const currentUserId = (req as any).userId as string | undefined;
   const type = (req.query.type as string) || 'long'; // 'long' or 'shorts'
-  const category = (req.query.category as string) || 'all';
+  const rawCategory = ((req.query.category as string) || 'all').toLowerCase();
+  const category =
+    rawCategory === 'home' || rawCategory === 'explore' || rawCategory === 'for_you' || rawCategory === 'mixed'
+      ? 'all'
+      : rawCategory;
   const rawToken = (req.query.pageToken as string) || '';
   const page = Math.max(1, parseInt((req.query.page as string) || '1', 10));
   const pageSize = Math.min(parseInt((req.query.pageSize as string) || '12', 10), 25);
@@ -1526,7 +1579,8 @@ app.get('/api/youtube/feed', async (req: Request, res: Response) => {
       items.push(enrichedItem);
     };
 
-    while (items.length < targetPoolSize && attempts < maxAttempts) {
+    const countDistinctFeedCats = () => new Set(items.map((it) => String(it.categoryId || 'knowledge_facts'))).size;
+    while ((items.length < targetPoolSize || (shouldMixGlobalCategories && countDistinctFeedCats() < 4)) && attempts < maxAttempts) {
       attempts++;
       const prevCount = items.length;
       const step = cursor.stepsDone || 0;
@@ -3552,8 +3606,8 @@ async function handleAuthorizedMediaServe(req: Request, res: Response, isHeadOnl
       }
     }
 
-    const diskPath = path.join(UPLOADS_DIR, path.basename(asset.storedFilename));
-    if (fs.existsSync(diskPath)) {
+    const diskPath = resolveUploadedMediaPath(UPLOADS_DIR, asset.storedFilename);
+    if (diskPath) {
       serveLocalFileWithRange(req, res, diskPath, asset.mimeType, isHeadOnly);
       return;
     }
@@ -3562,9 +3616,9 @@ async function handleAuthorizedMediaServe(req: Request, res: Response, isHeadOnl
     return;
   }
 
-  // Fallback ONLY for legacy unindexed local files inside UPLOADS_DIR
-  const legacyDiskPath = path.join(UPLOADS_DIR, safeBasename);
-  if (fs.existsSync(legacyDiskPath) && fs.statSync(legacyDiskPath).isFile()) {
+  // Fallback ONLY for legacy or categorized unindexed local files inside UPLOADS_DIR
+  const legacyDiskPath = resolveUploadedMediaPath(UPLOADS_DIR, safeBasename);
+  if (legacyDiskPath) {
     res.setHeader('Cache-Control', 'public, max-age=604800');
     serveLocalFileWithRange(req, res, legacyDiskPath, inferMimeFromFilename(safeBasename), isHeadOnly);
     return;
@@ -3599,6 +3653,10 @@ app.post('/api/media/upload', ah(async (req: Request, res: Response) => {
 
   const visibility = parseUploadVisibility(req);
   const conversationId = parseUploadConversationId(req);
+  const category = normalizeMediaCategory(
+    req.headers['x-media-category'] || req.body?.category,
+    Boolean(conversationId)
+  );
 
   if (conversationId) {
     const conv = await db.getConversationById(conversationId);
@@ -3624,6 +3682,7 @@ app.post('/api/media/upload', ah(async (req: Request, res: Response) => {
       visibility,
       ownerId: user.id,
       safeFilename,
+      category,
     });
 
     let uploadMeta: { bucket: string; key: string; sizeBytes: number; sha256: string };
@@ -3696,7 +3755,9 @@ app.post('/api/media/upload', ah(async (req: Request, res: Response) => {
     return res.status(400).json({ error: 'No media payload provided.' });
   }
 
-  const filePath = path.join(UPLOADS_DIR, safeFilename);
+  const categoryDir = path.join(UPLOADS_DIR, category);
+  ensureDirExists(categoryDir);
+  const filePath = path.join(categoryDir, safeFilename);
   atomicWriteBufferSync(filePath, fileBuffer);
   const sha256 = computeSha256(fileBuffer);
   const assetRecord = await db.registerMediaAsset({
@@ -3758,9 +3819,13 @@ app.post('/api/media/presign', ah(async (req: Request, res: Response) => {
     }
   }
 
+  const category = normalizeMediaCategory(
+    req.headers['x-media-category'] || req.body?.category,
+    Boolean(conversationId)
+  );
   const ext = resolveMediaExtension(originalName, mimeType);
   const safeFilename = `ml_${Date.now()}_${crypto.randomBytes(6).toString('hex')}${ext}`;
-  const key = buildMediaObjectKey({ visibility, ownerId: user.id, safeFilename });
+  const key = buildMediaObjectKey({ visibility, ownerId: user.id, safeFilename, category });
   const signed = await createSignedUploadUrl({ key, contentType: mimeType, expiresInSeconds: 300 });
 
   res.json({
@@ -3772,6 +3837,7 @@ app.post('/api/media/presign', ah(async (req: Request, res: Response) => {
     storedFilename: safeFilename,
     url: `/uploads/${safeFilename}`,
     visibility,
+    category,
     conversationId,
     expiresInSeconds: signed.expiresInSeconds,
   });
@@ -3784,13 +3850,16 @@ app.post('/api/media/complete', ah(async (req: Request, res: Response) => {
     return res.status(503).json({ error: 'S3_NOT_CONFIGURED' });
   }
 
-  const { key, storedFilename, originalFilename, mimeType, visibility, conversationId } = req.body || {};
+  const { key, storedFilename, originalFilename, mimeType, visibility, conversationId, category } = req.body || {};
   const cleanKey = String(key || '').trim();
   const cleanStored = path.basename(String(storedFilename || '').trim());
   const vis: 'public' | 'private' = visibility === 'private' || conversationId ? 'private' : 'public';
-  const expectedPrefix = `media/${vis}/${user.id.replace(/[^a-zA-Z0-9_-]/g, '_')}/`;
+  const cleanUserId = user.id.replace(/[^a-zA-Z0-9_-]/g, '_');
+  const resolvedCat = normalizeMediaCategory(category, Boolean(conversationId));
+  const legacyPrefix = `media/${vis}/${cleanUserId}/`;
+  const catPrefix = `media/${vis}/${resolvedCat}/${cleanUserId}/`;
 
-  if (!cleanKey || !cleanStored || !cleanKey.startsWith(expectedPrefix)) {
+  if (!cleanKey || !cleanStored || (!cleanKey.startsWith(legacyPrefix) && !cleanKey.startsWith(catPrefix))) {
     return res.status(400).json({ error: 'Invalid storage key or filename ownership.' });
   }
 
@@ -3872,8 +3941,8 @@ app.delete('/api/media/:idOrFilename', ah(async (req: Request, res: Response) =>
       // Ignore S3 cleanup error if object already deleted
     }
   }
-  const diskPath = path.join(UPLOADS_DIR, path.basename(result.asset.storedFilename));
-  if (fs.existsSync(diskPath)) {
+  const diskPath = resolveUploadedMediaPath(UPLOADS_DIR, result.asset.storedFilename);
+  if (diskPath) {
     try {
       fs.unlinkSync(diskPath);
     } catch {
@@ -4286,6 +4355,153 @@ app.post('/api/auth/google', sensitiveAuthRateLimiter, ah(async (req: Request, r
     });
   } catch (err: any) {
     res.status(500).json({ error: err.message || 'Failed to verify Google authentication.' });
+  }
+}));
+
+// Verify Firebase Auth ID Token (Google Sign-In via Firebase Console) and link with MOTHERLAND PostgreSQL session
+app.post('/api/auth/firebase', sensitiveAuthRateLimiter, ah(async (req: Request, res: Response) => {
+  const idToken = String(req.body?.idToken || '').trim();
+  const googleAccessToken = String(req.body?.googleAccessToken || '').trim();
+  if (!idToken || idToken.length < 24) {
+    return res.status(400).json({ error: 'Valid Firebase idToken is required' });
+  }
+
+  let firebaseApiKey = '';
+  try {
+    const cfgPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
+    if (fs.existsSync(cfgPath)) {
+      const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+      firebaseApiKey = String(cfg?.apiKey || '').trim();
+    }
+  } catch {
+    firebaseApiKey = '';
+  }
+
+  if (!firebaseApiKey) {
+    return res.status(500).json({ error: 'Firebase configuration is missing on server.' });
+  }
+
+  try {
+    const verifyRes = await fetch(
+      `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(firebaseApiKey)}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ idToken }),
+      }
+    );
+    if (!verifyRes.ok) {
+      return res.status(401).json({ error: 'Invalid or expired Firebase authentication token' });
+    }
+
+    const lookupData: any = await verifyRes.json();
+    const fbUser = lookupData?.users?.[0];
+    const verifiedEmail = String(fbUser?.email || '').trim().toLowerCase();
+    if (!fbUser?.localId || !verifiedEmail || fbUser?.emailVerified !== true) {
+      return res.status(401).json({ error: 'Firebase account must have a verified Google email address' });
+    }
+
+    let user = await db.findUserByEmailOrUsername(verifiedEmail);
+    const nowIso = new Date().toISOString();
+    if (!user) {
+      const baseHandle =
+        verifiedEmail
+          .split('@')[0]
+          .toLowerCase()
+          .replace(/[^a-z0-9_]/g, '_')
+          .slice(0, 18) || 'creator';
+      let uniqueUsername = baseHandle;
+      let suffix = 1;
+      while (await db.findUserByEmailOrUsername(uniqueUsername)) {
+        uniqueUsername = `${baseHandle.slice(0, 14)}_${suffix++}`;
+      }
+      const { hash, salt, iterations } = hashPassword(crypto.randomBytes(24).toString('hex'));
+      const newId = `usr_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
+      const isFirstUser = (await db.getAllUsers()).length === 0;
+      user = {
+        id: newId,
+        username: uniqueUsername,
+        email: verifiedEmail,
+        passwordHash: hash,
+        passwordSalt: salt,
+        passwordIterations: iterations,
+        authProvider: 'google',
+        displayName: String(fbUser.displayName || uniqueUsername),
+        avatar: String(fbUser.photoUrl || `https://api.dicebear.com/7.x/identicon/svg?seed=${uniqueUsername}`),
+        coverImage: 'https://images.unsplash.com/photo-1618005182384-a83a8bd57fbe?w=1600&auto=format&fit=crop&q=80',
+        bio: 'Verified Firebase & Google member on MOTHERLAND.',
+        joinedDate: 'November 2026',
+        isVerified: true,
+        role: isFirstUser ? 'owner' : 'user',
+        isEmailVerified: true,
+        isPhoneVerified: false,
+        twoFactorEnabled: false,
+        isPrivate: false,
+        privacy: {
+          profileVisibility: 'public',
+          showOnlineStatus: true,
+          allowDirectMessages: 'everyone',
+          showContactInfo: true,
+        },
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+      await db.createUser(user);
+    }
+
+    if (googleAccessToken && googleAccessToken.length >= 16) {
+      try {
+        const chRes = await fetch(
+          'https://www.googleapis.com/youtube/v3/channels?part=snippet,statistics&mine=true',
+          { headers: { Authorization: `Bearer ${googleAccessToken}` } }
+        );
+        if (chRes.ok) {
+          const chData: any = await chRes.json();
+          const chItem = chData?.items?.[0];
+          if (chItem) {
+            await db.setYouTubeOAuth(user.id, {
+              userId: user.id,
+              accessToken: googleAccessToken,
+              expiresAt: Date.now() + 3500 * 1000,
+              scope: 'https://www.googleapis.com/auth/youtube.readonly',
+              channelId: chItem.id,
+              channelTitle: chItem.snippet?.title || user.displayName,
+              channelAvatar:
+                chItem.snippet?.thumbnails?.medium?.url ||
+                chItem.snippet?.thumbnails?.default?.url ||
+                user.avatar,
+              subscriberCount: chItem.statistics?.hiddenSubscriberCount
+                ? 'Hidden'
+                : Number(chItem.statistics?.subscriberCount || 0).toLocaleString(),
+              customUrl: chItem.snippet?.customUrl || '',
+              connectedAt: nowIso,
+              updatedAt: nowIso,
+            });
+          }
+        }
+      } catch {
+        // Optional channel link only
+      }
+    }
+
+    const session = await db.createSession(user.id, req.headers['user-agent'], {
+      ipAddress: req.ip,
+      authMethod: 'google',
+    });
+    setAuthCookie(res, req, session.token);
+    setRefreshCookie(res, req, session.refreshToken);
+    const publicProfile = await db.toPublicProfile(user, user.id, await getOnlineUserIds());
+
+    res.json({
+      token: session.token,
+      refreshToken: session.refreshToken,
+      sessionId: session.id,
+      user: publicProfile,
+      firebaseUid: String(fbUser.localId),
+      message: 'Signed in with Google (Firebase Console) and synced to MOTHERLAND.',
+    });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message || 'Failed to verify Firebase authentication.' });
   }
 }));
 
@@ -5012,7 +5228,7 @@ async function getUnifiedFeedYouTubePosts(
 
   const countDistinctCollectedCats = () => new Set(collectedPosts.map((p) => p.categoryId || 'knowledge_facts')).size;
 
-  while ((collectedPosts.length < targetPoolSize || countDistinctCollectedCats() < 4) && attempts < maxAttempts) {
+  while ((collectedPosts.length < targetPoolSize || countDistinctCollectedCats() < 5) && attempts < maxAttempts) {
     attempts++;
     const prevCount = collectedPosts.length;
     const step = (cursor.stepsDone || 0);
@@ -6914,7 +7130,7 @@ app.get('/api/friends', ah(async (req: Request, res: Response) => {
   }
 
   const [suggestedUsers, pendingRequests, sentRequests] = await Promise.all([
-    db.getSuggestedFriends(user.id),
+    db.getSuggestedFriends(user.id, onlineIds),
     db.getFriendRequests(user.id),
     db.getSentFriendRequests(user.id),
   ]);
@@ -6932,7 +7148,7 @@ app.get('/api/friends', ah(async (req: Request, res: Response) => {
 app.get('/api/friends/suggestions', ah(async (req: Request, res: Response) => {
   const user = requireAuth(req, res);
   if (!user) return;
-  res.json({ suggestions: await db.getSuggestedFriends(user.id) });
+  res.json({ suggestions: await db.getSuggestedFriends(user.id, await getOnlineUserIds()) });
 }));
 
 app.post('/api/friends/request', ah(async (req: Request, res: Response) => {
@@ -7874,51 +8090,8 @@ let liveTvCatalogBuildPromise: Promise<LiveTvChannelItem[]> | null = null;
 const LIVE_TV_CATALOG_TTL_MS = 6 * 60 * 60 * 1000;
 const TARGET_LIVE_TV_CHANNEL_COUNT = 650;
 
-// Persistent social state (Likes + Comments per live TV channel)
-const LIVE_SOCIAL_FILE = path.join(process.cwd(), 'data', 'motherland_live_social.json');
-interface LiveChannelComment {
-  id: string;
-  channelId: string;
-  userId: string;
-  authorName: string;
-  authorAvatar?: string;
-  text: string;
-  createdAt: string;
-}
-interface LiveSocialStore {
-  likesByChannel: Record<string, string[]>;
-  commentsByChannel: Record<string, LiveChannelComment[]>;
-}
-let liveSocialStoreCache: LiveSocialStore | null = null;
-
-function readLiveSocialStore(): LiveSocialStore {
-  if (liveSocialStoreCache) return liveSocialStoreCache;
-  try {
-    if (fs.existsSync(LIVE_SOCIAL_FILE)) {
-      const parsed = JSON.parse(fs.readFileSync(LIVE_SOCIAL_FILE, 'utf-8'));
-      liveSocialStoreCache = {
-        likesByChannel: parsed?.likesByChannel || {},
-        commentsByChannel: parsed?.commentsByChannel || {},
-      };
-      return liveSocialStoreCache;
-    }
-  } catch {
-    // ignore read failure
-  }
-  liveSocialStoreCache = { likesByChannel: {}, commentsByChannel: {} };
-  return liveSocialStoreCache;
-}
-
-function writeLiveSocialStore(store: LiveSocialStore) {
-  liveSocialStoreCache = store;
-  try {
-    const dir = path.dirname(LIVE_SOCIAL_FILE);
-    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(LIVE_SOCIAL_FILE, JSON.stringify(store, null, 2));
-  } catch (err) {
-    console.warn('Could not persist motherland_live_social.json:', err);
-  }
-}
+// Persistent Live TV social state is isolated in src/server/liveTvStore.ts
+// (separate channel_likes.json & channel_comments.json files under data/domains/live_tv/)
 
 function isPrivateOrDisallowedHost(hostname: string): boolean {
   const h = hostname.toLowerCase();
@@ -8449,13 +8622,14 @@ app.get('/api/motherland-live/hls-proxy', async (req: Request, res: Response) =>
   }
 });
 
-// Channel Likes & Comments
+// Channel Likes & Comments (Isolated per-domain stores: likes vs comments)
 app.get('/api/motherland-live/channel-social/:channelId', ah(async (req: Request, res: Response) => {
   const channelId = String(req.params.channelId || '').trim();
   const userId = (req as any).userId as string | undefined;
-  const store = readLiveSocialStore();
-  const likes = store.likesByChannel[channelId] || [];
-  const comments = store.commentsByChannel[channelId] || [];
+  const likesByChannel = readLiveChannelLikes();
+  const commentsByChannel = readLiveChannelComments();
+  const likes = likesByChannel[channelId] || [];
+  const comments = commentsByChannel[channelId] || [];
   res.json({
     likesCount: likes.length,
     isLiked: userId ? likes.includes(userId) : false,
@@ -8469,12 +8643,12 @@ app.post('/api/motherland-live/like', ah(async (req: Request, res: Response) => 
   const channelId = String(req.body?.channelId || '').trim();
   if (!channelId) return res.status(400).json({ error: 'channelId is required' });
 
-  const store = readLiveSocialStore();
-  const current = store.likesByChannel[channelId] || [];
+  const likesByChannel = readLiveChannelLikes();
+  const current = likesByChannel[channelId] || [];
   const hasLiked = current.includes(user.id);
   const next = hasLiked ? current.filter((id) => id !== user.id) : [...current, user.id];
-  store.likesByChannel[channelId] = next;
-  writeLiveSocialStore(store);
+  likesByChannel[channelId] = next;
+  writeLiveChannelLikes(likesByChannel);
 
   res.json({
     likesCount: next.length,
@@ -8491,8 +8665,8 @@ app.post('/api/motherland-live/comment', ah(async (req: Request, res: Response) 
     return res.status(400).json({ error: 'channelId and text are required' });
   }
 
-  const store = readLiveSocialStore();
-  const list = store.commentsByChannel[channelId] || [];
+  const commentsByChannel = readLiveChannelComments();
+  const list = commentsByChannel[channelId] || [];
   const comment: LiveChannelComment = {
     id: `mlc_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
     channelId,
@@ -8502,12 +8676,12 @@ app.post('/api/motherland-live/comment', ah(async (req: Request, res: Response) 
     text: text.slice(0, 500),
     createdAt: new Date().toISOString(),
   };
-  store.commentsByChannel[channelId] = [comment, ...list].slice(0, 150);
-  writeLiveSocialStore(store);
+  commentsByChannel[channelId] = [comment, ...list].slice(0, 150);
+  writeLiveChannelComments(commentsByChannel);
 
   res.json({
     comment,
-    comments: store.commentsByChannel[channelId],
+    comments: commentsByChannel[channelId],
   });
 }));
 
@@ -9214,26 +9388,8 @@ app.post('/api/system/backup', ah(async (req: Request, res: Response) => {
 // ==========================================
 // MOTHERLAND GAMES HUB, CUSTOM 3D STUDIO GAMES & LIVE SPY MATCHMAKING
 // ==========================================
-const CUSTOM_GAMES_FILE = path.join(resolvePersistencePaths().dataDir, 'custom_games.json');
-
-function loadCustomGamesStore(): any[] {
-  try {
-    if (!fs.existsSync(CUSTOM_GAMES_FILE)) return [];
-    const parsed = JSON.parse(fs.readFileSync(CUSTOM_GAMES_FILE, 'utf8'));
-    return Array.isArray(parsed) ? parsed : [];
-  } catch {
-    return [];
-  }
-}
-
-function saveCustomGamesStore(list: any[]): void {
-  try {
-    fs.mkdirSync(path.dirname(CUSTOM_GAMES_FILE), { recursive: true });
-    fs.writeFileSync(CUSTOM_GAMES_FILE, JSON.stringify(list.slice(0, 120), null, 2));
-  } catch (err) {
-    console.warn('Failed saving custom games:', err);
-  }
-}
+// Custom 3D Studio Games store is isolated in src/server/customGamesStore.ts
+// (persisted independently in data/domains/game_center/custom_games.json)
 
 app.get('/api/games/catalog', (_req: Request, res: Response) => {
   res.json({ games: GAME_CATALOG });
@@ -9332,6 +9488,407 @@ app.post('/api/games/live-spy/leave', (req: Request, res: Response) => {
   res.json({ ok: true });
 });
 
+// ==========================================
+// MOTHERLAND GAME CENTER ECOSYSTEM (WEPLAY + IMO VOICE ROOMS + EXPLORE)
+// ==========================================
+app.get('/api/game-center/overview', ah(async (req: Request, res: Response) => {
+  const optionalUser = getReqUser(req);
+  const voiceRooms = await voiceRoomEngine.listRooms(optionalUser?.id, true);
+  const gameRooms = await gameCenterEngine.listRooms({ viewerId: optionalUser?.id, filter: 'all' });
+
+  if (!optionalUser) {
+    return res.json({
+      catalog: REFERENCE_GAMES_CATALOG,
+      walletBalance: 0,
+      transactions: [],
+      recentlyPlayed: [],
+      tasks: [],
+      matchesPlayed: 0,
+      matchesWon: 0,
+      activeVoiceRoomCount: voiceRooms.length,
+      activeGameRoomCount: gameRooms.length,
+    });
+  }
+
+  const [summary, transactions, tasks] = await Promise.all([
+    gameCenterStore.getStatsSummaryForUser(optionalUser.id),
+    gameCenterStore.getUserTransactions(optionalUser.id, 30),
+    gameCenterStore.getTasksForUser(optionalUser.id),
+  ]);
+
+  res.json({
+    catalog: REFERENCE_GAMES_CATALOG,
+    walletBalance: summary.balance,
+    transactions,
+    recentlyPlayed: summary.recentlyPlayed,
+    tasks,
+    matchesPlayed: summary.matchesPlayed,
+    matchesWon: summary.matchesWon,
+    activeVoiceRoomCount: voiceRooms.length,
+    activeGameRoomCount: gameRooms.length,
+  });
+}));
+
+app.get('/api/game-center/tasks', ah(async (req: Request, res: Response) => {
+  const user = requireAuth(req, res);
+  if (!user) return;
+  const tasks = await gameCenterStore.getTasksForUser(user.id);
+  const balance = await gameCenterStore.getCoinBalance(user.id);
+  res.json({ tasks, balance });
+}));
+
+app.post('/api/game-center/tasks/:taskId/claim', ah(async (req: Request, res: Response) => {
+  const user = requireAuth(req, res);
+  if (!user) return;
+  const result = await gameCenterStore.claimTaskReward(user.id, String(req.params.taskId || ''));
+  if (!result.ok) {
+    return res.status(400).json({ error: result.error || 'Cannot claim reward' });
+  }
+  res.json(result);
+}));
+
+app.post('/api/game-center/recently-played', ah(async (req: Request, res: Response) => {
+  const user = requireAuth(req, res);
+  if (!user) return;
+  const gameId = String(req.body?.gameId || '').trim();
+  const title = String(req.body?.title || gameId).trim().slice(0, 80);
+  if (!gameId) return res.status(400).json({ error: 'gameId required' });
+  const list = await gameCenterStore.recordRecentlyPlayed(user.id, {
+    gameId,
+    title,
+    playedAt: new Date().toISOString(),
+    mode: typeof req.body?.mode === 'string' ? req.body.mode : undefined,
+  });
+  res.json({ recentlyPlayed: list });
+}));
+
+app.get('/api/game-center/rankings', ah(async (req: Request, res: Response) => {
+  const optionalUser = getReqUser(req);
+  const rawScope = String(req.query.scope || 'global');
+  const scope: 'global' | 'friends' | 'weekly' | 'monthly' =
+    rawScope === 'friends' || rawScope === 'weekly' || rawScope === 'monthly' ? rawScope : 'global';
+  const gameId = typeof req.query.gameId === 'string' ? req.query.gameId : 'all';
+  const rankings = await gameCenterStore.getRankings({
+    viewerId: optionalUser?.id,
+    scope,
+    gameId,
+  });
+  res.json({ rankings, scope, gameId });
+}));
+
+app.get('/api/game-center/rooms', ah(async (req: Request, res: Response) => {
+  const optionalUser = getReqUser(req);
+  const rawFilter = String(req.query.filter || 'all');
+  const filter =
+    rawFilter === 'public' ||
+    rawFilter === 'private' ||
+    rawFilter === 'available' ||
+    rawFilter === 'friends' ||
+    rawFilter === 'recent'
+      ? rawFilter
+      : 'all';
+  const gameId = typeof req.query.gameId === 'string' ? req.query.gameId : 'all';
+  const search = typeof req.query.search === 'string' ? req.query.search : '';
+  const rooms = await gameCenterEngine.listRooms({
+    viewerId: optionalUser?.id,
+    filter,
+    gameId,
+    search,
+  });
+  res.json({ rooms });
+}));
+
+app.post('/api/game-center/rooms', ah(async (req: Request, res: Response) => {
+  const user = requireAuth(req, res);
+  if (!user) return;
+  const result = await gameCenterEngine.createRoom(
+    {
+      id: user.id,
+      displayName: user.displayName,
+      username: user.username,
+      avatar: user.avatar,
+    },
+    req.body || {}
+  );
+  if (!result.ok) return res.status(400).json({ error: result.error || 'Could not create room' });
+  res.status(201).json({ room: result.room });
+}));
+
+app.post('/api/game-center/rooms/join', ah(async (req: Request, res: Response) => {
+  const user = requireAuth(req, res);
+  if (!user) return;
+  const result = await gameCenterEngine.joinRoom(
+    {
+      id: user.id,
+      displayName: user.displayName,
+      username: user.username,
+      avatar: user.avatar,
+    },
+    req.body || {}
+  );
+  if (!result.ok) return res.status(400).json({ error: result.error || 'Could not join room' });
+  res.json({ room: result.room });
+}));
+
+app.post('/api/game-center/rooms/matchmake', ah(async (req: Request, res: Response) => {
+  const user = requireAuth(req, res);
+  if (!user) return;
+  const gameId = String(req.body?.gameId || '').trim();
+  const mode = typeof req.body?.mode === 'string' ? req.body.mode.trim() : undefined;
+  if (!gameId) return res.status(400).json({ error: 'gameId required' });
+  const result = await gameCenterEngine.matchmakeRoom(
+    {
+      id: user.id,
+      displayName: user.displayName,
+      username: user.username,
+      avatar: user.avatar,
+    },
+    { gameId, mode }
+  );
+  if (!result.ok) return res.status(400).json({ error: result.error || 'Could not matchmake room' });
+  res.json({ room: result.room, matchedExisting: Boolean(result.matchedExisting) });
+}));
+
+app.post('/api/game-center/rooms/invite', ah(async (req: Request, res: Response) => {
+  const user = requireAuth(req, res);
+  if (!user) return;
+  const targetUserId = String(req.body?.targetUserId || '');
+  const roomId = String(req.body?.roomId || '');
+  const roomCode = String(req.body?.roomCode || '');
+  const roomTitle = String(req.body?.roomTitle || 'Game Room');
+  if (!targetUserId || !roomId) return res.status(400).json({ error: 'targetUserId and roomId required' });
+  const target = await db.findUserById(targetUserId);
+  if (!target) return res.status(404).json({ error: 'User not found' });
+
+  const notif = {
+    id: `notif_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+    recipientId: targetUserId,
+    category: 'motherland' as const,
+    type: 'friend_request' as const,
+    sender: {
+      id: user.id,
+      displayName: user.displayName,
+      avatar: user.avatar,
+      username: user.username,
+    },
+    title: 'Game Room Invite',
+    body: `${user.displayName} invited you to join "${roomTitle}" (Code: ${roomCode || roomId})`,
+    targetId: roomId,
+    targetType: 'profile' as const,
+    isRead: false,
+    createdAt: new Date().toISOString(),
+  };
+  await db.addNotification(notif);
+  sendWsToUser(targetUserId, 'notification:new', notif);
+  sendWsToUser(targetUserId, 'gamehub:invite', {
+    roomId,
+    roomCode,
+    roomTitle,
+    fromUserId: user.id,
+    fromUserName: user.displayName,
+    fromUserAvatar: user.avatar,
+  });
+  res.json({ ok: true });
+}));
+
+app.get('/api/game-center/voice-rooms', ah(async (req: Request, res: Response) => {
+  const optionalUser = getReqUser(req);
+  const rooms = await voiceRoomEngine.listRooms(optionalUser?.id, true);
+  res.json({ rooms });
+}));
+
+app.post('/api/game-center/voice-rooms', ah(async (req: Request, res: Response) => {
+  const user = requireAuth(req, res);
+  if (!user) return;
+  const room = await voiceRoomEngine.createRoom(
+    {
+      id: user.id,
+      displayName: user.displayName,
+      username: user.username,
+      avatar: user.avatar,
+    },
+    req.body || {}
+  );
+  res.status(201).json({ room });
+}));
+
+app.post('/api/game-center/voice-rooms/join', ah(async (req: Request, res: Response) => {
+  const user = requireAuth(req, res);
+  if (!user) return;
+  const result = await voiceRoomEngine.joinRoom(
+    {
+      id: user.id,
+      displayName: user.displayName,
+      username: user.username,
+      avatar: user.avatar,
+    },
+    req.body || {}
+  );
+  if (!result.ok) return res.status(400).json({ error: result.error || 'Could not join voice room' });
+  res.json({ room: result.room });
+}));
+
+app.delete('/api/game-center/voice-rooms/:roomId', ah(async (req: Request, res: Response) => {
+  const user = requireAuth(req, res);
+  if (!user) return;
+  const result = await voiceRoomEngine.deleteRoom(user.id, String(req.params.roomId || ''));
+  if (!result.ok) return res.status(403).json({ error: result.error || 'Cannot close voice room' });
+  res.json({ ok: true });
+}));
+
+app.post('/api/game-center/voice-rooms/invite', ah(async (req: Request, res: Response) => {
+  const user = requireAuth(req, res);
+  if (!user) return;
+  const targetUserId = String(req.body?.targetUserId || '');
+  const roomId = String(req.body?.roomId || '');
+  const roomCode = String(req.body?.roomCode || '');
+  const roomTitle = String(req.body?.roomTitle || 'Voice Room');
+  if (!targetUserId || !roomId) return res.status(400).json({ error: 'targetUserId and roomId required' });
+  const target = await db.findUserById(targetUserId);
+  if (!target) return res.status(404).json({ error: 'User not found' });
+
+  const notif = {
+    id: `notif_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+    recipientId: targetUserId,
+    category: 'motherland' as const,
+    type: 'friend_request' as const,
+    sender: {
+      id: user.id,
+      displayName: user.displayName,
+      avatar: user.avatar,
+      username: user.username,
+    },
+    title: 'Voice Room Invite',
+    body: `${user.displayName} invited you to Voice Room "${roomTitle}" (${roomCode || roomId})`,
+    targetId: roomId,
+    targetType: 'profile' as const,
+    isRead: false,
+    createdAt: new Date().toISOString(),
+  };
+  await db.addNotification(notif);
+  sendWsToUser(targetUserId, 'notification:new', notif);
+  sendWsToUser(targetUserId, 'voice:invite', {
+    roomId,
+    roomCode,
+    roomTitle,
+    fromUserId: user.id,
+    fromUserName: user.displayName,
+    fromUserAvatar: user.avatar,
+  });
+  res.json({ ok: true });
+}));
+
+app.get('/api/game-center/explore', ah(async (req: Request, res: Response) => {
+  const optionalUser = getReqUser(req);
+  const viewerId = optionalUser?.id;
+  const onlineSet = await getOnlineUserIds();
+  const allUsers = await db.getAllUsers();
+  const viewerFriends = viewerId ? new Set(await db.getFriendIds(viewerId)) : new Set<string>();
+  const viewerPrefs = viewerId ? await gameCenterStore.getExploreProfile(viewerId) : null;
+
+  const q = String(req.query.q || '').trim().toLowerCase();
+  const statusFilter = String(req.query.status || 'all');
+  const genderFilter = String(req.query.gender || 'all');
+
+  const players = [];
+  for (const acc of allUsers) {
+    if (acc.id === viewerId) continue;
+    if (viewerId && (await db.isBlocked(viewerId, acc.id))) continue;
+
+    const prefs = await gameCenterStore.getExploreProfile(acc.id);
+    const voiceAct = voiceRoomEngine.getUserActiveVoiceRoom(acc.id);
+    const gameAct = gameCenterEngine.getUserActivity(acc.id);
+    const isOnline = wsConnections.has(acc.id) && acc.privacy?.showOnlineStatus !== false;
+
+    let activityStatus:
+      | 'Online'
+      | 'In Game Room'
+      | 'In Voice Room'
+      | 'Playing a Game'
+      | 'Available to Play'
+      | 'Offline' = 'Offline';
+
+    if (gameAct) activityStatus = gameAct.status;
+    else if (voiceAct) activityStatus = 'In Voice Room';
+    else if (isOnline && prefs.availableToPlay) activityStatus = 'Available to Play';
+    else if (isOnline) activityStatus = 'Online';
+
+    if (statusFilter === 'online' && activityStatus === 'Offline') continue;
+    if (statusFilter === 'in_room' && !gameAct && !voiceAct) continue;
+    if (statusFilter === 'available' && activityStatus !== 'Available to Play') continue;
+    if (genderFilter !== 'all' && prefs.gender !== genderFilter) continue;
+
+    if (q) {
+      const hit =
+        acc.displayName.toLowerCase().includes(q) ||
+        acc.username.toLowerCase().includes(q) ||
+        (prefs.bio || '').toLowerCase().includes(q);
+      if (!hit) continue;
+    }
+
+    const rel = viewerId
+      ? await db.getRelationshipStatus(viewerId, acc.id)
+      : { status: 'none' as const };
+
+    const showCoarse = Boolean(viewerPrefs?.gpsEnabled && prefs.gpsEnabled && prefs.coarseArea);
+    players.push({
+      userId: acc.id,
+      displayName: acc.displayName,
+      username: acc.username,
+      avatar: acc.avatar,
+      bio: prefs.bio || acc.bio || '',
+      gender: prefs.gender !== 'prefer_not' ? prefs.gender : undefined,
+      ageRange: prefs.showAgeRange && prefs.ageRange !== 'hidden' ? prefs.ageRange : undefined,
+      showAgeRange: prefs.showAgeRange,
+      activityStatus,
+      currentRoomTitle: gameAct?.roomTitle || voiceAct?.title,
+      currentGameId: gameAct?.gameId,
+      currentGameRoomId: gameAct?.roomId,
+      currentVoiceRoomId: voiceAct?.roomId,
+      isFriend: viewerFriends.has(acc.id),
+      relationshipStatus: rel.status,
+      gpsEnabled: prefs.gpsEnabled,
+      coarseArea: showCoarse ? prefs.coarseArea : undefined,
+      distanceBucket: showCoarse
+        ? prefs.coarseArea === viewerPrefs?.coarseArea
+          ? 'Nearby Zone'
+          : prefs.coarseArea
+        : undefined,
+      lastActiveAt: acc.lastActiveAt || acc.createdAt,
+    });
+  }
+
+  players.sort((a, b) => {
+    const score = (s: string) =>
+      s === 'Playing a Game' || s === 'In Game Room'
+        ? 4
+        : s === 'In Voice Room'
+        ? 3
+        : s === 'Available to Play'
+        ? 2
+        : s === 'Online'
+        ? 1
+        : 0;
+    return score(b.activityStatus) - score(a.activityStatus) || b.lastActiveAt.localeCompare(a.lastActiveAt);
+  });
+
+  res.json({ players, onlineCount: onlineSet.size });
+}));
+
+app.get('/api/game-center/explore/profile', ah(async (req: Request, res: Response) => {
+  const user = requireAuth(req, res);
+  if (!user) return;
+  const profile = await gameCenterStore.getExploreProfile(user.id);
+  res.json({ profile });
+}));
+
+app.put('/api/game-center/explore/profile', ah(async (req: Request, res: Response) => {
+  const user = requireAuth(req, res);
+  if (!user) return;
+  const profile = await gameCenterStore.updateExploreProfile(user.id, req.body || {});
+  res.json({ profile });
+}));
+
 // Express JSON error guard for async API & media routes (registered before SPA fallback)
 app.use(['/api', '/uploads'], (err: any, _req: Request, res: Response, _next: NextFunction) => {
   console.error('[MOTHERLAND] Request error:', err);
@@ -9375,6 +9932,8 @@ async function startServer() {
     try {
       ws.send(JSON.stringify({ event: 'ws:ready', payload: { userId } }));
       liveSpyEngine.handleSocketConnected(userId);
+      gameCenterEngine.handleSocketConnected(userId);
+      voiceRoomEngine.handleSocketConnected(userId);
     } catch {
       // Ignore send error on immediate close
     }
@@ -9485,6 +10044,120 @@ async function startServer() {
                 avatar: spyUser.avatar,
               },
               payload.capacity === 8 ? 8 : payload.capacity === 6 ? 6 : undefined
+            );
+          }
+          return;
+        }
+
+        if (typeof ev === 'string' && ev.startsWith('gamehub:')) {
+          const gcUser = await db.findUserById(userId);
+          if (!gcUser) return;
+          const gcInfo = {
+            id: gcUser.id,
+            displayName: gcUser.displayName,
+            username: gcUser.username,
+            avatar: gcUser.avatar,
+          };
+          if (ev === 'gamehub:sync') {
+            gameCenterEngine.handleSocketConnected(userId);
+          } else if (ev === 'gamehub:join_room') {
+            const out = await gameCenterEngine.joinRoom(gcInfo, payload);
+            if (!out.ok && out.error) sendWsToUser(userId, 'gamehub:error', { message: out.error });
+          } else if (ev === 'gamehub:leave_room') {
+            gameCenterEngine.leaveRoom(userId);
+          } else if (ev === 'gamehub:ready') {
+            const out = gameCenterEngine.toggleReady(userId);
+            if (!out.ok && out.error) sendWsToUser(userId, 'gamehub:error', { message: out.error });
+          } else if (ev === 'gamehub:start') {
+            const out = gameCenterEngine.startMatch(userId);
+            if (!out.ok && out.error) sendWsToUser(userId, 'gamehub:error', { message: out.error });
+          } else if (ev === 'gamehub:play_again') {
+            const out = gameCenterEngine.playAgain(userId);
+            if (!out.ok && out.error) sendWsToUser(userId, 'gamehub:error', { message: out.error });
+          } else if (ev === 'gamehub:chat') {
+            gameCenterEngine.sendChat(userId, String(payload.text || ''));
+          } else if (ev === 'gamehub:kick') {
+            const out = gameCenterEngine.kickParticipant(userId, String(payload.targetUserId || ''));
+            if (!out.ok && out.error) sendWsToUser(userId, 'gamehub:error', { message: out.error });
+          } else if (ev === 'gamehub:mute_player') {
+            const out = gameCenterEngine.toggleMutePlayer(userId, String(payload.targetUserId || ''));
+            if (!out.ok && out.error) sendWsToUser(userId, 'gamehub:error', { message: out.error });
+          } else if (ev === 'gamehub:reaction') {
+            gameCenterEngine.sendReaction(userId, String(payload.emoji || ''));
+          } else if (ev === 'gamehub:action') {
+            const out = gameCenterEngine.handleGameAction(
+              userId,
+              String(payload.actionType || ''),
+              payload.data && typeof payload.data === 'object' ? payload.data : {}
+            );
+            if (!out.ok && out.error) sendWsToUser(userId, 'gamehub:error', { message: out.error });
+          } else if (ev === 'gamehub:webrtc_signal') {
+            gameCenterEngine.relayWebRtcSignal(
+              userId,
+              String(payload.targetUserId || ''),
+              payload.signal && typeof payload.signal === 'object' ? payload.signal : {}
+            );
+          }
+          return;
+        }
+
+        if (typeof ev === 'string' && ev.startsWith('voice:')) {
+          const vrUser = await db.findUserById(userId);
+          if (!vrUser) return;
+          const vrInfo = {
+            id: vrUser.id,
+            displayName: vrUser.displayName,
+            username: vrUser.username,
+            avatar: vrUser.avatar,
+          };
+          if (ev === 'voice:sync') {
+            voiceRoomEngine.handleSocketConnected(userId);
+          } else if (ev === 'voice:join') {
+            const out = await voiceRoomEngine.joinRoom(vrInfo, payload);
+            if (!out.ok && out.error) sendWsToUser(userId, 'voice:error', { message: out.error });
+          } else if (ev === 'voice:leave') {
+            await voiceRoomEngine.leaveRoom(userId);
+          } else if (ev === 'voice:request_speak') {
+            const out = voiceRoomEngine.requestSpeak(
+              userId,
+              typeof payload.seatIndex === 'number' ? payload.seatIndex : undefined
+            );
+            if (!out.ok && out.error) sendWsToUser(userId, 'voice:error', { message: out.error });
+          } else if (ev === 'voice:respond_seat') {
+            const out = voiceRoomEngine.respondSeatRequest(
+              userId,
+              String(payload.targetUserId || ''),
+              Boolean(payload.approve),
+              typeof payload.seatIndex === 'number' ? payload.seatIndex : undefined
+            );
+            if (!out.ok && out.error) sendWsToUser(userId, 'voice:error', { message: out.error });
+          } else if (ev === 'voice:leave_seat') {
+            voiceRoomEngine.leaveSeat(userId);
+          } else if (ev === 'voice:host_control') {
+            const out = voiceRoomEngine.hostControl(
+              userId,
+              payload.action,
+              typeof payload.targetUserId === 'string' ? payload.targetUserId : undefined
+            );
+            if (!out.ok && out.error) sendWsToUser(userId, 'voice:error', { message: out.error });
+          } else if (ev === 'voice:media_state') {
+            voiceRoomEngine.updateMediaState(
+              userId,
+              typeof payload.isMuted === 'boolean' ? payload.isMuted : undefined,
+              typeof payload.isSpeaking === 'boolean' ? payload.isSpeaking : undefined
+            );
+          } else if (ev === 'voice:chat') {
+            voiceRoomEngine.sendMessage(
+              userId,
+              payload.kind || 'text',
+              String(payload.text || ''),
+              typeof payload.soundId === 'string' ? payload.soundId : undefined
+            );
+          } else if (ev === 'voice:webrtc_signal') {
+            voiceRoomEngine.relayWebRtcSignal(
+              userId,
+              String(payload.targetUserId || ''),
+              payload.signal && typeof payload.signal === 'object' ? payload.signal : {}
             );
           }
           return;
@@ -9661,6 +10334,8 @@ async function startServer() {
         }
       }
       liveSpyEngine.handleSocketDisconnected(userId, remaining);
+      gameCenterEngine.handleSocketDisconnected(userId, remaining);
+      voiceRoomEngine.handleSocketDisconnected(userId, remaining);
       if (!remaining) {
         robloxWorldServer.leaveWorld(userId);
       }
@@ -9721,6 +10396,7 @@ async function startServer() {
       server: {
         middlewareMode: true,
         hmr: isHmrDisabled ? false : { server: httpServer },
+        ws: isHmrDisabled ? false : { server: httpServer },
         watch: isHmrDisabled ? null : undefined,
       },
       appType: 'spa',
@@ -9796,12 +10472,30 @@ async function startServer() {
     void handleGracefulShutdown('SIGINT');
   });
 
+  httpServer.on('error', (err: NodeJS.ErrnoException) => {
+    console.error('[MOTHERLAND] HTTP server error:', err);
+    if (err.code === 'EADDRINUSE' || err.code === 'EACCES') {
+      process.exit(1);
+    }
+  });
+
   httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(
       `[MOTHERLAND] Super App Engine (HTTP + WebSocket | DB=${selectDatabaseDriver()} | S3=${isS3Configured() ? 'enabled' : 'disabled'}) running on http://0.0.0.0:${PORT}`
     );
   });
 }
+
+process.on('unhandledRejection', (reason) => {
+  console.error('[MOTHERLAND] Unhandled promise rejection:', reason);
+});
+
+process.on('uncaughtException', (err: NodeJS.ErrnoException) => {
+  console.error('[MOTHERLAND] Uncaught exception:', err);
+  if (err?.code === 'EADDRINUSE' || err?.code === 'EACCES') {
+    process.exit(1);
+  }
+});
 
 startServer().catch((err) => {
   console.error('[MOTHERLAND] Fatal server initialization error:', err);

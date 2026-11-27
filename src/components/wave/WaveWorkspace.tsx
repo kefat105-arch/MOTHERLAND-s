@@ -5,6 +5,8 @@ import {
   Search,
   ArrowLeft,
   UserPlus,
+  UserCheck,
+  UserX,
   Users,
   Phone,
   Video,
@@ -29,9 +31,15 @@ import {
   ChevronUp,
   RotateCcw,
   LogIn,
-  Smile,
+  Shield,
   ShieldCheck,
   MoreHorizontal,
+  MessageSquare,
+  Ban,
+  MapPin,
+  Briefcase,
+  Loader2,
+  Sparkles,
 } from 'lucide-react';
 import { api } from '../../api';
 import type {
@@ -39,6 +47,7 @@ import type {
   ChatAttachment,
   ChatMessage,
   Conversation,
+  FriendRequest,
   UserProfile,
 } from '../../types';
 import { WaveLogo } from './WaveLogo';
@@ -72,6 +81,9 @@ export interface WaveWorkspaceProps {
   onClose: () => void;
   currentUser: UserProfile | null;
   targetUserId?: string | null;
+  initialTab?: 'chats' | 'groups' | 'friends' | 'calls';
+  friendsRefreshSignal?: number;
+  onRefreshUser?: () => void;
   onClearTargetUser?: () => void;
   onUnreadCountChange?: (totalUnread: number) => void;
   realtimeSignal?: number;
@@ -122,6 +134,9 @@ export const WaveWorkspace: React.FC<WaveWorkspaceProps> = ({
   onClose,
   currentUser,
   targetUserId = null,
+  initialTab = 'chats',
+  friendsRefreshSignal = 0,
+  onRefreshUser,
   onClearTargetUser,
   onUnreadCountChange,
   realtimeSignal = 0,
@@ -139,15 +154,29 @@ export const WaveWorkspace: React.FC<WaveWorkspaceProps> = ({
   const [isLoadingOlder, setIsLoadingOlder] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
 
-  // Left navigation tabs & filters
-  const [mainTab, setMainTab] = useState<'chats' | 'groups' | 'requests' | 'calls'>('chats');
-  const [messagingChannel, setMessagingChannel] = useState<'wave' | 'whatsapp' | 'messenger' | 'instagram' | 'tiktok'>('wave');
-  const [subFilter, setSubFilter] = useState<'all' | 'unread' | 'pinned' | 'archived'>('all');
+  // Unified MOTHERLAND Messenger Tabs
+  const [mainTab, setMainTab] = useState<'chats' | 'groups' | 'friends' | 'calls'>(initialTab);
+  const [subFilter, setSubFilter] = useState<'all' | 'unread' | 'pinned' | 'requests' | 'archived'>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [searchedPeople, setSearchedPeople] = useState<UserProfile[]>([]);
   const [isSearchingPeople, setIsSearchingPeople] = useState(false);
   const [callsHistory, setCallsHistory] = useState<CallRecord[]>([]);
   const [mobileShowThread, setMobileShowThread] = useState(false);
+
+  // Friends Social Hub State (Inside Messenger)
+  const [friendsSubTab, setFriendsSubTab] = useState<'friends' | 'requests' | 'suggested' | 'sent'>('friends');
+  const [friendsList, setFriendsList] = useState<UserProfile[]>([]);
+  const [suggestedList, setSuggestedList] = useState<UserProfile[]>([]);
+  const [pendingFriendRequests, setPendingFriendRequests] = useState<FriendRequest[]>([]);
+  const [sentFriendRequests, setSentFriendRequests] = useState<FriendRequest[]>([]);
+  const [isLoadingFriends, setIsLoadingFriends] = useState(false);
+  const [friendsFlash, setFriendsFlash] = useState<{ text: string; isError?: boolean } | null>(null);
+  const [viewingPerson, setViewingPerson] = useState<UserProfile | null>(null);
+  const [confirmPersonAction, setConfirmPersonAction] = useState<{
+    type: 'remove' | 'block';
+    userId: string;
+    name: string;
+  } | null>(null);
 
   // Composer & Rich Interactions
   const [inputText, setInputText] = useState('');
@@ -179,11 +208,25 @@ export const WaveWorkspace: React.FC<WaveWorkspaceProps> = ({
 
   activeConvIdRef.current = activeConversation?.id || null;
 
+  useEffect(() => {
+    if (initialTab) {
+      setMainTab(initialTab);
+      if (initialTab === 'friends') {
+        setMobileShowThread(false);
+      }
+    }
+  }, [initialTab]);
+
+  const showFriendToast = useCallback((text: string, isError = false) => {
+    setFriendsFlash({ text, isError });
+    window.setTimeout(() => setFriendsFlash(null), 3200);
+  }, []);
+
   const getConvTitle = useCallback(
     (c: Conversation) => {
-      if (c.isGroup) return c.name || 'Wave Group';
+      if (c.isGroup) return c.name || 'Group Chat';
       const peer = c.participants.find((p) => p.id !== currentUser?.id) || c.participants[0];
-      return peer?.displayName || 'Wave Member';
+      return peer?.displayName || 'MOTHERLAND User';
     },
     [currentUser?.id]
   );
@@ -215,10 +258,13 @@ export const WaveWorkspace: React.FC<WaveWorkspaceProps> = ({
     [onlineUsersMap]
   );
 
-  const computeTotalUnread = useCallback((list: Conversation[]) => {
-    const total = list.reduce((acc, c) => acc + (c.isMuted ? 0 : c.unreadCount || 0), 0);
-    onUnreadCountChange?.(total);
-  }, [onUnreadCountChange]);
+  const computeTotalUnread = useCallback(
+    (list: Conversation[]) => {
+      const total = list.reduce((acc, c) => acc + (c.isMuted ? 0 : c.unreadCount || 0), 0);
+      onUnreadCountChange?.(total);
+    },
+    [onUnreadCountChange]
+  );
 
   const loadConversations = useCallback(async () => {
     if (!currentUser) return;
@@ -239,9 +285,26 @@ export const WaveWorkspace: React.FC<WaveWorkspaceProps> = ({
     }
   }, [computeTotalUnread, currentUser]);
 
+  const loadFriendsHubData = useCallback(async () => {
+    if (!currentUser) return;
+    setIsLoadingFriends(true);
+    try {
+      const data = await api.getFriendsData();
+      setFriendsList(data.friends || []);
+      setSuggestedList(data.suggested || []);
+      setPendingFriendRequests(data.pendingRequests || []);
+      setSentFriendRequests(data.sentRequests || []);
+    } catch {
+      // ignore transient fetch error
+    } finally {
+      setIsLoadingFriends(false);
+    }
+  }, [currentUser]);
+
   const openThread = useCallback(
     async (conv: Conversation) => {
       setActiveConversation(conv);
+      setViewingPerson(null);
       setMobileShowThread(true);
       setShowInChatSearch(false);
       setInChatQuery('');
@@ -269,16 +332,18 @@ export const WaveWorkspace: React.FC<WaveWorkspaceProps> = ({
     [computeTotalUnread]
   );
 
-  // Initial load + target user auto-open
+  // Initial load + friends hub sync
   useEffect(() => {
     if (!currentUser) return;
-    loadConversations();
+    void loadConversations();
+    void loadFriendsHubData();
     api
       .getCallHistory()
       .then((res) => setCallsHistory(res.calls || []))
       .catch(() => {});
-  }, [currentUser, loadConversations]);
+  }, [currentUser, loadConversations, loadFriendsHubData, friendsRefreshSignal]);
 
+  // Open specific user chat when triggered externally
   useEffect(() => {
     if (!currentUser || !targetUserId) return;
     api
@@ -289,21 +354,22 @@ export const WaveWorkspace: React.FC<WaveWorkspaceProps> = ({
             const exists = prev.some((c) => c.id === res.conversation.id);
             return exists ? prev : [res.conversation, ...prev];
           });
-          openThread(res.conversation);
+          setMainTab('chats');
+          void openThread(res.conversation);
         }
       })
       .catch((err: any) => {
-        setSendError(err?.message || 'Unable to start Wave conversation.');
+        setSendError(err?.message || 'Unable to start conversation.');
       })
       .finally(() => {
         onClearTargetUser?.();
       });
   }, [currentUser, targetUserId, openThread, onClearTargetUser]);
 
-  // Realtime refreshes (read receipts, updates, deletes, call log changes)
+  // Realtime refreshes (messages, read receipts, call history)
   useEffect(() => {
     if (!currentUser || realtimeSignal === 0) return;
-    loadConversations();
+    void loadConversations();
     if (mainTab === 'calls') {
       api
         .getCallHistory()
@@ -339,7 +405,33 @@ export const WaveWorkspace: React.FC<WaveWorkspaceProps> = ({
     }
   }, [incomingRealtimeMessage, currentUser?.id]);
 
-  // Search directory users when typing in sidebar
+  // Search directory users when typing in Messenger search bar
+  const runUserSearch = useCallback(
+    async (query: string) => {
+      if (!currentUser) return;
+      const q = query.trim();
+      if (!q) {
+        setSearchedPeople([]);
+        return;
+      }
+      setIsSearchingPeople(true);
+      try {
+        const res = await api.searchUsers(q);
+        const list = (res.users || []).filter((u) => u.id !== currentUser.id);
+        setSearchedPeople(list);
+        if (viewingPerson) {
+          const updated = list.find((u) => u.id === viewingPerson.id);
+          if (updated) setViewingPerson(updated);
+        }
+      } catch {
+        // ignore transient search errors
+      } finally {
+        setIsSearchingPeople(false);
+      }
+    },
+    [currentUser, viewingPerson]
+  );
+
   useEffect(() => {
     if (!currentUser) return;
     const q = searchQuery.trim();
@@ -361,7 +453,7 @@ export const WaveWorkspace: React.FC<WaveWorkspaceProps> = ({
         .finally(() => {
           if (!cancelled) setIsSearchingPeople(false);
         });
-    }, 240);
+    }, 220);
     return () => {
       cancelled = true;
       window.clearTimeout(t);
@@ -416,6 +508,107 @@ export const WaveWorkspace: React.FC<WaveWorkspaceProps> = ({
       });
     } finally {
       setIsLoadingOlder(false);
+    }
+  };
+
+  // Friend Social Mutations (Inside Messenger)
+  const handleSendFriendRequest = async (userId: string, name: string) => {
+    try {
+      const res = await api.sendFriendRequest(userId);
+      if (res.status === 'accepted') {
+        showFriendToast(`You and ${name} are now friends!`);
+      } else {
+        showFriendToast(`Friend request sent to ${name}.`);
+      }
+      await loadFriendsHubData();
+      if (searchQuery.trim()) await runUserSearch(searchQuery);
+      onRefreshUser?.();
+    } catch (err: any) {
+      showFriendToast(err?.message || 'Could not send friend request.', true);
+    }
+  };
+
+  const handleRespondFriendRequest = async (
+    requestId: string,
+    action: 'accept' | 'reject' | 'cancel'
+  ) => {
+    try {
+      await api.respondFriendRequest(requestId, action);
+      showFriendToast(
+        action === 'accept'
+          ? 'Friend request accepted!'
+          : action === 'cancel'
+          ? 'Friend request canceled.'
+          : 'Friend request declined.'
+      );
+      await loadFriendsHubData();
+      if (searchQuery.trim()) await runUserSearch(searchQuery);
+      onRefreshUser?.();
+    } catch (err: any) {
+      showFriendToast(err?.message || 'Unable to process request.', true);
+    }
+  };
+
+  const handleConfirmFriendMutation = async () => {
+    if (!confirmPersonAction) return;
+    const { type, userId, name } = confirmPersonAction;
+    setConfirmPersonAction(null);
+    try {
+      if (type === 'remove') {
+        await api.removeFriend(userId);
+        showFriendToast(`${name} removed from friends.`);
+      } else {
+        await api.toggleBlock(userId);
+        showFriendToast(`${name} has been blocked.`);
+        if (activeConversation && getPeer(activeConversation)?.id === userId) {
+          setActiveConversation(null);
+          setMobileShowThread(false);
+        }
+        await loadConversations();
+      }
+      setViewingPerson(null);
+      await loadFriendsHubData();
+      if (searchQuery.trim()) await runUserSearch(searchQuery);
+      onRefreshUser?.();
+    } catch (err: any) {
+      showFriendToast(err?.message || 'Unable to update connection.', true);
+    }
+  };
+
+  const handleToggleSupport = async (userId: string) => {
+    try {
+      const res = await api.toggleFollow(userId);
+      setViewingPerson((prev) =>
+        prev && prev.id === userId
+          ? {
+              ...prev,
+              isFollowing: res.isFollowing,
+              followersCount: Math.max(0, prev.followersCount + (res.isFollowing ? 1 : -1)),
+            }
+          : prev
+      );
+      showFriendToast(res.isFollowing ? 'Supporting creator!' : 'Stopped supporting.');
+      await loadFriendsHubData();
+      if (searchQuery.trim()) await runUserSearch(searchQuery);
+      onRefreshUser?.();
+    } catch (err: any) {
+      showFriendToast(err?.message || 'Action failed.', true);
+    }
+  };
+
+  const handleDirectCallUser = async (userId: string, callType: 'audio' | 'video') => {
+    if (!onStartCall) return;
+    try {
+      const res = await api.createDirectConversation(userId);
+      if (res.conversation) {
+        setConversations((prev) => {
+          const exists = prev.some((c) => c.id === res.conversation.id);
+          return exists ? prev : [res.conversation, ...prev];
+        });
+        onStartCall(res.conversation, callType);
+      }
+    } catch (err: any) {
+      showFriendToast(err?.message || 'Unable to start call.', true);
     }
   };
 
@@ -495,7 +688,6 @@ export const WaveWorkspace: React.FC<WaveWorkspaceProps> = ({
     e?.preventDefault();
     if (!activeConversation || !currentUser || isSending) return;
 
-    // Edit Mode
     if (editingMsg) {
       const trimmed = inputText.trim();
       if (!trimmed) return;
@@ -662,15 +854,15 @@ export const WaveWorkspace: React.FC<WaveWorkspaceProps> = ({
       audioWaveform: msg.audioWaveform,
       forwardedFrom: { messageId: msg.id, senderName: msg.senderName },
     });
-    loadConversations();
+    void loadConversations();
   };
 
-  const handleRespondRequest = async (action: 'accept' | 'decline') => {
+  const handleRespondMessageRequest = async (action: 'accept' | 'decline') => {
     if (!activeConversation) return;
     try {
       const res = await api.respondMessageRequest(activeConversation.id, action);
       setActiveConversation(res.conversation);
-      loadConversations();
+      void loadConversations();
     } catch (err: any) {
       setSendError(err?.message || 'Unable to update message request');
     }
@@ -686,14 +878,14 @@ export const WaveWorkspace: React.FC<WaveWorkspaceProps> = ({
         res.conversation,
         ...prev.filter((c) => c.id !== res.conversation.id),
       ]);
-      openThread(res.conversation);
+      void openThread(res.conversation);
     } catch (err: any) {
       setSendError(err?.message || 'Unable to start conversation.');
     }
   };
 
-  // Filtered Sidebar Conversations
-  const requestCount = useMemo(
+  // Counts & Filtered Lists
+  const msgRequestCount = useMemo(
     () =>
       conversations.filter(
         (c) => c.isRequest && c.requestStatus === 'pending' && c.requestedBy !== currentUser?.id
@@ -704,7 +896,7 @@ export const WaveWorkspace: React.FC<WaveWorkspaceProps> = ({
   const visibleConversations = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return conversations.filter((c) => {
-      if (mainTab === 'requests') {
+      if (subFilter === 'requests') {
         return Boolean(c.isRequest && c.requestStatus === 'pending');
       }
       if (c.isRequest && c.requestStatus === 'declined') return false;
@@ -726,40 +918,189 @@ export const WaveWorkspace: React.FC<WaveWorkspaceProps> = ({
     });
   }, [conversations, mainTab, subFilter, searchQuery, currentUser?.id, getConvTitle]);
 
+  const filteredFriends = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return friendsList;
+    return friendsList.filter(
+      (f) => f.displayName.toLowerCase().includes(q) || f.username.toLowerCase().includes(q)
+    );
+  }, [friendsList, searchQuery]);
+
   const onlineContacts = useMemo(() => {
     const map = new Map<string, UserProfile>();
+    friendsList.forEach((f) => {
+      if (isPeerOnline(f)) map.set(f.id, f);
+    });
     conversations.forEach((c) => {
       if (c.isGroup) return;
       const peer = getPeer(c);
       if (peer && isPeerOnline(peer)) map.set(peer.id, peer);
     });
     return Array.from(map.values());
-  }, [conversations, getPeer, isPeerOnline]);
+  }, [friendsList, conversations, getPeer, isPeerOnline]);
 
   const pinnedMessages = useMemo(
     () => messages.filter((m) => m.isPinned && !m.isDeleted),
     [messages]
   );
 
+  // Reusable compact friend action buttons for user cards
+  const renderUserFriendAction = (user: UserProfile, compact = false) => {
+    if (user.relationshipStatus === 'friend') {
+      return (
+        <div className="flex items-center gap-1 shrink-0">
+          {!compact && onStartCall && (
+            <>
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  void handleDirectCallUser(user.id, 'audio');
+                }}
+                title="Audio Call"
+                aria-label={`Audio call ${user.displayName}`}
+                className="w-9 h-9 rounded-xl bg-[var(--ml-surface-soft)] hover:bg-[var(--ml-accent-teal)] text-[var(--ml-accent-teal)] hover:text-white border border-[var(--ml-border)] flex items-center justify-center transition cursor-pointer"
+              >
+                <Phone className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  void handleDirectCallUser(user.id, 'video');
+                }}
+                title="Video Call"
+                aria-label={`Video call ${user.displayName}`}
+                className="w-9 h-9 rounded-xl bg-[var(--ml-surface-soft)] hover:bg-[var(--ml-accent-teal)] text-[var(--ml-accent-teal)] hover:text-white border border-[var(--ml-border)] flex items-center justify-center transition cursor-pointer"
+              >
+                <Video className="w-3.5 h-3.5" />
+              </button>
+            </>
+          )}
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              void handleStartDirectChat(user.id);
+            }}
+            title={`Message ${user.displayName}`}
+            className="min-h-[36px] px-2.5 rounded-xl bg-[var(--ml-accent-teal)] text-white text-[11px] font-semibold inline-flex items-center gap-1 hover:opacity-90 cursor-pointer"
+          >
+            <MessageSquare className="w-3.5 h-3.5" />
+            <span>Message</span>
+          </button>
+        </div>
+      );
+    }
+
+    if (user.relationshipStatus === 'pending_sent' && user.pendingRequestId) {
+      return (
+        <div className="flex items-center gap-1 shrink-0">
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              void handleRespondFriendRequest(user.pendingRequestId!, 'cancel');
+            }}
+            className="min-h-[36px] px-2.5 rounded-xl bg-[var(--ml-accent-gold)]/15 text-[var(--ml-accent-gold)] border border-[var(--ml-accent-gold)]/35 text-[11px] font-bold inline-flex items-center gap-1 hover:opacity-90 cursor-pointer"
+          >
+            <Clock className="w-3.5 h-3.5" />
+            <span>Requested</span>
+          </button>
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              void handleStartDirectChat(user.id);
+            }}
+            title="Message"
+            aria-label={`Message ${user.displayName}`}
+            className="w-9 h-9 rounded-xl bg-[var(--ml-surface-soft)] border border-[var(--ml-border)] text-[var(--ml-text-secondary)] hover:text-[var(--ml-accent-teal)] flex items-center justify-center cursor-pointer"
+          >
+            <MessageSquare className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      );
+    }
+
+    if (user.relationshipStatus === 'pending_received' && user.pendingRequestId) {
+      return (
+        <div className="flex items-center gap-1 shrink-0">
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              void handleRespondFriendRequest(user.pendingRequestId!, 'accept');
+            }}
+            className="min-h-[36px] px-2.5 rounded-xl bg-[var(--ml-accent-teal)] text-white text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer"
+          >
+            <Check className="w-3.5 h-3.5" />
+            <span>Accept</span>
+          </button>
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              void handleRespondFriendRequest(user.pendingRequestId!, 'reject');
+            }}
+            title="Decline"
+            aria-label="Decline friend request"
+            className="w-9 h-9 rounded-xl bg-[var(--ml-surface-soft)] border border-[var(--ml-border)] text-[var(--ml-text-secondary)] hover:text-red-400 flex items-center justify-center cursor-pointer"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      );
+    }
+
+    return (
+      <div className="flex items-center gap-1 shrink-0">
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            void handleSendFriendRequest(user.id, user.displayName);
+          }}
+          className="min-h-[36px] px-2.5 rounded-xl bg-[var(--ml-accent-teal)]/15 text-[var(--ml-accent-teal)] border border-[var(--ml-accent-teal)]/35 hover:bg-[var(--ml-accent-teal)] hover:text-white text-[11px] font-bold inline-flex items-center gap-1 transition cursor-pointer"
+        >
+          <UserPlus className="w-3.5 h-3.5" />
+          <span>Add</span>
+        </button>
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            void handleStartDirectChat(user.id);
+          }}
+          title="Message"
+          aria-label={`Message ${user.displayName}`}
+          className="w-9 h-9 rounded-xl bg-[var(--ml-surface-soft)] border border-[var(--ml-border)] text-[var(--ml-text-secondary)] hover:text-[var(--ml-accent-teal)] flex items-center justify-center cursor-pointer"
+        >
+          <MessageSquare className="w-3.5 h-3.5" />
+        </button>
+      </div>
+    );
+  };
+
   if (!currentUser) {
     return (
       <div className="w-full h-full flex flex-col bg-[var(--ml-surface)] text-[var(--ml-text-primary)]">
         <div className="px-4 py-3.5 border-b border-[var(--ml-border)] flex items-center justify-between">
-          <WaveLogo size={28} showWordmark />
+          <WaveLogo size={30} showWordmark />
           <button
             type="button"
             onClick={onClose}
-            aria-label="Close MOTHERLAND WAVE"
+            aria-label="Close MOTHERLAND Messenger"
             className="w-10 h-10 rounded-xl flex items-center justify-center hover:bg-[var(--ml-surface-soft)] cursor-pointer"
           >
             <X className="w-5 h-5" />
           </button>
         </div>
         <div className="flex-1 flex flex-col items-center justify-center p-6 text-center max-w-md mx-auto">
-          <WaveLogo size={54} className="mb-4" />
-          <h2 className="font-display font-bold text-xl mb-2">Welcome to MOTHERLAND WAVE</h2>
+          <WaveLogo size={58} className="mb-4" />
+          <h2 className="font-display font-bold text-xl mb-2">Welcome to MOTHERLAND Messenger</h2>
           <p className="text-sm text-[var(--ml-text-secondary)] mb-5">
-            Sign in with your MOTHERLAND account to send direct messages, voice notes, group chats, and start audio or video calls.
+            Sign in with your MOTHERLAND account to find friends, send friend requests, chat, share voice notes, and start audio or video calls.
           </p>
           <button
             type="button"
@@ -769,7 +1110,7 @@ export const WaveWorkspace: React.FC<WaveWorkspaceProps> = ({
             }}
             className="px-6 py-3 rounded-xl bg-[var(--ml-accent-teal)] text-white font-semibold text-sm inline-flex items-center gap-2 hover:opacity-90 cursor-pointer"
           >
-            <LogIn className="w-4 h-4" /> Sign In to Wave
+            <LogIn className="w-4 h-4" /> Sign In to Messenger
           </button>
         </div>
       </div>
@@ -806,21 +1147,38 @@ export const WaveWorkspace: React.FC<WaveWorkspaceProps> = ({
       data-testid="wave-workspace"
       className="w-full h-full max-w-full flex flex-col md:flex-row bg-[var(--ml-surface)] text-[var(--ml-text-primary)] overflow-hidden overflow-x-hidden relative"
     >
-      {/* LEFT SIDEBAR: WAVE HOMEPAGE */}
+      {/* LEFT SIDEBAR: MOTHERLAND MESSENGER + FRIENDS HUB */}
       <aside
         className={`${
           mobileShowThread ? 'hidden md:flex' : 'flex'
-        } w-full md:w-[340px] lg:w-[370px] border-r border-[var(--ml-border)] flex-col h-full shrink-0 bg-[var(--ml-surface)] overflow-x-hidden`}
+        } w-full md:w-[360px] lg:w-[390px] border-r border-[var(--ml-border)] flex-col h-full shrink-0 bg-[var(--ml-surface)] overflow-x-hidden`}
       >
-        {/* Brand Top Bar */}
+        {/* Top Messenger Brand Bar */}
         <div className="px-4 py-3 border-b border-[var(--ml-border)] flex items-center justify-between gap-2">
-          <WaveLogo size={30} showWordmark />
+          <WaveLogo size={32} showWordmark />
           <div className="flex items-center gap-1.5">
             <button
               type="button"
+              onClick={() => {
+                setMainTab('friends');
+                setFriendsSubTab(pendingFriendRequests.length > 0 ? 'requests' : 'suggested');
+              }}
+              title="Find Friends & Requests"
+              aria-label="Find Friends"
+              className="w-10 h-10 rounded-xl bg-[var(--ml-surface-soft)] hover:border-[var(--ml-accent-teal)] border border-[var(--ml-border)] flex items-center justify-center text-[var(--ml-text-primary)] transition cursor-pointer relative"
+            >
+              <UserPlus className="w-4 h-4" />
+              {pendingFriendRequests.length > 0 && (
+                <span className="absolute -top-1 -right-1 min-w-[16px] h-4 px-1 rounded-full bg-[var(--ml-accent-gold)] text-[#13161C] text-[9px] font-bold flex items-center justify-center">
+                  {pendingFriendRequests.length}
+                </span>
+              )}
+            </button>
+            <button
+              type="button"
               onClick={() => setShowCreateGroup(true)}
-              title="New Wave Group"
-              aria-label="Create new Wave group"
+              title="New Group Chat"
+              aria-label="Create new group"
               className="w-10 h-10 rounded-xl bg-[var(--ml-surface-soft)] hover:border-[var(--ml-accent-teal)] border border-[var(--ml-border)] flex items-center justify-center text-[var(--ml-text-primary)] transition cursor-pointer"
             >
               <Users className="w-4 h-4" />
@@ -828,8 +1186,8 @@ export const WaveWorkspace: React.FC<WaveWorkspaceProps> = ({
             <button
               type="button"
               onClick={onClose}
-              title="Close MOTHERLAND WAVE"
-              aria-label="Close MOTHERLAND WAVE"
+              title="Close MOTHERLAND Messenger"
+              aria-label="Close MOTHERLAND Messenger"
               className="w-10 h-10 rounded-xl bg-[var(--ml-surface-soft)] hover:bg-red-500/15 hover:text-red-400 border border-[var(--ml-border)] flex items-center justify-center text-[var(--ml-text-secondary)] transition cursor-pointer"
             >
               <X className="w-4 h-4" />
@@ -837,105 +1195,184 @@ export const WaveWorkspace: React.FC<WaveWorkspaceProps> = ({
           </div>
         </div>
 
-        {/* Search Input */}
-        <div className="px-3.5 pt-3 pb-2 space-y-2.5">
+        {/* Search & Primary Navigation */}
+        <div className="px-3.5 pt-3 pb-2 space-y-2.5 border-b border-[var(--ml-border)]/60">
           <div className="relative">
             <Search className="w-4 h-4 text-[var(--ml-text-muted)] absolute left-3 top-1/2 -translate-y-1/2" />
             <input
               type="text"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Search chats or find people..."
-              className="w-full pl-9 pr-3 py-2.5 rounded-xl bg-[var(--ml-surface-soft)] border border-[var(--ml-border)] text-sm text-[var(--ml-text-primary)] focus:outline-none focus:border-[var(--ml-accent-teal)]"
+              placeholder={
+                mainTab === 'friends'
+                  ? 'Search MOTHERLAND users to add...'
+                  : 'Search chats or find real users...'
+              }
+              className="w-full pl-9 pr-8 py-2.5 rounded-xl bg-[var(--ml-surface-soft)] border border-[var(--ml-border)] text-sm text-[var(--ml-text-primary)] focus:outline-none focus:border-[var(--ml-accent-teal)]"
             />
-          </div>
-
-          {/* Messenger Hub Channel Filter (WAVE + Official External Bridge Status) */}
-          <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
-            {(
-              [
-                { id: 'wave', label: 'WAVE' },
-                { id: 'whatsapp', label: 'WhatsApp' },
-                { id: 'messenger', label: 'Messenger' },
-                { id: 'instagram', label: 'Instagram' },
-                { id: 'tiktok', label: 'TikTok' },
-              ] as const
-            ).map((ch) => (
+            {searchQuery && (
               <button
-                key={ch.id}
                 type="button"
-                onClick={() => setMessagingChannel(ch.id)}
-                className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition whitespace-nowrap cursor-pointer border ${
-                  messagingChannel === ch.id
-                    ? 'bg-[var(--ml-accent-teal)] text-white border-transparent'
-                    : 'bg-[var(--ml-surface-soft)] text-[var(--ml-text-secondary)] border-[var(--ml-border)] hover:text-[var(--ml-text-primary)]'
-                }`}
+                onClick={() => setSearchQuery('')}
+                aria-label="Clear search"
+                className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[var(--ml-text-muted)] hover:text-[var(--ml-text-primary)] cursor-pointer"
               >
-                {ch.label}
+                <X className="w-4 h-4" />
               </button>
-            ))}
+            )}
           </div>
 
-          {/* Primary Wave Navigation Tabs */}
+          {/* Primary MOTHERLAND Messenger Tabs (Zero external messengers) */}
           <div className="grid grid-cols-4 gap-1 bg-[var(--ml-surface-soft)] p-1 rounded-xl border border-[var(--ml-border)]">
             {[
-              { id: 'chats', label: 'Chats' },
-              { id: 'groups', label: 'Groups' },
-              { id: 'requests', label: requestCount > 0 ? `Req (${requestCount})` : 'Requests' },
-              { id: 'calls', label: 'Calls' },
+              { id: 'chats', label: 'Chats', count: 0 },
+              { id: 'groups', label: 'Groups', count: 0 },
+              { id: 'friends', label: 'Friends', count: pendingFriendRequests.length },
+              { id: 'calls', label: 'Calls', count: 0 },
             ].map((t) => (
               <button
                 key={t.id}
                 type="button"
+                data-testid={`messenger-tab-${t.id}`}
                 onClick={() => {
-                  setMessagingChannel('wave');
                   setMainTab(t.id as any);
                   if (t.id === 'calls') {
                     api
                       .getCallHistory()
                       .then((res) => setCallsHistory(res.calls || []))
                       .catch(() => {});
+                  } else if (t.id === 'friends') {
+                    void loadFriendsHubData();
                   }
                 }}
-                className={`py-1.5 rounded-lg text-xs font-semibold transition whitespace-nowrap cursor-pointer ${
-                  mainTab === t.id && messagingChannel === 'wave'
+                className={`py-2 rounded-lg text-xs font-semibold transition whitespace-nowrap cursor-pointer flex items-center justify-center gap-1 ${
+                  mainTab === t.id
                     ? 'bg-[var(--ml-accent-teal)] text-white shadow-sm'
                     : 'text-[var(--ml-text-secondary)] hover:text-[var(--ml-text-primary)]'
                 }`}
               >
-                {t.label}
+                <span>{t.label}</span>
+                {t.count > 0 && (
+                  <span
+                    className={`min-w-[16px] h-4 px-1 rounded-full text-[10px] font-bold flex items-center justify-center tabular-nums ${
+                      mainTab === t.id
+                        ? 'bg-white/25 text-white'
+                        : 'bg-[var(--ml-accent-gold)] text-[#13161C]'
+                    }`}
+                  >
+                    {t.count}
+                  </span>
+                )}
               </button>
             ))}
           </div>
 
-          {messagingChannel === 'wave' && (mainTab === 'chats' || mainTab === 'groups') && (
-            <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
-              {(['all', 'unread', 'pinned', 'archived'] as const).map((f) => (
+          {/* Sub-Filters for Chats / Groups */}
+          {(mainTab === 'chats' || mainTab === 'groups') && (
+            <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
+              {(
+                [
+                  { id: 'all', label: 'All' },
+                  { id: 'unread', label: 'Unread' },
+                  { id: 'pinned', label: 'Pinned' },
+                  {
+                    id: 'requests',
+                    label: msgRequestCount > 0 ? `Msg Req (${msgRequestCount})` : 'Msg Req',
+                  },
+                  { id: 'archived', label: 'Archived' },
+                ] as const
+              ).map((f) => (
                 <button
-                  key={f}
+                  key={f.id}
                   type="button"
-                  onClick={() => setSubFilter(f)}
-                  className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold capitalize transition whitespace-nowrap cursor-pointer ${
-                    subFilter === f
+                  onClick={() => setSubFilter(f.id)}
+                  className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold transition whitespace-nowrap cursor-pointer ${
+                    subFilter === f.id
                       ? 'bg-[var(--ml-accent-gold)]/20 text-[var(--ml-accent-gold)] border border-[var(--ml-accent-gold)]/40'
                       : 'text-[var(--ml-text-muted)] hover:bg-[var(--ml-surface-soft)]'
                   }`}
                 >
-                  {f}
+                  {f.label}
+                </button>
+              ))}
+            </div>
+          )}
+
+          {/* Sub-Tabs for Friends & People Social Hub */}
+          {mainTab === 'friends' && (
+            <div className="flex items-center gap-1 overflow-x-auto no-scrollbar pb-0.5">
+              {[
+                { id: 'friends', label: `Friends (${friendsList.length})` },
+                { id: 'requests', label: `Requests (${pendingFriendRequests.length})` },
+                { id: 'suggested', label: `Suggested (${suggestedList.length})` },
+                { id: 'sent', label: `Sent (${sentFriendRequests.length})` },
+              ].map((st) => (
+                <button
+                  key={st.id}
+                  type="button"
+                  data-testid={`messenger-friends-subtab-${st.id}`}
+                  onClick={() => setFriendsSubTab(st.id as any)}
+                  className={`px-2.5 py-1.5 rounded-lg text-[11px] font-semibold transition whitespace-nowrap cursor-pointer ${
+                    friendsSubTab === st.id
+                      ? 'bg-[var(--ml-accent-gold)]/20 text-[var(--ml-accent-gold)] border border-[var(--ml-accent-gold)]/40'
+                      : 'text-[var(--ml-text-muted)] hover:bg-[var(--ml-surface-soft)]'
+                  }`}
+                >
+                  {st.label}
                 </button>
               ))}
             </div>
           )}
         </div>
 
-        {/* Active Online Strip */}
+        {/* Inline Friends Toast & Confirmation Banner */}
+        {friendsFlash && (
+          <div
+            className={`mx-3 mt-2 px-3 py-2 rounded-xl text-xs flex items-center gap-2 ${
+              friendsFlash.isError
+                ? 'bg-red-500/15 border border-red-500/30 text-red-400'
+                : 'bg-[var(--ml-accent-teal)]/15 border border-[var(--ml-accent-teal)]/35 text-[var(--ml-accent-teal)]'
+            }`}
+          >
+            <Check className="w-3.5 h-3.5 shrink-0" />
+            <span className="truncate">{friendsFlash.text}</span>
+          </div>
+        )}
+
+        {confirmPersonAction && (
+          <div className="mx-3 mt-2 p-3 rounded-xl bg-red-500/10 border border-red-500/30 text-xs space-y-2">
+            <p className="text-[var(--ml-text-primary)] font-medium">
+              {confirmPersonAction.type === 'remove'
+                ? `Remove ${confirmPersonAction.name} from your friends?`
+                : `Block ${confirmPersonAction.name}? They will no longer be able to message or view you.`}
+            </p>
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setConfirmPersonAction(null)}
+                className="px-2.5 py-1 rounded-lg bg-[var(--ml-surface)] border border-[var(--ml-border)] text-[var(--ml-text-secondary)] font-semibold cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleConfirmFriendMutation()}
+                className="px-2.5 py-1 rounded-lg bg-red-500 text-white font-bold cursor-pointer"
+              >
+                {confirmPersonAction.type === 'remove' ? 'Remove' : 'Block'}
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Active Online Strip on Chats Tab */}
         {mainTab === 'chats' && !searchQuery && onlineContacts.length > 0 && (
-          <div className="px-3.5 py-2 border-b border-[var(--ml-border)] flex items-center gap-3 overflow-x-auto">
+          <div className="px-3.5 py-2 border-b border-[var(--ml-border)] flex items-center gap-3 overflow-x-auto no-scrollbar">
             {onlineContacts.map((peer) => (
               <button
                 key={peer.id}
                 type="button"
-                onClick={() => handleStartDirectChat(peer.id)}
+                onClick={() => void handleStartDirectChat(peer.id)}
                 className="flex flex-col items-center gap-1 shrink-0 w-14 group cursor-pointer"
               >
                 <div className="relative">
@@ -947,7 +1384,7 @@ export const WaveWorkspace: React.FC<WaveWorkspaceProps> = ({
                     />
                   ) : (
                     <div className="w-11 h-11 rounded-full bg-[var(--ml-accent-teal)]/20 text-[var(--ml-accent-teal)] flex items-center justify-center font-bold text-sm ring-2 ring-[var(--ml-accent-teal)]/50">
-                      {(peer.displayName || 'W').slice(0, 1).toUpperCase()}
+                      {(peer.displayName || 'M').slice(0, 1).toUpperCase()}
                     </div>
                   )}
                   <span className="absolute bottom-0 right-0 w-3 h-3 rounded-full bg-emerald-400 border-2 border-[var(--ml-surface)]" />
@@ -962,79 +1399,299 @@ export const WaveWorkspace: React.FC<WaveWorkspaceProps> = ({
 
         {/* Sidebar Scrollable Body */}
         <div className="flex-1 overflow-y-auto p-2 space-y-1">
-          {/* People Quick-Start Results when searching */}
+          {/* Real MOTHERLAND Users Search Results (Always surfaces real users with Add Friend + Message) */}
           {searchQuery.trim() && (
-            <div className="mb-2 pb-2 border-b border-[var(--ml-border)]">
-              <p className="px-2.5 py-1 text-[10px] font-bold uppercase tracking-wider text-[var(--ml-text-muted)]">
-                {isSearchingPeople ? 'Searching MOTHERLAND users...' : 'People on MOTHERLAND'}
-              </p>
-              {searchedPeople.map((person) => (
-                <button
-                  key={person.id}
-                  type="button"
-                  onClick={() => handleStartDirectChat(person.id)}
-                  className="w-full flex items-center justify-between gap-2.5 px-2.5 py-2 rounded-xl hover:bg-[var(--ml-surface-soft)] transition text-left cursor-pointer"
-                >
-                  <div className="flex items-center gap-2.5 min-w-0">
-                    {person.avatar ? (
-                      <img src={person.avatar} alt={person.displayName} className="w-9 h-9 rounded-full object-cover shrink-0" />
-                    ) : (
-                      <div className="w-9 h-9 rounded-full bg-[var(--ml-accent-teal)]/20 text-[var(--ml-accent-teal)] flex items-center justify-center font-bold text-xs shrink-0">
-                        {(person.displayName || 'W').slice(0, 1).toUpperCase()}
+            <div className="mb-2 pb-2 border-b border-[var(--ml-border)] space-y-1">
+              <div className="px-2.5 py-1 flex items-center justify-between">
+                <p className="text-[10px] font-bold uppercase tracking-wider text-[var(--ml-text-muted)]">
+                  {isSearchingPeople ? 'Searching real users...' : `People on MOTHERLAND (${searchedPeople.length})`}
+                </p>
+                {isSearchingPeople && <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--ml-accent-teal)]" />}
+              </div>
+
+              {!isSearchingPeople && searchedPeople.length === 0 ? (
+                <p className="px-3 py-3 text-xs text-[var(--ml-text-muted)]">
+                  No registered users found matching &ldquo;{searchQuery.trim()}&rdquo;.
+                </p>
+              ) : (
+                searchedPeople.map((person) => (
+                  <div
+                    key={person.id}
+                    onClick={() => setViewingPerson(person)}
+                    role="button"
+                    tabIndex={0}
+                    onKeyDown={(e) => e.key === 'Enter' && setViewingPerson(person)}
+                    className="w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl hover:bg-[var(--ml-surface-soft)] transition text-left cursor-pointer"
+                  >
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <div className="relative shrink-0">
+                        {person.avatar ? (
+                          <img src={person.avatar} alt={person.displayName} className="w-9 h-9 rounded-full object-cover" />
+                        ) : (
+                          <div className="w-9 h-9 rounded-full bg-[var(--ml-accent-teal)]/20 text-[var(--ml-accent-teal)] flex items-center justify-center font-bold text-xs">
+                            {(person.displayName || 'M').slice(0, 1).toUpperCase()}
+                          </div>
+                        )}
+                        {isPeerOnline(person) && (
+                          <span className="absolute bottom-0 right-0 w-2.5 h-2.5 rounded-full bg-emerald-400 border-2 border-[var(--ml-surface)]" />
+                        )}
                       </div>
-                    )}
-                    <div className="min-w-0">
-                      <p className="text-xs font-semibold text-[var(--ml-text-primary)] truncate">{person.displayName}</p>
-                      <p className="text-[11px] text-[var(--ml-text-muted)] truncate">@{person.username}</p>
+                      <div className="min-w-0">
+                        <p className="text-xs font-semibold text-[var(--ml-text-primary)] truncate">{person.displayName}</p>
+                        <p className="text-[11px] text-[var(--ml-text-muted)] truncate">@{person.username}</p>
+                      </div>
                     </div>
+                    {renderUserFriendAction(person, true)}
                   </div>
-                  <UserPlus className="w-4 h-4 text-[var(--ml-accent-teal)] shrink-0" />
-                </button>
-              ))}
+                ))
+              )}
             </div>
           )}
 
-          {/* External Messaging Channel Official API Status (Never Fabricates Fake Chats) */}
-          {messagingChannel !== 'wave' ? (
-            <div className="p-4 m-1 rounded-2xl bg-[var(--ml-surface-soft)] border border-[var(--ml-border)] space-y-2.5 text-left">
-              <div className="flex items-center gap-2">
-                <ShieldCheck className="w-4 h-4 text-[var(--ml-accent-teal)] shrink-0" />
-                <h4 className="text-xs font-bold text-[var(--ml-text-primary)] capitalize">
-                  {messagingChannel === 'whatsapp' ? 'WhatsApp Business Cloud API' : `${messagingChannel} Messaging API`}
-                </h4>
+          {/* TAB: FRIENDS & PEOPLE HUB */}
+          {mainTab === 'friends' ? (
+            isLoadingFriends && friendsList.length === 0 && pendingFriendRequests.length === 0 && suggestedList.length === 0 ? (
+              <div className="py-12 flex justify-center text-[var(--ml-accent-teal)]">
+                <Loader2 className="w-6 h-6 animate-spin" />
               </div>
-              <p className="text-[11px] text-[var(--ml-text-secondary)] leading-relaxed">
-                {messagingChannel === 'whatsapp'
-                  ? 'Requires verified Meta Business Cloud API webhook & Business Phone Number ID to sync conversations.'
-                  : messagingChannel === 'messenger'
-                  ? 'Requires Meta App Review with pages_messaging OAuth permission to bridge external chats.'
-                  : messagingChannel === 'instagram'
-                  ? 'Requires Instagram Professional account & instagram_manage_messages OAuth token.'
-                  : 'TikTok Third-Party Direct Message API access is restricted to approved official TikTok partner apps.'}
-              </p>
-              <div className="flex items-center justify-between pt-1">
-                <span className="text-[10px] font-semibold px-2 py-0.5 rounded bg-amber-500/15 text-amber-400 border border-amber-500/30">
-                  Not Connected (OAuth Required)
-                </span>
-                <button
-                  type="button"
-                  onClick={() => setMessagingChannel('wave')}
-                  className="text-[11px] font-bold text-[var(--ml-accent-teal)] hover:underline"
+            ) : friendsSubTab === 'friends' ? (
+              filteredFriends.length === 0 ? (
+                <div className="text-center py-10 px-4 text-xs text-[var(--ml-text-muted)] space-y-2.5">
+                  <Users className="w-8 h-8 mx-auto opacity-35" />
+                  <p>
+                    {searchQuery
+                      ? 'No matching friends found.'
+                      : 'No confirmed friends yet. Check Suggested or search a MOTHERLAND user above!'}
+                  </p>
+                </div>
+              ) : (
+                filteredFriends.map((friend) => (
+                  <div
+                    key={friend.id}
+                    onClick={() => setViewingPerson(friend)}
+                    role="button"
+                    tabIndex={0}
+                    onKeyDown={(e) => e.key === 'Enter' && setViewingPerson(friend)}
+                    className="flex items-center justify-between gap-2 px-2.5 py-2.5 rounded-2xl hover:bg-[var(--ml-surface-soft)] transition cursor-pointer"
+                  >
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <div className="relative shrink-0">
+                        {friend.avatar ? (
+                          <img src={friend.avatar} alt={friend.displayName} className="w-11 h-11 rounded-full object-cover" />
+                        ) : (
+                          <div className="w-11 h-11 rounded-full bg-[var(--ml-accent-teal)]/20 text-[var(--ml-accent-teal)] flex items-center justify-center font-bold text-sm">
+                            {(friend.displayName || 'M').slice(0, 1).toUpperCase()}
+                          </div>
+                        )}
+                        {isPeerOnline(friend) && (
+                          <span className="absolute bottom-0 right-0 w-3 h-3 rounded-full bg-emerald-400 border-2 border-[var(--ml-surface)]" />
+                        )}
+                      </div>
+                      <div className="min-w-0">
+                        <p className="text-sm font-semibold text-[var(--ml-text-primary)] truncate">{friend.displayName}</p>
+                        <p className="text-[11px] text-[var(--ml-text-muted)] truncate">
+                          @{friend.username}
+                          {friend.mutualFriendsCount ? ` · ${friend.mutualFriendsCount} mutual` : ''}
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-1 shrink-0" onClick={(e) => e.stopPropagation()}>
+                      {onStartCall && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => void handleDirectCallUser(friend.id, 'audio')}
+                            title="Audio Call"
+                            aria-label={`Audio call ${friend.displayName}`}
+                            className="w-8 h-8 rounded-xl bg-[var(--ml-surface-soft)] hover:bg-[var(--ml-accent-teal)] text-[var(--ml-accent-teal)] hover:text-white border border-[var(--ml-border)] flex items-center justify-center transition cursor-pointer"
+                          >
+                            <Phone className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleDirectCallUser(friend.id, 'video')}
+                            title="Video Call"
+                            aria-label={`Video call ${friend.displayName}`}
+                            className="w-8 h-8 rounded-xl bg-[var(--ml-surface-soft)] hover:bg-[var(--ml-accent-teal)] text-[var(--ml-accent-teal)] hover:text-white border border-[var(--ml-border)] flex items-center justify-center transition cursor-pointer"
+                          >
+                            <Video className="w-3.5 h-3.5" />
+                          </button>
+                        </>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => void handleStartDirectChat(friend.id)}
+                        title={`Message ${friend.displayName}`}
+                        aria-label={`Message ${friend.displayName}`}
+                        className="w-8 h-8 rounded-xl bg-[var(--ml-accent-teal)] text-white flex items-center justify-center hover:opacity-90 cursor-pointer"
+                      >
+                        <MessageSquare className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setConfirmPersonAction({ type: 'remove', userId: friend.id, name: friend.displayName })
+                        }
+                        title="Remove Friend"
+                        aria-label={`Remove ${friend.displayName}`}
+                        className="w-8 h-8 rounded-xl bg-[var(--ml-surface-soft)] hover:bg-red-500/15 text-[var(--ml-text-muted)] hover:text-red-400 border border-[var(--ml-border)] flex items-center justify-center transition cursor-pointer"
+                      >
+                        <UserX className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                ))
+              )
+            ) : friendsSubTab === 'requests' ? (
+              pendingFriendRequests.length === 0 ? (
+                <div className="text-center py-10 px-4 text-xs text-[var(--ml-text-muted)]">
+                  No incoming friend requests right now.
+                </div>
+              ) : (
+                pendingFriendRequests.map((req) => (
+                  <div
+                    key={req.id}
+                    className="flex items-center justify-between gap-2.5 px-2.5 py-2.5 rounded-2xl bg-[var(--ml-surface-soft)]/55 border border-[var(--ml-border)]"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => setViewingPerson(req.sender)}
+                      className="flex items-center gap-2.5 min-w-0 text-left cursor-pointer"
+                    >
+                      {req.sender.avatar ? (
+                        <img src={req.sender.avatar} alt={req.sender.displayName} className="w-10 h-10 rounded-full object-cover shrink-0" />
+                      ) : (
+                        <div className="w-10 h-10 rounded-full bg-[var(--ml-accent-teal)]/20 text-[var(--ml-accent-teal)] flex items-center justify-center font-bold text-sm shrink-0">
+                          {(req.sender.displayName || 'M').slice(0, 1).toUpperCase()}
+                        </div>
+                      )}
+                      <div className="min-w-0">
+                        <p className="text-xs font-bold text-[var(--ml-text-primary)] truncate">{req.sender.displayName}</p>
+                        <p className="text-[11px] text-[var(--ml-text-muted)] truncate">@{req.sender.username}</p>
+                      </div>
+                    </button>
+
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => void handleRespondFriendRequest(req.id, 'accept')}
+                        className="min-h-[34px] px-2.5 rounded-xl bg-[var(--ml-accent-teal)] text-white text-[11px] font-bold flex items-center gap-1 cursor-pointer"
+                      >
+                        <Check className="w-3.5 h-3.5" />
+                        <span>Accept</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleRespondFriendRequest(req.id, 'reject')}
+                        title="Decline"
+                        aria-label="Decline friend request"
+                        className="w-8 h-8 rounded-xl bg-[var(--ml-surface)] border border-[var(--ml-border)] text-[var(--ml-text-secondary)] hover:text-red-400 flex items-center justify-center cursor-pointer"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                ))
+              )
+            ) : friendsSubTab === 'suggested' ? (
+              suggestedList.length === 0 ? (
+                <div
+                  data-testid="empty-suggested-friends"
+                  className="text-center py-10 px-4 text-xs text-[var(--ml-text-muted)] space-y-2"
                 >
-                  Return to WAVE
-                </button>
+                  <Sparkles className="w-7 h-7 mx-auto opacity-35" />
+                  <p className="font-medium text-[var(--ml-text-secondary)]">No suggested users right now.</p>
+                  <p>Only real MOTHERLAND accounts appear here. Search by name or @username above to find someone.</p>
+                </div>
+              ) : (
+                suggestedList.map((user) => (
+                  <div
+                    key={user.id}
+                    onClick={() => setViewingPerson(user)}
+                    role="button"
+                    tabIndex={0}
+                    onKeyDown={(e) => e.key === 'Enter' && setViewingPerson(user)}
+                    className="flex items-center justify-between gap-2.5 px-2.5 py-2.5 rounded-2xl hover:bg-[var(--ml-surface-soft)] transition cursor-pointer"
+                  >
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <div className="relative shrink-0">
+                        {user.avatar ? (
+                          <img src={user.avatar} alt={user.displayName} className="w-10 h-10 rounded-full object-cover" />
+                        ) : (
+                          <div className="w-10 h-10 rounded-full bg-[var(--ml-accent-teal)]/20 text-[var(--ml-accent-teal)] flex items-center justify-center font-bold text-sm">
+                            {(user.displayName || 'M').slice(0, 1).toUpperCase()}
+                          </div>
+                        )}
+                        {isPeerOnline(user) && (
+                          <span className="absolute bottom-0 right-0 w-2.5 h-2.5 rounded-full bg-emerald-400 border-2 border-[var(--ml-surface)]" />
+                        )}
+                      </div>
+                      <div className="min-w-0">
+                        <p className="text-xs font-bold text-[var(--ml-text-primary)] truncate">{user.displayName}</p>
+                        <p className="text-[11px] text-[var(--ml-text-muted)] truncate">
+                          @{user.username}
+                          {user.mutualFriendsCount ? ` · ${user.mutualFriendsCount} mutual` : ''}
+                        </p>
+                      </div>
+                    </div>
+
+                    {renderUserFriendAction(user, true)}
+                  </div>
+                ))
+              )
+            ) : sentFriendRequests.length === 0 ? (
+              <div className="text-center py-10 px-4 text-xs text-[var(--ml-text-muted)]">
+                No outgoing pending friend requests.
               </div>
-            </div>
+            ) : (
+              sentFriendRequests.map((req) => {
+                const target = req.recipient || req.sender;
+                return (
+                  <div
+                    key={req.id}
+                    className="flex items-center justify-between gap-2.5 px-2.5 py-2.5 rounded-2xl hover:bg-[var(--ml-surface-soft)] transition"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => target && setViewingPerson(target)}
+                      className="flex items-center gap-2.5 min-w-0 text-left cursor-pointer"
+                    >
+                      {target?.avatar ? (
+                        <img src={target.avatar} alt={target.displayName} className="w-10 h-10 rounded-full object-cover shrink-0" />
+                      ) : (
+                        <div className="w-10 h-10 rounded-full bg-[var(--ml-accent-teal)]/20 text-[var(--ml-accent-teal)] flex items-center justify-center font-bold text-sm shrink-0">
+                          {(target?.displayName || 'M').slice(0, 1).toUpperCase()}
+                        </div>
+                      )}
+                      <div className="min-w-0">
+                        <p className="text-xs font-bold text-[var(--ml-text-primary)] truncate">{target?.displayName || 'User'}</p>
+                        <p className="text-[11px] text-[var(--ml-text-muted)] truncate">@{target?.username || 'user'}</p>
+                      </div>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => void handleRespondFriendRequest(req.id, 'cancel')}
+                      className="min-h-[34px] px-2.5 rounded-xl bg-[var(--ml-surface-soft)] hover:bg-red-500/15 border border-[var(--ml-border)] text-[11px] font-bold text-[var(--ml-text-secondary)] hover:text-red-400 flex items-center gap-1 cursor-pointer shrink-0"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                      <span>Cancel</span>
+                    </button>
+                  </div>
+                );
+              })
+            )
           ) : mainTab === 'calls' ? (
             callsHistory.length === 0 ? (
               <div className="text-center py-12 px-4 text-sm text-[var(--ml-text-muted)]">
                 <Phone className="w-8 h-8 mx-auto mb-2 opacity-35" />
-                No Wave audio or video calls recorded yet.
+                No audio or video calls recorded yet.
               </div>
             ) : (
               callsHistory.map((rec) => {
                 const isCaller = rec.callerId === currentUser.id;
-                const peerTitle = isCaller ? rec.calleeName || 'Wave Member' : rec.callerName;
+                const peerTitle = isCaller ? rec.calleeName || 'MOTHERLAND User' : rec.callerName;
                 const peerAvatar = isCaller ? rec.calleeAvatar || rec.callerAvatar : rec.callerAvatar;
                 const matchingConv = conversations.find((c) => c.id === rec.conversationId);
                 return (
@@ -1047,7 +1704,7 @@ export const WaveWorkspace: React.FC<WaveWorkspaceProps> = ({
                         <img src={peerAvatar} alt={peerTitle} className="w-10 h-10 rounded-full object-cover shrink-0" />
                       ) : (
                         <div className="w-10 h-10 rounded-full bg-[var(--ml-accent-teal)]/20 text-[var(--ml-accent-teal)] flex items-center justify-center font-bold text-sm shrink-0">
-                          {(peerTitle || 'W').slice(0, 1).toUpperCase()}
+                          {(peerTitle || 'M').slice(0, 1).toUpperCase()}
                         </div>
                       )}
                       <div className="min-w-0">
@@ -1082,13 +1739,26 @@ export const WaveWorkspace: React.FC<WaveWorkspaceProps> = ({
               })
             )
           ) : isLoading && conversations.length === 0 ? (
-            <p className="text-center py-10 text-sm text-[var(--ml-text-muted)]">Loading Wave chats...</p>
+            <p className="text-center py-10 text-sm text-[var(--ml-text-muted)]">Loading conversations...</p>
           ) : visibleConversations.length === 0 ? (
-            <div className="text-center py-12 px-4 text-sm text-[var(--ml-text-muted)]">
-              <WaveLogo size={36} className="mx-auto mb-2.5 opacity-60" />
-              {mainTab === 'requests'
-                ? 'No pending Wave message requests.'
-                : 'No conversations here yet. Search a MOTHERLAND user above to start waving!'}
+            <div className="text-center py-12 px-4 text-sm text-[var(--ml-text-muted)] space-y-2.5">
+              <WaveLogo size={40} className="mx-auto opacity-75" />
+              <p>
+                {subFilter === 'requests'
+                  ? 'No pending message requests.'
+                  : 'No conversations yet. Search a MOTHERLAND user above or check Friends to start chatting!'}
+              </p>
+              <button
+                type="button"
+                onClick={() => {
+                  setMainTab('friends');
+                  setFriendsSubTab(pendingFriendRequests.length > 0 ? 'requests' : 'suggested');
+                }}
+                className="px-3.5 py-2 rounded-xl bg-[var(--ml-accent-teal)]/15 text-[var(--ml-accent-teal)] border border-[var(--ml-accent-teal)]/35 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <Users className="w-3.5 h-3.5" />
+                <span>Browse Friends &amp; People</span>
+              </button>
             </div>
           ) : (
             visibleConversations.map((conv) => {
@@ -1106,7 +1776,7 @@ export const WaveWorkspace: React.FC<WaveWorkspaceProps> = ({
                 <button
                   key={conv.id}
                   type="button"
-                  onClick={() => openThread(conv)}
+                  onClick={() => void openThread(conv)}
                   className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-2xl text-left transition cursor-pointer ${
                     isSelected
                       ? 'bg-[var(--ml-accent-teal)]/15 border border-[var(--ml-accent-teal)]/35'
@@ -1180,28 +1850,153 @@ export const WaveWorkspace: React.FC<WaveWorkspaceProps> = ({
         </div>
       </aside>
 
-      {/* RIGHT PANE: ACTIVE CONVERSATION */}
+      {/* RIGHT PANE: ACTIVE CONVERSATION OR PERSON PROFILE INSPECTOR */}
       <main
         className={`${
           mobileShowThread ? 'flex' : 'hidden md:flex'
         } flex-1 min-w-0 w-full flex-col h-full bg-[var(--ml-bg)] relative overflow-x-hidden`}
       >
-        {!activeConversation ? (
+        {viewingPerson && !mobileShowThread ? (
+          <div className="flex-1 overflow-y-auto p-6 flex items-center justify-center">
+            <div className="w-full max-w-md rounded-3xl bg-[var(--ml-surface)] border border-[var(--ml-border)] overflow-hidden shadow-xl">
+              <div className="h-28 bg-[var(--ml-surface-soft)] relative">
+                {viewingPerson.coverImage ? (
+                  <img src={viewingPerson.coverImage} alt={viewingPerson.displayName} className="w-full h-full object-cover" />
+                ) : (
+                  <div className="w-full h-full bg-gradient-to-br from-[#0F2942] via-[#1B5164] to-[#1D6A68]" />
+                )}
+                <button
+                  type="button"
+                  onClick={() => setViewingPerson(null)}
+                  aria-label="Close profile preview"
+                  className="absolute top-3 right-3 w-9 h-9 rounded-full bg-black/50 text-white flex items-center justify-center cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+              <div className="p-5 -mt-10 relative space-y-4">
+                <div className="flex items-end justify-between gap-3">
+                  {viewingPerson.avatar ? (
+                    <img
+                      src={viewingPerson.avatar}
+                      alt={viewingPerson.displayName}
+                      className="w-20 h-20 rounded-2xl object-cover border-2 border-[var(--ml-accent-gold)] shadow-lg bg-[var(--ml-surface)]"
+                    />
+                  ) : (
+                    <div className="w-20 h-20 rounded-2xl border-2 border-[var(--ml-accent-gold)] shadow-lg bg-[var(--ml-surface)] flex items-center justify-center text-2xl font-bold text-[var(--ml-accent-teal)]">
+                      {viewingPerson.displayName?.[0] || 'U'}
+                    </div>
+                  )}
+                  <div className="flex items-center gap-1.5">
+                    {renderUserFriendAction(viewingPerson, false)}
+                  </div>
+                </div>
+
+                <div>
+                  <div className="flex items-center gap-1.5">
+                    <h3 className="text-lg font-bold text-[var(--ml-text-primary)]">{viewingPerson.displayName}</h3>
+                    {viewingPerson.isVerified && <Shield className="w-4 h-4 text-[var(--ml-accent-teal)]" />}
+                  </div>
+                  <p className="text-xs text-[var(--ml-text-secondary)]">@{viewingPerson.username}</p>
+                </div>
+
+                {viewingPerson.bio && (
+                  <p className="text-xs text-[var(--ml-text-primary)] leading-relaxed">{viewingPerson.bio}</p>
+                )}
+
+                <div className="flex flex-wrap gap-3 text-[11px] text-[var(--ml-text-secondary)]">
+                  {viewingPerson.location && (
+                    <span className="flex items-center gap-1">
+                      <MapPin className="w-3.5 h-3.5 text-[var(--ml-accent-teal)]" />
+                      {viewingPerson.location}
+                    </span>
+                  )}
+                  {viewingPerson.work && (
+                    <span className="flex items-center gap-1">
+                      <Briefcase className="w-3.5 h-3.5 text-[var(--ml-accent-gold)]" />
+                      {viewingPerson.work}
+                    </span>
+                  )}
+                </div>
+
+                <div className="pt-3 border-t border-[var(--ml-border)] flex items-center justify-between gap-2 text-xs">
+                  <div className="flex items-center gap-4">
+                    <span>
+                      <strong className="text-[var(--ml-text-primary)]">{viewingPerson.friendsCount}</strong>{' '}
+                      <span className="text-[var(--ml-text-secondary)]">Friends</span>
+                    </span>
+                    <span>
+                      <strong className="text-[var(--ml-text-primary)]">{viewingPerson.followersCount}</strong>{' '}
+                      <span className="text-[var(--ml-text-secondary)]">Supporters</span>
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => void handleToggleSupport(viewingPerson.id)}
+                      className="px-2.5 py-1.5 rounded-xl bg-[var(--ml-surface-soft)] border border-[var(--ml-border)] text-[11px] font-semibold flex items-center gap-1 hover:border-[var(--ml-accent-gold)] cursor-pointer"
+                    >
+                      <UserCheck className="w-3.5 h-3.5 text-[var(--ml-accent-gold)]" />
+                      <span>{viewingPerson.isFollowing ? 'Supporting' : 'Support'}</span>
+                    </button>
+                    {viewingPerson.relationshipStatus === 'friend' && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setConfirmPersonAction({
+                            type: 'remove',
+                            userId: viewingPerson.id,
+                            name: viewingPerson.displayName,
+                          })
+                        }
+                        title="Remove friend"
+                        className="p-2 rounded-xl bg-[var(--ml-surface-soft)] border border-[var(--ml-border)] text-[var(--ml-text-secondary)] hover:text-red-400 cursor-pointer"
+                      >
+                        <UserX className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setConfirmPersonAction({
+                          type: 'block',
+                          userId: viewingPerson.id,
+                          name: viewingPerson.displayName,
+                        })
+                      }
+                      title="Block user"
+                      className="p-2 rounded-xl bg-[var(--ml-surface-soft)] border border-[var(--ml-border)] text-[var(--ml-text-secondary)] hover:text-red-400 cursor-pointer"
+                    >
+                      <Ban className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        ) : !activeConversation ? (
           <div className="flex-1 flex flex-col items-center justify-center p-8 text-center">
-            <WaveLogo size={64} className="mb-4" />
+            <WaveLogo size={68} className="mb-4" />
             <h3 className="font-display font-bold text-xl text-[var(--ml-text-primary)] mb-2">
-              MOTHERLAND WAVE
+              MOTHERLAND Messenger
             </h3>
             <p className="text-sm text-[var(--ml-text-secondary)] max-w-md mb-5">
-              Select a conversation, create a group circle, send voice waveform notes, share files, or launch a WebRTC audio/video call.
+              Connect with real friends, manage friend requests, chat with voice notes and files, create group circles, or start crisp audio &amp; video calls.
             </p>
             <div className="flex flex-wrap items-center justify-center gap-2.5">
+              <button
+                type="button"
+                onClick={() => setMainTab('friends')}
+                className="px-4 py-2.5 rounded-xl bg-[var(--ml-surface)] border border-[var(--ml-border)] text-[var(--ml-text-primary)] text-xs font-semibold inline-flex items-center gap-2 hover:border-[var(--ml-accent-teal)] cursor-pointer"
+              >
+                <Users className="w-4 h-4 text-[var(--ml-accent-teal)]" /> Friends &amp; Requests
+              </button>
               <button
                 type="button"
                 onClick={() => setShowCreateGroup(true)}
                 className="px-4 py-2.5 rounded-xl bg-[var(--ml-accent-teal)] text-white text-xs font-semibold inline-flex items-center gap-2 hover:opacity-90 cursor-pointer"
               >
-                <Users className="w-4 h-4" /> New Wave Group
+                <UserPlus className="w-4 h-4" /> New Group Chat
               </button>
             </div>
           </div>
@@ -1216,45 +2011,51 @@ export const WaveWorkspace: React.FC<WaveWorkspaceProps> = ({
                     setMobileShowThread(false);
                     setShowInfoDrawer(false);
                   }}
-                  aria-label="Back to Wave chats"
+                  aria-label="Back to Messenger list"
                   className="md:hidden w-10 h-10 rounded-xl flex items-center justify-center hover:bg-[var(--ml-surface-soft)] cursor-pointer shrink-0"
                 >
                   <ArrowLeft className="w-5 h-5" />
                 </button>
 
-                <div className="relative shrink-0">
-                  {getConvAvatar(activeConversation) ? (
-                    <img
-                      src={getConvAvatar(activeConversation)}
-                      alt={getConvTitle(activeConversation)}
-                      className="w-10 h-10 rounded-full object-cover"
-                    />
-                  ) : (
-                    <div className="w-10 h-10 rounded-full bg-[var(--ml-accent-teal)]/20 text-[var(--ml-accent-teal)] flex items-center justify-center font-bold text-sm">
-                      {(getConvTitle(activeConversation) || 'W').slice(0, 1).toUpperCase()}
-                    </div>
-                  )}
-                  {activePeerOnline && (
-                    <span className="absolute bottom-0 right-0 w-2.5 h-2.5 rounded-full bg-emerald-400 border-2 border-[var(--ml-surface)]" />
-                  )}
-                </div>
+                <button
+                  type="button"
+                  onClick={() => activePeer && setViewingPerson(activePeer)}
+                  className="flex items-center gap-2.5 min-w-0 text-left cursor-pointer"
+                >
+                  <div className="relative shrink-0">
+                    {getConvAvatar(activeConversation) ? (
+                      <img
+                        src={getConvAvatar(activeConversation)}
+                        alt={getConvTitle(activeConversation)}
+                        className="w-10 h-10 rounded-full object-cover"
+                      />
+                    ) : (
+                      <div className="w-10 h-10 rounded-full bg-[var(--ml-accent-teal)]/20 text-[var(--ml-accent-teal)] flex items-center justify-center font-bold text-sm">
+                        {(getConvTitle(activeConversation) || 'M').slice(0, 1).toUpperCase()}
+                      </div>
+                    )}
+                    {activePeerOnline && (
+                      <span className="absolute bottom-0 right-0 w-2.5 h-2.5 rounded-full bg-emerald-400 border-2 border-[var(--ml-surface)]" />
+                    )}
+                  </div>
 
-                <div className="min-w-0">
-                  <h4 className="font-display font-bold text-sm text-[var(--ml-text-primary)] truncate">
-                    {getConvTitle(activeConversation)}
-                  </h4>
-                  <p className="text-[11px] text-[var(--ml-text-secondary)] truncate">
-                    {isPeerTyping
-                      ? `${typingEntry?.userName.split(' ')[0]} is typing...`
-                      : activeConversation.isGroup
-                      ? `${activeConversation.participants.length} members`
-                      : activePeerOnline
-                      ? 'Active now on Wave'
-                      : activePeer?.lastActiveAt && activePeer.privacy?.showLastSeen !== false
-                      ? `Last seen ${formatShortTime(activePeer.lastActiveAt)}`
-                      : `@${activePeer?.username || 'wave'}`}
-                  </p>
-                </div>
+                  <div className="min-w-0">
+                    <h4 className="font-display font-bold text-sm text-[var(--ml-text-primary)] truncate">
+                      {getConvTitle(activeConversation)}
+                    </h4>
+                    <p className="text-[11px] text-[var(--ml-text-secondary)] truncate">
+                      {isPeerTyping
+                        ? `${typingEntry?.userName.split(' ')[0]} is typing...`
+                        : activeConversation.isGroup
+                        ? `${activeConversation.participants.length} members`
+                        : activePeerOnline
+                        ? 'Active now'
+                        : activePeer?.lastActiveAt && activePeer.privacy?.showLastSeen !== false
+                        ? `Last seen ${formatShortTime(activePeer.lastActiveAt)}`
+                        : `@${activePeer?.username || 'member'}`}
+                    </p>
+                  </div>
+                </button>
               </div>
 
               <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
@@ -1263,8 +2064,8 @@ export const WaveWorkspace: React.FC<WaveWorkspaceProps> = ({
                     <button
                       type="button"
                       onClick={() => onStartCall(activeConversation, 'audio')}
-                      title="Start Wave Audio Call"
-                      aria-label="Start Wave Audio Call"
+                      title="Start Audio Call"
+                      aria-label="Start Audio Call"
                       className="w-10 h-10 rounded-xl hover:bg-[var(--ml-surface-soft)] text-[var(--ml-accent-teal)] flex items-center justify-center transition cursor-pointer"
                     >
                       <Phone className="w-4 h-4" />
@@ -1272,8 +2073,8 @@ export const WaveWorkspace: React.FC<WaveWorkspaceProps> = ({
                     <button
                       type="button"
                       onClick={() => onStartCall(activeConversation, 'video')}
-                      title="Start Wave Video Call"
-                      aria-label="Start Wave Video Call"
+                      title="Start Video Call"
+                      aria-label="Start Video Call"
                       className="w-10 h-10 rounded-xl hover:bg-[var(--ml-surface-soft)] text-[var(--ml-accent-teal)] flex items-center justify-center transition cursor-pointer"
                     >
                       <Video className="w-4 h-4" />
@@ -1386,24 +2187,24 @@ export const WaveWorkspace: React.FC<WaveWorkspaceProps> = ({
                   <ShieldCheck className="w-5 h-5 text-[var(--ml-accent-gold)] shrink-0 mt-0.5" />
                   <div>
                     <p className="text-xs font-bold text-[var(--ml-text-primary)]">
-                      Wave Message Request
+                      Message Request
                     </p>
                     <p className="text-xs text-[var(--ml-text-secondary)]">
-                      {activePeer?.displayName || 'This user'} isn&apos;t in your friends list yet. Accept to reply or launch calls.
+                      {activePeer?.displayName || 'This user'} isn&apos;t in your friends list yet. Accept to reply or start calls.
                     </p>
                   </div>
                 </div>
                 <div className="flex items-center gap-2 shrink-0">
                   <button
                     type="button"
-                    onClick={() => handleRespondRequest('decline')}
+                    onClick={() => void handleRespondMessageRequest('decline')}
                     className="px-3.5 py-2 rounded-xl border border-red-500/35 text-red-400 text-xs font-semibold hover:bg-red-500/10 cursor-pointer"
                   >
                     Decline
                   </button>
                   <button
                     type="button"
-                    onClick={() => handleRespondRequest('accept')}
+                    onClick={() => void handleRespondMessageRequest('accept')}
                     className="px-4 py-2 rounded-xl bg-[var(--ml-accent-teal)] text-white text-xs font-semibold hover:opacity-90 cursor-pointer"
                   >
                     Accept
@@ -1417,7 +2218,7 @@ export const WaveWorkspace: React.FC<WaveWorkspaceProps> = ({
               ref={messagesScrollRef}
               onScroll={(e) => {
                 if (e.currentTarget.scrollTop < 60 && hasMoreOlder && !isLoadingOlder) {
-                  loadOlderMessages();
+                  void loadOlderMessages();
                 }
               }}
               className="flex-1 overflow-y-auto px-3 sm:px-5 py-4 space-y-3"
@@ -1426,7 +2227,7 @@ export const WaveWorkspace: React.FC<WaveWorkspaceProps> = ({
                 <div className="flex justify-center pb-2">
                   <button
                     type="button"
-                    onClick={loadOlderMessages}
+                    onClick={() => void loadOlderMessages()}
                     disabled={isLoadingOlder}
                     className="px-3.5 py-1.5 rounded-xl bg-[var(--ml-surface)] border border-[var(--ml-border)] text-xs font-semibold text-[var(--ml-text-secondary)] inline-flex items-center gap-1 hover:border-[var(--ml-accent-teal)] cursor-pointer"
                   >
@@ -1487,7 +2288,7 @@ export const WaveWorkspace: React.FC<WaveWorkspaceProps> = ({
                           />
                         ) : (
                           <div className="w-7 h-7 rounded-full bg-[var(--ml-accent-teal)]/20 text-[var(--ml-accent-teal)] flex items-center justify-center font-bold text-[10px] shrink-0 mb-1">
-                            {(msg.senderName || 'W').slice(0, 1).toUpperCase()}
+                            {(msg.senderName || 'M').slice(0, 1).toUpperCase()}
                           </div>
                         )
                       )}
@@ -1497,7 +2298,7 @@ export const WaveWorkspace: React.FC<WaveWorkspaceProps> = ({
                           isHighlighted ? 'ring-2 ring-orange-400 scale-[1.01]' : ''
                         } ${
                           isOwn
-                            ? 'bg-gradient-to-br from-[#1B3C59] via-[#1F6E6C] to-[#EA580C]/90 text-white rounded-br-sm border border-orange-400/35'
+                            ? 'bg-gradient-to-br from-[#122B46] via-[#1B5E5E] to-[#26847D] text-white rounded-br-sm border border-[#C9A25B]/35'
                             : 'bg-[var(--ml-surface)] text-[var(--ml-text-primary)] rounded-bl-sm border border-[var(--ml-border)]'
                         }`}
                       >
@@ -1513,7 +2314,7 @@ export const WaveWorkspace: React.FC<WaveWorkspaceProps> = ({
                           </p>
                         )}
 
-                        {/* Quoted Reply Block (Tap to scroll to parent message) */}
+                        {/* Quoted Reply Block */}
                         {msg.replyTo && !msg.isDeleted && (
                           <button
                             type="button"
@@ -1524,9 +2325,7 @@ export const WaveWorkspace: React.FC<WaveWorkspaceProps> = ({
                                 : 'bg-[var(--ml-surface-soft)] border-[var(--ml-accent-teal)] text-[var(--ml-text-primary)] hover:opacity-90'
                             }`}
                           >
-                            <p className="text-[10px] font-bold truncate">
-                              {msg.replyTo.senderName}
-                            </p>
+                            <p className="text-[10px] font-bold truncate">{msg.replyTo.senderName}</p>
                             <div className="text-[11px] opacity-80 truncate">
                               <FireRichText text={msg.replyTo.text} emojiSize="xs" />
                             </div>
@@ -1603,7 +2402,7 @@ export const WaveWorkspace: React.FC<WaveWorkspaceProps> = ({
                           </div>
                         )}
 
-                        {/* Text */}
+                        {/* Message Body */}
                         {msg.isDeleted ? (
                           <p className="text-xs italic opacity-70">This message was deleted</p>
                         ) : msg.text ? (
@@ -1612,7 +2411,7 @@ export const WaveWorkspace: React.FC<WaveWorkspaceProps> = ({
                           </div>
                         ) : null}
 
-                        {/* Footer Timestamp + Status */}
+                        {/* Timestamp & Receipts */}
                         <div
                           className={`mt-1 flex items-center justify-end gap-1.5 text-[10px] tabular-nums ${
                             isOwn ? 'text-white/75' : 'text-[var(--ml-text-muted)]'
@@ -1633,7 +2432,7 @@ export const WaveWorkspace: React.FC<WaveWorkspaceProps> = ({
                         </div>
                       </div>
 
-                      {/* Quick Action Trigger */}
+                      {/* Quick Actions Trigger */}
                       {!msg.isDeleted && (
                         <div className="relative flex items-center gap-0.5 opacity-100 sm:opacity-0 sm:group-hover:opacity-100 transition shrink-0">
                           <button
@@ -1661,7 +2460,6 @@ export const WaveWorkspace: React.FC<WaveWorkspaceProps> = ({
                                 isOwn ? 'right-0' : 'left-0'
                               }`}
                             >
-                              {/* Fire Emoji Reaction Row */}
                               <div className="flex items-center justify-between px-1 py-1 border-b border-[var(--ml-border)]">
                                 {QUICK_EMOJIS.map((em) => {
                                   const token = `[[fire:${em.id}]]`;
@@ -1670,7 +2468,7 @@ export const WaveWorkspace: React.FC<WaveWorkspaceProps> = ({
                                       key={em.id}
                                       type="button"
                                       title={em.label}
-                                      onClick={() => handleReact(msg.id, token)}
+                                      onClick={() => void handleReact(msg.id, token)}
                                       className="w-7 h-7 rounded-lg hover:bg-[var(--ml-surface-soft)] flex items-center justify-center cursor-pointer"
                                     >
                                       <img src={em.assetUrl} alt={em.label} className="w-5 h-5 object-contain" />
@@ -1714,7 +2512,7 @@ export const WaveWorkspace: React.FC<WaveWorkspaceProps> = ({
                               )}
                               <button
                                 type="button"
-                                onClick={() => handlePin(msg.id)}
+                                onClick={() => void handlePin(msg.id)}
                                 className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg hover:bg-[var(--ml-surface-soft)] text-xs text-left cursor-pointer"
                               >
                                 <Pin className="w-3.5 h-3.5" /> {msg.isPinned ? 'Unpin' : 'Pin message'}
@@ -1757,7 +2555,7 @@ export const WaveWorkspace: React.FC<WaveWorkspaceProps> = ({
                             <button
                               key={emoji}
                               type="button"
-                              onClick={() => handleReact(msg.id, emoji)}
+                              onClick={() => void handleReact(msg.id, emoji)}
                               className={`px-2 py-0.5 rounded-full text-[11px] inline-flex items-center gap-1 border transition cursor-pointer ${
                                 iReacted
                                   ? 'bg-[var(--ml-accent-teal)]/20 border-[var(--ml-accent-teal)]/45 text-[var(--ml-text-primary)]'
@@ -1787,7 +2585,7 @@ export const WaveWorkspace: React.FC<WaveWorkspaceProps> = ({
                 <div className="flex items-center gap-2">
                   <button
                     type="button"
-                    onClick={() => handleDeleteMsg(deleteConfirmMsg, 'me')}
+                    onClick={() => void handleDeleteMsg(deleteConfirmMsg, 'me')}
                     className="px-3 py-1.5 rounded-xl bg-[var(--ml-surface-soft)] text-xs font-semibold cursor-pointer"
                   >
                     Delete for me
@@ -1795,7 +2593,7 @@ export const WaveWorkspace: React.FC<WaveWorkspaceProps> = ({
                   {deleteConfirmMsg.senderId === currentUser.id && (
                     <button
                       type="button"
-                      onClick={() => handleDeleteMsg(deleteConfirmMsg, 'everyone')}
+                      onClick={() => void handleDeleteMsg(deleteConfirmMsg, 'everyone')}
                       className="px-3 py-1.5 rounded-xl bg-red-500 text-white text-xs font-semibold cursor-pointer"
                     >
                       Delete for everyone
@@ -1826,11 +2624,10 @@ export const WaveWorkspace: React.FC<WaveWorkspaceProps> = ({
                 </div>
               )}
 
-              {/* Quoted Reply / Edit Banner */}
               {(replyingTo || editingMsg) && (
-                <div className="px-3 py-2 rounded-xl bg-[var(--ml-surface-soft)] border-l-2 border-orange-400 flex items-center justify-between gap-2">
+                <div className="px-3 py-2 rounded-xl bg-[var(--ml-surface-soft)] border-l-2 border-[var(--ml-accent-gold)] flex items-center justify-between gap-2">
                   <div className="min-w-0">
-                    <p className="text-[11px] font-bold text-orange-400">
+                    <p className="text-[11px] font-bold text-[var(--ml-accent-gold)]">
                       {editingMsg ? 'Editing message' : `Replying to ${replyingTo?.senderName}`}
                     </p>
                     <p className="text-xs text-[var(--ml-text-secondary)] truncate">
@@ -1854,7 +2651,6 @@ export const WaveWorkspace: React.FC<WaveWorkspaceProps> = ({
                 </div>
               )}
 
-              {/* Pending Attachments Progress Strip */}
               {pendingAttachments.length > 0 && (
                 <div className="flex items-center gap-2 overflow-x-auto pb-1">
                   {pendingAttachments.map((att) => (
@@ -1880,7 +2676,7 @@ export const WaveWorkspace: React.FC<WaveWorkspaceProps> = ({
                       {att.status === 'error' && (
                         <button
                           type="button"
-                          onClick={() => startUploadForPending(att)}
+                          onClick={() => void startUploadForPending(att)}
                           title="Retry upload"
                           className="w-6 h-6 rounded-md bg-[var(--ml-accent-teal)]/20 text-[var(--ml-accent-teal)] flex items-center justify-center cursor-pointer"
                         >
@@ -1912,7 +2708,7 @@ export const WaveWorkspace: React.FC<WaveWorkspaceProps> = ({
                   onSendVoice={handleSendVoiceNote}
                 />
               ) : (
-                <form onSubmit={handleSend} className="flex items-end gap-1.5 sm:gap-2 w-full min-w-0">
+                <form onSubmit={(e) => void handleSend(e)} className="flex items-end gap-1.5 sm:gap-2 w-full min-w-0">
                   <input
                     ref={fileInputRef}
                     type="file"
@@ -1931,12 +2727,12 @@ export const WaveWorkspace: React.FC<WaveWorkspaceProps> = ({
                     disabled={showPendingAcceptBanner}
                     title="Attach photos, videos, audio, or documents"
                     aria-label="Attach files"
-                    className="ml-flame-box w-9 h-9 sm:w-10 sm:h-10 rounded-xl flex items-center justify-center shrink-0 disabled:opacity-50 cursor-pointer"
+                    className="w-10 h-10 rounded-xl bg-[var(--ml-surface-soft)] border border-[var(--ml-border)] hover:border-[var(--ml-accent-teal)] text-[var(--ml-text-primary)] flex items-center justify-center shrink-0 disabled:opacity-50 cursor-pointer"
                   >
                     <Paperclip className="w-4 h-4" />
                   </button>
 
-                  <div className="ml-flame-box flex-1 min-w-0 flex items-end gap-1 rounded-2xl focus-within:border-orange-400 px-2.5 sm:px-3 py-1">
+                  <div className="flex-1 min-w-0 flex items-end gap-1 rounded-2xl bg-[var(--ml-surface-soft)] border border-[var(--ml-border)] focus-within:border-[var(--ml-accent-teal)] px-2.5 sm:px-3 py-1">
                     <textarea
                       rows={1}
                       value={inputText}
@@ -1953,7 +2749,7 @@ export const WaveWorkspace: React.FC<WaveWorkspaceProps> = ({
                       onKeyDown={(e) => {
                         if (e.key === 'Enter' && !e.shiftKey) {
                           e.preventDefault();
-                          handleSend();
+                          void handleSend();
                         }
                       }}
                       placeholder={
@@ -1961,7 +2757,7 @@ export const WaveWorkspace: React.FC<WaveWorkspaceProps> = ({
                           ? 'Accept request above to reply...'
                           : editingMsg
                           ? 'Edit your message...'
-                          : 'Message on WAVE...'
+                          : 'Message...'
                       }
                       className="w-full min-w-0 bg-transparent text-sm text-[var(--ml-text-primary)] placeholder:text-[var(--ml-text-muted)] resize-none max-h-28 py-1.5 focus:outline-none"
                     />
@@ -1980,7 +2776,7 @@ export const WaveWorkspace: React.FC<WaveWorkspaceProps> = ({
                       onClick={() => setIsRecordingVoice(true)}
                       title="Record Voice Note"
                       aria-label="Record voice message"
-                      className="w-10 h-10 sm:w-11 sm:h-11 rounded-xl bg-gradient-to-br from-[#1F6E6C] to-[#EA580C] text-white flex items-center justify-center hover:opacity-95 disabled:opacity-50 transition shrink-0 cursor-pointer shadow-sm"
+                      className="w-10 h-10 sm:w-11 sm:h-11 rounded-xl bg-[var(--ml-accent-teal)] text-white flex items-center justify-center hover:opacity-95 disabled:opacity-50 transition shrink-0 cursor-pointer shadow-sm"
                     >
                       <Mic className="w-4 h-4 sm:w-5 sm:h-5" />
                     </button>
@@ -1989,7 +2785,7 @@ export const WaveWorkspace: React.FC<WaveWorkspaceProps> = ({
                       type="submit"
                       disabled={isSending || showPendingAcceptBanner}
                       aria-label="Send message"
-                      className="w-10 h-10 sm:w-11 sm:h-11 rounded-xl bg-gradient-to-br from-[#1F6E6C] to-[#EA580C] text-white flex items-center justify-center hover:opacity-95 disabled:opacity-50 transition shrink-0 cursor-pointer shadow-sm"
+                      className="w-10 h-10 sm:w-11 sm:h-11 rounded-xl bg-[var(--ml-accent-teal)] text-white flex items-center justify-center hover:opacity-95 disabled:opacity-50 transition shrink-0 cursor-pointer shadow-sm"
                     >
                       <Send className="w-4 h-4" />
                     </button>
@@ -2000,6 +2796,77 @@ export const WaveWorkspace: React.FC<WaveWorkspaceProps> = ({
           </>
         )}
       </main>
+
+      {/* Mobile Profile Preview Modal (when viewing a person on small screens or over an active thread) */}
+      {viewingPerson && (mobileShowThread || (typeof window !== 'undefined' && window.innerWidth < 768)) && (
+        <div
+          className="fixed inset-0 z-50 bg-black/65 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4 md:hidden"
+          onClick={() => setViewingPerson(null)}
+        >
+          <div
+            className="w-full max-w-md rounded-t-3xl sm:rounded-3xl bg-[var(--ml-surface)] border border-[var(--ml-border)] overflow-hidden shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="h-24 bg-[var(--ml-surface-soft)] relative">
+              {viewingPerson.coverImage ? (
+                <img src={viewingPerson.coverImage} alt={viewingPerson.displayName} className="w-full h-full object-cover" />
+              ) : (
+                <div className="w-full h-full bg-gradient-to-br from-[#0F2942] via-[#1B5164] to-[#1D6A68]" />
+              )}
+              <button
+                type="button"
+                onClick={() => setViewingPerson(null)}
+                aria-label="Close profile preview"
+                className="absolute top-3 right-3 w-9 h-9 rounded-full bg-black/55 text-white flex items-center justify-center"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-5 -mt-9 relative space-y-3">
+              <div className="flex items-end justify-between gap-2">
+                {viewingPerson.avatar ? (
+                  <img
+                    src={viewingPerson.avatar}
+                    alt={viewingPerson.displayName}
+                    className="w-18 h-18 rounded-2xl object-cover border-2 border-[var(--ml-accent-gold)] shadow-lg bg-[var(--ml-surface)]"
+                  />
+                ) : (
+                  <div className="w-18 h-18 rounded-2xl border-2 border-[var(--ml-accent-gold)] shadow-lg bg-[var(--ml-surface)] flex items-center justify-center text-2xl font-bold text-[var(--ml-accent-teal)]">
+                    {viewingPerson.displayName?.[0] || 'U'}
+                  </div>
+                )}
+                {renderUserFriendAction(viewingPerson, false)}
+              </div>
+
+              <div>
+                <h3 className="text-base font-bold text-[var(--ml-text-primary)]">{viewingPerson.displayName}</h3>
+                <p className="text-xs text-[var(--ml-text-secondary)]">@{viewingPerson.username}</p>
+              </div>
+              {viewingPerson.bio && <p className="text-xs text-[var(--ml-text-primary)]">{viewingPerson.bio}</p>}
+
+              <div className="pt-2 border-t border-[var(--ml-border)] flex items-center justify-between text-xs">
+                <div className="flex items-center gap-4">
+                  <span>
+                    <strong>{viewingPerson.friendsCount}</strong>{' '}
+                    <span className="text-[var(--ml-text-secondary)]">Friends</span>
+                  </span>
+                  <span>
+                    <strong>{viewingPerson.followersCount}</strong>{' '}
+                    <span className="text-[var(--ml-text-secondary)]">Supporters</span>
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void handleToggleSupport(viewingPerson.id)}
+                  className="px-2.5 py-1.5 rounded-xl bg-[var(--ml-surface-soft)] border border-[var(--ml-border)] text-[11px] font-semibold"
+                >
+                  {viewingPerson.isFollowing ? 'Supporting' : 'Support'}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* RIGHT DRAWER: GROUP INFO & SAFETY */}
       {activeConversation && showInfoDrawer && (
@@ -2018,7 +2885,8 @@ export const WaveWorkspace: React.FC<WaveWorkspaceProps> = ({
             setMobileShowThread(false);
           }}
           onBlockedPeer={() => {
-            loadConversations();
+            void loadConversations();
+            void loadFriendsHubData();
             setActiveConversation(null);
             setMobileShowThread(false);
           }}
@@ -2033,7 +2901,7 @@ export const WaveWorkspace: React.FC<WaveWorkspaceProps> = ({
         onCreated={(conv) => {
           setConversations((prev) => [conv, ...prev]);
           setMainTab('groups');
-          openThread(conv);
+          void openThread(conv);
         }}
       />
 

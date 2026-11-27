@@ -3,11 +3,16 @@ import type { ChatMessage, Conversation, UserProfile } from '../types';
 import { useBackHandler } from '../hooks/useBackNavigation';
 import { WaveWorkspace } from './wave/WaveWorkspace';
 
+export type MessengerTab = 'chats' | 'groups' | 'friends' | 'calls';
+
 interface MessagesDrawerProps {
   isOpen: boolean;
   onClose: () => void;
   currentUser: UserProfile | null;
   targetUserId?: string | null;
+  initialTab?: MessengerTab;
+  friendsRefreshSignal?: number;
+  onRefreshUser?: () => void;
   onClearTargetUser?: () => void;
   onUnreadCountChange?: (totalUnread: number) => void;
   realtimeSignal?: number;
@@ -24,6 +29,9 @@ export const MessagesDrawer: React.FC<MessagesDrawerProps> = ({
   onClose,
   currentUser,
   targetUserId = null,
+  initialTab = 'chats',
+  friendsRefreshSignal = 0,
+  onRefreshUser,
   onClearTargetUser,
   onUnreadCountChange,
   realtimeSignal = 0,
@@ -42,7 +50,7 @@ export const MessagesDrawer: React.FC<MessagesDrawerProps> = ({
     <div
       className="fixed inset-0 z-[95] bg-black/65 backdrop-blur-sm flex items-center justify-center sm:p-4 lg:p-6"
       role="dialog"
-      aria-label="MOTHERLAND WAVE"
+      aria-label="MOTHERLAND Messenger"
       onClick={onClose}
     >
       <div
@@ -53,6 +61,9 @@ export const MessagesDrawer: React.FC<MessagesDrawerProps> = ({
           onClose={onClose}
           currentUser={currentUser}
           targetUserId={targetUserId}
+          initialTab={initialTab}
+          friendsRefreshSignal={friendsRefreshSignal}
+          onRefreshUser={onRefreshUser}
           onClearTargetUser={onClearTargetUser}
           onUnreadCountChange={onUnreadCountChange}
           realtimeSignal={realtimeSignal}

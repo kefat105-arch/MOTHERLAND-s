@@ -202,7 +202,7 @@ export interface DatabaseBackend {
   isBlocked(userId: string, targetUserId: string): Promise<boolean>;
   toggleBlock(userId: string, targetUserId: string): Promise<boolean>;
   getBlockedUserIds(userId: string): Promise<string[]>;
-  getSuggestedFriends(userId: string): Promise<UserProfile[]>;
+  getSuggestedFriends(userId: string, onlineIds?: Set<string>): Promise<UserProfile[]>;
 
   // Notifications
   getNotifications(userId: string, category?: string): Promise<NotificationItem[]>;

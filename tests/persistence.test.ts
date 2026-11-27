@@ -29,6 +29,7 @@ function createTempPaths(): PersistencePaths {
   return {
     env: 'development',
     dataDir: dir,
+    domainsDir: path.join(dir, 'domains'),
     dbPath: path.join(dir, 'motherland_db.json'),
     uploadsDir: path.join(dir, 'uploads'),
     backupsDir: path.join(dir, 'backups'),
@@ -345,10 +346,65 @@ describe('SQL Migrations & Supabase S3 Storage Helpers', () => {
     });
     assert.equal(key, 'media/private/usr_123_abc/voice_note.webm');
 
+    const categorizedKey = buildMediaObjectKey({
+      visibility: 'public',
+      ownerId: 'usr_1',
+      safeFilename: 'clip.mp4',
+      category: 'videos',
+    });
+    assert.equal(categorizedKey, 'media/public/videos/usr_1/clip.mp4');
+
     if (!process.env.SUPABASE_S3_ENDPOINT) {
       assert.equal(isS3Configured(), false);
       assert.equal(getS3Config(), null);
     }
+  });
+});
+
+describe('Domain-Separated File Storage & Fault Isolation', () => {
+  test('stores every domain in separate files and isolates single-file corruption without breaking other domains', async () => {
+    const paths = createTempPaths();
+    const adapter1 = new MotherlandJsonAdapter(paths);
+    await adapter1.init();
+
+    const user = makeTestUser({ id: 'usr_iso_1', username: 'iso_owner', role: 'owner' });
+    await adapter1.createUser(user);
+    await adapter1.addPost({
+      id: 'post_iso_1',
+      source: 'motherland',
+      author: { id: user.id, displayName: user.displayName, username: user.username, avatar: '' },
+      content: 'Isolated storage post',
+      mediaType: 'none',
+      hashtags: [],
+      audience: 'public',
+      stats: { likes: 0, comments: 0, shares: 0, views: 0 },
+      createdAt: new Date().toISOString(),
+    });
+    await adapter1.createBackup('pre_corruption_test');
+    await adapter1.close();
+
+    const usersFile = path.join(paths.domainsDir, 'accounts', 'users.json');
+    const postsFile = path.join(paths.domainsDir, 'posts', 'posts.json');
+    const storiesFile = path.join(paths.domainsDir, 'stories', 'stories.json');
+    const messagesFile = path.join(paths.domainsDir, 'messaging', 'conversations.json');
+
+    assert.equal(fs.existsSync(usersFile), true);
+    assert.equal(fs.existsSync(postsFile), true);
+    assert.equal(fs.existsSync(storiesFile), true);
+    assert.equal(fs.existsSync(messagesFile), true);
+
+    // Corrupt ONLY posts.json; users.json remains intact and posts.json recovers independently
+    fs.writeFileSync(postsFile, '{BROKEN_JSON', 'utf-8');
+
+    const adapter2 = new MotherlandJsonAdapter(paths);
+    await adapter2.init();
+    const loadedUser = await adapter2.findUserById(user.id);
+    const loadedPosts = await adapter2.getAllPosts();
+    assert.ok(loadedUser);
+    assert.equal(loadedUser.username, 'iso_owner');
+    assert.equal(loadedPosts.length, 1);
+    assert.equal(loadedPosts[0].id, 'post_iso_1');
+    await adapter2.close();
   });
 });
 

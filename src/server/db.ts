@@ -23,6 +23,7 @@ import {
   inferMimeFromFilename,
   parseDeviceName,
 } from './persistence';
+import { DomainPartitionManager } from './domainStorage';
 import type {
   UserProfile,
   UserPrivacySettings,
@@ -352,6 +353,7 @@ export class MotherlandDatabase {
   private data: DatabaseSchema;
   private isLoaded = false;
   private paths: PersistencePaths;
+  private domainManager: DomainPartitionManager;
   private loadedFrom: 'primary' | 'backup_recovery' | 'fresh_seed' = 'primary';
   private recoveredBackupName?: string;
   private lastSaveSha256?: string;
@@ -360,9 +362,11 @@ export class MotherlandDatabase {
   constructor(customPaths?: PersistencePaths) {
     this.paths = customPaths || resolvePersistencePaths();
     ensureDirExists(this.paths.dataDir);
+    ensureDirExists(this.paths.domainsDir);
     ensureDirExists(this.paths.uploadsDir);
     ensureDirExists(this.paths.backupsDir);
     getPersistentAuthSecret(this.paths);
+    this.domainManager = new DomainPartitionManager(this.paths);
     this.data = getInitialDbData();
     this.load();
   }
@@ -676,12 +680,14 @@ export class MotherlandDatabase {
 
   private load() {
     getPersistentAuthSecret(this.paths);
-    const result = loadDatabaseSafely<DatabaseSchema>(this.paths, getInitialDbData);
+    const result = this.domainManager.loadAll<DatabaseSchema>(getInitialDbData);
     this.data = result.data;
     this.loadedFrom = result.loadedFrom;
     this.recoveredBackupName = result.recoveredBackup;
     this.normalizeCollections();
     this.runNonDestructiveMigrations();
+    // Ensure any normalized defaults are synced independently to their own domain files
+    this.save();
 
     // Ensure at least one verified backup exists on startup without overwriting data
     const existingBackups = listDatabaseBackups(this.paths);
@@ -700,17 +706,25 @@ export class MotherlandDatabase {
 
   public save() {
     try {
-      this.lastSaveSha256 = atomicWriteJsonSync(this.paths.dbPath, this.data, true);
+      const res = this.domainManager.saveChangedPartitions(this.data);
+      this.lastSaveSha256 = res.lastDigest;
       this.saveCount += 1;
     } catch (err) {
-      console.error('CRITICAL: Failed atomic save of motherland_db.json:', err);
+      console.error('CRITICAL: Failed atomic save of isolated domain files:', err);
     }
   }
 
   public createBackup(reason = 'manual'): BackupMetadata {
     this.data.lastBackupAt = new Date().toISOString();
     this.save();
-    return createDatabaseBackup(this.data, reason, this.paths);
+    const meta = createDatabaseBackup(this.data, reason, this.paths);
+    try {
+      const folderStamp = meta.filename.replace(/\.json$/i, '');
+      this.domainManager.writeDomainBackupSnapshot(this.data, folderStamp);
+    } catch (err) {
+      console.warn('Warning: per-domain backup snapshot failed:', err);
+    }
+    return meta;
   }
 
   public listBackups(): BackupMetadata[] {
@@ -725,6 +739,7 @@ export class MotherlandDatabase {
 
   public getPersistenceHealth() {
     const backups = this.listBackups();
+    const domainInventory = this.domainManager.getDomainInventory();
     return {
       environment: this.paths.env,
       schemaVersion: Number(this.data.schemaVersion || 0),
@@ -736,6 +751,12 @@ export class MotherlandDatabase {
       lastBackupAt: this.data.lastBackupAt || backups[0]?.createdAt || null,
       backupCount: backups.length,
       verifiedBackupCount: backups.filter((b) => b.verified).length,
+      domainStorage: {
+        isolated: true,
+        domainsDir: domainInventory.domainsDir,
+        partitionCount: domainInventory.partitionCount,
+        files: domainInventory.files,
+      },
       counts: {
         users: this.data.users.length,
         activeSessions: this.data.sessions.filter((s) => new Date(s.expiresAt).getTime() > Date.now()).length,
@@ -1942,40 +1963,24 @@ export class MotherlandDatabase {
     return this.data.blocks.filter((b) => b.userId === userId).map((b) => b.blockedUserId);
   }
 
-  // Dynamic Friend Suggestions Formula (Requirement 5)
-  public getSuggestedFriends(userId: string): UserProfile[] {
+  // Real Registered Users Suggestion (Strictly real DB users, empty [] if none exist)
+  public getSuggestedFriends(userId: string, onlineIds?: Set<string>): UserProfile[] {
     const friendIds = new Set(this.getFriendIds(userId));
-    const blockedIds = new Set(this.getBlockedUserIds(userId));
-    const pendingSent = new Set(
-      this.data.friendRequests.filter((r) => r.sender.id === userId && r.status === 'pending').map((r) => r.receiverId)
+    const pendingUserIds = new Set(
+      this.data.friendRequests
+        .filter((r) => r.status === 'pending' && (r.sender.id === userId || r.receiverId === userId))
+        .map((r) => (r.sender.id === userId ? r.receiverId : r.sender.id))
     );
 
-    // Filter candidate registered users
     const candidates = this.data.users.filter(
-      (u) => u.id !== userId && !friendIds.has(u.id) && !blockedIds.has(u.id) && !pendingSent.has(u.id)
+      (u) =>
+        u.id !== userId &&
+        !friendIds.has(u.id) &&
+        !this.isBlocked(userId, u.id) &&
+        !pendingUserIds.has(u.id)
     );
 
-    const totalEligible = candidates.length;
-
-    // Strict Rule:
-    // Fewer than 3 registered users: no suggestions (0)
-    // 3 users: up to 2 suggestions
-    // 10 users: 3-5 suggestions
-    // 100 users: 10-12 suggestions
-    let maxCount = 0;
-    if (totalEligible < 3) {
-      maxCount = 0;
-    } else if (totalEligible === 3) {
-      maxCount = 2;
-    } else if (totalEligible < 10) {
-      maxCount = Math.min(3, totalEligible - 1);
-    } else if (totalEligible < 50) {
-      maxCount = Math.min(5, Math.floor(totalEligible * 0.4));
-    } else {
-      maxCount = Math.min(12, Math.floor(totalEligible * 0.15));
-    }
-
-    return candidates.slice(0, maxCount).map((u) => this.toPublicProfile(u, userId));
+    return candidates.slice(0, 16).map((u) => this.toPublicProfile(u, userId, onlineIds));
   }
 
   // Notifications

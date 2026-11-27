@@ -5,7 +5,14 @@ import type {
   WorldRoomPublicState,
 } from '../types';
 
+import { HOSPITAL_MAX_PLAYERS } from '../shared/hospitalPropHuntLayout';
+import { hospitalPropHuntManager } from './hospitalPropHuntServer';
+
 export const WORLD_MAX_PLAYERS = 25;
+
+export function getMaxPlayersForWorld(worldId: string): number {
+  return worldId === 'horror_hospital' ? HOSPITAL_MAX_PLAYERS : WORLD_MAX_PLAYERS;
+}
 
 export interface WorldServerUser {
   id: string;
@@ -61,6 +68,7 @@ export class RobloxWorldServerEngine {
     const roomId = `srv_${worldId}_${serverNumber}_${crypto.randomBytes(3).toString('hex')}`;
     const initialPhase = this.getInitialPhase(worldId);
 
+    const tickMs = worldId === 'horror_hospital' ? 200 : 1000;
     const room: InternalWorldRoom = {
       roomId,
       serverNumber,
@@ -69,7 +77,7 @@ export class RobloxWorldServerEngine {
       phaseTimer: initialPhase.timer,
       phaseData: initialPhase.data,
       players: new Map(),
-      tickTimer: setInterval(() => this.tickRoom(roomId), 1000),
+      tickTimer: setInterval(() => this.tickRoom(roomId), tickMs),
     };
     room.tickTimer.unref?.();
 
@@ -131,6 +139,13 @@ export class RobloxWorldServerEngine {
         data: { timeCycleIdx: 0 },
       };
     }
+    if (worldId === 'horror_hospital') {
+      return {
+        phase: 'starting',
+        timer: 3,
+        data: { round: 1 },
+      };
+    }
     return {
       phase: 'active',
       timer: 120,
@@ -138,9 +153,56 @@ export class RobloxWorldServerEngine {
     };
   }
 
+  private getHospitalHumans(room: InternalWorldRoom) {
+    return Array.from(room.players.values()).map((p) => ({
+      id: p.userId,
+      displayName: p.displayName,
+      x: p.x,
+      y: p.y,
+      z: p.z,
+      yaw: p.yaw,
+      score: p.score,
+      speed: p.speed,
+    }));
+  }
+
   private tickRoom(roomId: string): void {
     const room = this.roomsById.get(roomId);
     if (!room || room.players.size === 0) return;
+
+    if (room.worldId === 'horror_hospital') {
+      const humansList = Array.from(room.players.values());
+      const mapped = humansList.map((p) => ({
+        id: p.userId,
+        displayName: p.displayName,
+        x: p.x,
+        y: p.y,
+        z: p.z,
+        yaw: p.yaw,
+        score: p.score,
+        speed: p.speed,
+      }));
+      const changed = hospitalPropHuntManager.stepRoom(room.roomId, 200, mapped);
+      // Sync back any server-enforced spawn positions & bonus scores onto room.players
+      for (const m of mapped) {
+        const target = room.players.get(m.id);
+        if (target) {
+          target.score = m.score;
+          const hState = hospitalPropHuntManager.getPublicState(room.roomId, mapped);
+          room.phase = hState.matchPhase;
+          room.phaseTimer = hState.phaseTimer;
+          if (hState.matchPhase === 'starting' || (hState.matchPhase === 'hiding' && hState.phaseTimer >= 29)) {
+            target.x = m.x;
+            target.y = m.y;
+            target.z = m.z;
+          }
+        }
+      }
+      if (changed) {
+        this.broadcastState(room);
+      }
+      return;
+    }
 
     room.phaseTimer = Math.max(0, room.phaseTimer - 1);
 
@@ -215,15 +277,28 @@ export class RobloxWorldServerEngine {
   }
 
   private toPublicState(room: InternalWorldRoom): WorldRoomPublicState {
+    const maxCap = getMaxPlayersForWorld(room.worldId);
+    const phaseDataOut: Record<string, any> = { ...room.phaseData };
+    let effectivePhase = room.phase;
+    let effectiveTimer = room.phaseTimer;
+
+    if (room.worldId === 'horror_hospital') {
+      const humans = this.getHospitalHumans(room);
+      const hospitalState = hospitalPropHuntManager.getPublicState(room.roomId, humans);
+      phaseDataOut.hospital = hospitalState;
+      effectivePhase = hospitalState.matchPhase;
+      effectiveTimer = hospitalState.phaseTimer;
+    }
+
     return {
       roomId: room.roomId,
       serverNumber: room.serverNumber,
       worldId: room.worldId,
-      maxPlayers: WORLD_MAX_PLAYERS,
+      maxPlayers: maxCap,
       playerCount: room.players.size,
-      phase: room.phase,
-      phaseTimer: room.phaseTimer,
-      phaseData: { ...room.phaseData },
+      phase: effectivePhase,
+      phaseTimer: effectiveTimer,
+      phaseData: phaseDataOut,
       players: Array.from(room.players.values()).map((p) => ({
         userId: p.userId,
         displayName: p.displayName,
@@ -270,9 +345,10 @@ export class RobloxWorldServerEngine {
       this.leaveWorld(user.id);
     }
 
+    const maxCap = getMaxPlayersForWorld(worldId);
     const existingList = this.roomsByWorld.get(worldId) || [];
-    // Find first open room strictly below 25 players!
-    let targetRoom = existingList.find((r) => r.players.size < WORLD_MAX_PLAYERS);
+    // Find first open room strictly below room max capacity!
+    let targetRoom = existingList.find((r) => r.players.size < maxCap);
     if (!targetRoom) {
       // Find lowest unused serverNumber (1, 2, 3...)
       const usedNums = new Set(existingList.map((r) => r.serverNumber));
@@ -286,12 +362,13 @@ export class RobloxWorldServerEngine {
       ...(avatarConfig || {}),
     };
 
+    const isHospital = worldId === 'horror_hospital';
     const player: InternalWorldPlayer = {
       userId: user.id,
       displayName: user.displayName || 'Player',
-      x: (Math.random() - 0.5) * 8,
+      x: isHospital ? (Math.random() - 0.5) * 6 : (Math.random() - 0.5) * 8,
       y: 0,
-      z: (Math.random() - 0.5) * 8,
+      z: isHospital ? 22.8 : (Math.random() - 0.5) * 8,
       yaw: Math.PI,
       speed: 0,
       grounded: true,
@@ -305,6 +382,28 @@ export class RobloxWorldServerEngine {
 
     targetRoom.players.set(user.id, player);
     this.userRoomMap.set(user.id, targetRoom.roomId);
+
+    if (isHospital) {
+      const mapped = Array.from(targetRoom.players.values()).map((p) => ({
+        id: p.userId,
+        displayName: p.displayName,
+        x: p.x,
+        y: p.y,
+        z: p.z,
+        yaw: p.yaw,
+        score: p.score,
+      }));
+      hospitalPropHuntManager.syncHumanRoster(targetRoom.roomId, mapped);
+      for (const m of mapped) {
+        const pl = targetRoom.players.get(m.id);
+        if (pl) {
+          pl.x = m.x;
+          pl.y = m.y;
+          pl.z = m.z;
+          pl.yaw = m.yaw;
+        }
+      }
+    }
 
     const state = this.toPublicState(targetRoom);
     this.emitToUser(user.id, 'world:joined', { state, selfUserId: user.id });
@@ -324,11 +423,27 @@ export class RobloxWorldServerEngine {
 
     if (room.players.size === 0) {
       clearInterval(room.tickTimer);
+      if (room.worldId === 'horror_hospital') {
+        hospitalPropHuntManager.removeState(roomId);
+      }
       this.roomsById.delete(roomId);
       const list = (this.roomsByWorld.get(room.worldId) || []).filter((r) => r.roomId !== roomId);
       if (list.length > 0) this.roomsByWorld.set(room.worldId, list);
       else this.roomsByWorld.delete(room.worldId);
     } else {
+      if (room.worldId === 'horror_hospital') {
+        hospitalPropHuntManager.syncHumanRoster(
+          room.roomId,
+          Array.from(room.players.values()).map((p) => ({
+            id: p.userId,
+            x: p.x,
+            y: p.y,
+            z: p.z,
+            yaw: p.yaw,
+            score: p.score,
+          }))
+        );
+      }
       this.broadcastState(room);
     }
   }
@@ -414,6 +529,35 @@ export class RobloxWorldServerEngine {
       return;
     }
 
+    if (room.worldId === 'horror_hospital') {
+      const mapped = Array.from(room.players.values()).map((p) => ({
+        id: p.userId,
+        displayName: p.displayName,
+        x: p.x,
+        y: p.y,
+        z: p.z,
+        yaw: p.yaw,
+        score: p.score,
+      }));
+      const updated = hospitalPropHuntManager.handlePlayerAction(
+        room.roomId,
+        userId,
+        actionType,
+        data,
+        mapped
+      );
+      for (const m of mapped) {
+        const pl = room.players.get(m.id);
+        if (pl) {
+          pl.score = m.score;
+        }
+      }
+      if (updated) {
+        this.broadcastState(room);
+      }
+      return;
+    }
+
     this.broadcastToRoom(room, 'world:action', {
       userId,
       actionType,
@@ -482,7 +626,7 @@ export class RobloxWorldServerEngine {
       out[worldId] = {
         activeServers: rooms.length,
         totalPlayers,
-        maxPerRoom: WORLD_MAX_PLAYERS,
+        maxPerRoom: getMaxPlayersForWorld(worldId),
         rooms: rooms.map((r) => ({ serverNumber: r.serverNumber, players: r.players.size })),
       };
     }

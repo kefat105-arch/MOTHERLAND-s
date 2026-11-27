@@ -295,7 +295,7 @@ function createTowerObbyWorld(
       if (phase === 'playing') {
         _fwd.set(Math.sin(yaw), 0, Math.cos(yaw)).normalize();
         _rgt.set(-Math.cos(yaw), 0, Math.sin(yaw)).normalize();
-        const spd = input.sprint ? 9.6 : 6.6;
+        const spd = input.sprint ? 15.8 : 12.4;
         vx = THREE.MathUtils.damp(vx, (_fwd.x * -input.moveZ + _rgt.x * input.moveX) * spd, 10, dt);
         vz = THREE.MathUtils.damp(vz, (_fwd.z * -input.moveZ + _rgt.z * input.moveX) * spd, 10, dt);
 
@@ -578,7 +578,7 @@ function createBrookhavenWorld(
 
       _fwd.set(Math.sin(yaw), 0, Math.cos(yaw)).normalize();
       _rgt.set(-Math.cos(yaw), 0, Math.sin(yaw)).normalize();
-      const spd = inCar ? 18.5 : input.sprint ? 9.6 : 6.5;
+      const spd = inCar ? 22 : input.sprint ? 15.8 : 12.4;
       vx = THREE.MathUtils.damp(vx, (_fwd.x * -input.moveZ + _rgt.x * input.moveX) * spd, 9, dt);
       vz = THREE.MathUtils.damp(vz, (_fwd.z * -input.moveZ + _rgt.z * input.moveX) * spd, 9, dt);
       if (input.jumpPressed && grounded && !inCar) {
@@ -824,7 +824,7 @@ function createBloxArenaWorld(
 
       _fwd.set(Math.sin(yaw), 0, Math.cos(yaw)).normalize();
       _rgt.set(-Math.cos(yaw), 0, Math.sin(yaw)).normalize();
-      const spd = input.sprint ? 10.6 : 7.2;
+      const spd = input.sprint ? 16.4 : 12.8;
       vx = THREE.MathUtils.damp(vx, (_fwd.x * -input.moveZ + _rgt.x * input.moveX) * spd, 10, dt);
       vz = THREE.MathUtils.damp(vz, (_fwd.z * -input.moveZ + _rgt.z * input.moveX) * spd, 10, dt);
       if (input.jumpPressed && grounded) {
@@ -1074,7 +1074,7 @@ function createBedwarsSkyWorld(
 
       _fwd.set(Math.sin(yaw), 0, Math.cos(yaw)).normalize();
       _rgt.set(-Math.cos(yaw), 0, Math.sin(yaw)).normalize();
-      const spd = input.sprint ? 9.8 : 6.8;
+      const spd = input.sprint ? 15.8 : 12.5;
       vx = THREE.MathUtils.damp(vx, (_fwd.x * -input.moveZ + _rgt.x * input.moveX) * spd, 10, dt);
       vz = THREE.MathUtils.damp(vz, (_fwd.z * -input.moveZ + _rgt.z * input.moveX) * spd, 10, dt);
       if (input.jumpPressed && grounded) {
@@ -1266,7 +1266,7 @@ function createTycoonEmpireWorld(
 
       _fwd.set(Math.sin(yaw), 0, Math.cos(yaw)).normalize();
       _rgt.set(-Math.cos(yaw), 0, Math.sin(yaw)).normalize();
-      const spd = input.sprint ? 9.8 : 6.6;
+      const spd = input.sprint ? 15.8 : 12.4;
       vx = THREE.MathUtils.damp(vx, (_fwd.x * -input.moveZ + _rgt.x * input.moveX) * spd, 10, dt);
       vz = THREE.MathUtils.damp(vz, (_fwd.z * -input.moveZ + _rgt.z * input.moveX) * spd, 10, dt);
       if (input.jumpPressed && grounded) {
@@ -1519,7 +1519,7 @@ function createNaturalDisasterWorld(
 
       _fwd.set(Math.sin(yaw), 0, Math.cos(yaw)).normalize();
       _rgt.set(-Math.cos(yaw), 0, Math.sin(yaw)).normalize();
-      const spd = input.sprint ? 9.8 : 6.6;
+      const spd = input.sprint ? 15.8 : 12.4;
       vx = THREE.MathUtils.damp(vx, (_fwd.x * -input.moveZ + _rgt.x * input.moveX) * spd, 10, dt);
       vz = THREE.MathUtils.damp(vz, (_fwd.z * -input.moveZ + _rgt.z * input.moveX) * spd, 10, dt);
       if (input.jumpPressed && grounded) {
@@ -1710,7 +1710,7 @@ function createDoorsHotelWorld(
         if (!hiding) {
           _fwd.set(Math.sin(yaw), 0, Math.cos(yaw)).normalize();
           _rgt.set(-Math.cos(yaw), 0, Math.sin(yaw)).normalize();
-          const spd = input.sprint ? 9.6 : 6.5;
+          const spd = input.sprint ? 15.6 : 12.2;
           vx = THREE.MathUtils.damp(vx, (_fwd.x * -input.moveZ + _rgt.x * input.moveX) * spd, 10, dt);
           vz = THREE.MathUtils.damp(vz, (_fwd.z * -input.moveZ + _rgt.z * input.moveX) * spd, 10, dt);
           px = THREE.MathUtils.clamp(px + vx * dt, -4.4, 4.4);
@@ -1922,7 +1922,7 @@ function createMm2ManorWorld(
 
       _fwd.set(Math.sin(yaw), 0, Math.cos(yaw)).normalize();
       _rgt.set(-Math.cos(yaw), 0, Math.sin(yaw)).normalize();
-      const spd = input.sprint ? 9.6 : 6.6;
+      const spd = input.sprint ? 15.8 : 12.4;
       vx = THREE.MathUtils.damp(vx, (_fwd.x * -input.moveZ + _rgt.x * input.moveX) * spd, 10, dt);
       vz = THREE.MathUtils.damp(vz, (_fwd.z * -input.moveZ + _rgt.z * input.moveX) * spd, 10, dt);
       if (input.jumpPressed && grounded) {
@@ -2276,7 +2276,7 @@ function createAdoptIslandWorld(
 
       _fwd.set(Math.sin(yaw), 0, Math.cos(yaw)).normalize();
       _rgt.set(-Math.cos(yaw), 0, Math.sin(yaw)).normalize();
-      const spd = input.sprint ? 10.2 : 6.8;
+      const spd = input.sprint ? 16.0 : 12.5;
       vx = THREE.MathUtils.damp(vx, (_fwd.x * -input.moveZ + _rgt.x * input.moveX) * spd, 10, dt);
       vz = THREE.MathUtils.damp(vz, (_fwd.z * -input.moveZ + _rgt.z * input.moveX) * spd, 10, dt);
       if (input.jumpPressed && grounded) {
@@ -2543,7 +2543,7 @@ function createPetSwarmWorld(
 
       _fwd.set(Math.sin(yaw), 0, Math.cos(yaw)).normalize();
       _rgt.set(-Math.cos(yaw), 0, Math.sin(yaw)).normalize();
-      const spd = input.sprint ? 10.4 : 6.8;
+      const spd = input.sprint ? 16.0 : 12.5;
       vx = THREE.MathUtils.damp(vx, (_fwd.x * -input.moveZ + _rgt.x * input.moveX) * spd, 10, dt);
       vz = THREE.MathUtils.damp(vz, (_fwd.z * -input.moveZ + _rgt.z * input.moveX) * spd, 10, dt);
       if (input.jumpPressed && grounded) {

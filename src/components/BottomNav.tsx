@@ -1,20 +1,18 @@
 import React from 'react';
-import { Home, Flame, Users, Plus, PlaySquare, Menu } from 'lucide-react';
+import { Home, Flame, Plus, PlaySquare, Menu } from 'lucide-react';
 
-export type NavTab = 'home' | 'shorts' | 'friends' | 'create' | 'video' | 'menu' | 'profile' | 'youtube' | 'motherland_live' | 'games';
+export type NavTab = 'home' | 'shorts' | 'create' | 'video' | 'menu' | 'profile' | 'youtube' | 'motherland_live' | 'games';
 
 interface BottomNavProps {
   activeTab: NavTab;
   onTabChange: (tab: NavTab) => void;
   onOpenCreate: () => void;
-  unreadFriendsCount?: number;
 }
 
 export const BottomNav: React.FC<BottomNavProps> = ({
   activeTab,
   onTabChange,
   onOpenCreate,
-  unreadFriendsCount = 0,
 }) => {
   const itemClass = (isActive: boolean) =>
     `min-w-0 w-full min-h-[48px] flex flex-col items-center justify-center py-1 px-0.5 rounded-xl transition-colors touch-manipulation select-none ${
@@ -29,7 +27,7 @@ export const BottomNav: React.FC<BottomNavProps> = ({
       data-testid="bottom-nav"
       className="fixed bottom-0 left-0 right-0 w-full max-w-[100vw] overflow-hidden z-40 bg-[var(--bg-glass)] backdrop-blur-xl border-t border-[var(--border-subtle)] px-1 sm:px-2 pt-1 pb-[max(0.4rem,env(safe-area-inset-bottom))] transition-colors"
     >
-      <div className="w-full max-w-xl mx-auto grid grid-cols-6 items-center gap-0.5">
+      <div className="w-full max-w-xl mx-auto grid grid-cols-5 items-center gap-0.5">
         {/* 1. HOME */}
         <button
           type="button"
@@ -57,23 +55,7 @@ export const BottomNav: React.FC<BottomNavProps> = ({
           </span>
         </button>
 
-        {/* 3. FRIENDS */}
-        <button
-          type="button"
-          data-testid="nav-friends-btn"
-          onClick={() => onTabChange('friends')}
-          className={`relative ${itemClass(activeTab === 'friends')}`}
-        >
-          <Users className={`w-5 h-5 shrink-0 ${activeTab === 'friends' ? 'stroke-[2.5px]' : 'stroke-[1.75px]'}`} />
-          <span className="text-[9px] sm:text-[10px] leading-tight tracking-tight mt-0.5 truncate max-w-full">
-            FRIENDS
-          </span>
-          {unreadFriendsCount > 0 && (
-            <span className="absolute top-1.5 right-2.5 w-2 h-2 bg-[var(--accent-gold)] rounded-full" />
-          )}
-        </button>
-
-        {/* 4. CREATE (+) */}
+        {/* 3. CREATE (+) */}
         <button
           type="button"
           data-testid="nav-create-btn"
@@ -89,7 +71,7 @@ export const BottomNav: React.FC<BottomNavProps> = ({
           </span>
         </button>
 
-        {/* 5. VIDEO */}
+        {/* 4. VIDEO */}
         <button
           type="button"
           data-testid="nav-video-btn"
@@ -102,7 +84,7 @@ export const BottomNav: React.FC<BottomNavProps> = ({
           </span>
         </button>
 
-        {/* 6. MENU */}
+        {/* 5. MENU */}
         <button
           type="button"
           data-testid="nav-menu-btn"

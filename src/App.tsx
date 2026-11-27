@@ -50,14 +50,13 @@ import { StoriesBar } from './components/StoriesBar';
 import { PostCard } from './components/PostCard';
 import { VideoSection } from './components/VideoSection';
 import { PersistentWatchPlayer } from './components/PersistentWatchPlayer';
-import { FriendsView } from './components/FriendsView';
 import { ProfileView } from './components/ProfileView';
 import { MenuView } from './components/MenuView';
 import { CommentsDrawer } from './components/CommentsDrawer';
 import { CreateModal, CreateEntryMode } from './components/CreateModal';
 import { VideoPublishFlow } from './components/VideoPublishFlow';
 import { ShortsPlayerModal } from './components/ShortsPlayerModal';
-import { MessagesDrawer } from './components/MessagesDrawer';
+import { MessagesDrawer, MessengerTab } from './components/MessagesDrawer';
 import { NotificationsDrawer } from './components/NotificationsDrawer';
 import { PlatformHubModal } from './components/PlatformHubModal';
 import { AuthModal } from './components/AuthModal';
@@ -82,6 +81,7 @@ import { useRealtime, RealtimeEvent } from './hooks/useRealtime';
 import {
   filterUnsuppressed,
   recordShownFeedIds,
+  rotateSessionSeed,
   setWatchSuppressionUserId,
   WATCH_SUPPRESSED_EVENT,
 } from './services/watchSuppression';
@@ -91,6 +91,7 @@ import { TranslatableText } from './components/common/ExpandableTranslatableText
 import { playNotificationChime, playMessageChime } from './utils/motherlandSoundEngine';
 import { parseMotherlandDeepLink } from './utils/videoShareLinks';
 import { isInlineVideoActive, getActiveInlineVideoIds } from './utils/youtubePlayerBridge';
+import { useFirebase } from './contexts/FirebaseContext';
 
 const LEGACY_FEED_CACHE_KEY = 'motherland_instant_cache_v1';
 const LAST_USER_HINT_KEY = 'motherland_last_user_hint';
@@ -103,6 +104,7 @@ function isEligibleShortVideo(short: ShortVideo): boolean {
 }
 
 export default function App() {
+  const { syncPostToCloud, signOutFirebase } = useFirebase();
   // Navigation & Theme
   const [activeNav, setActiveNav] = useState<NavTab>('home');
   const [feedFilter, setFeedFilter] = useState<'all' | 'for_you' | 'motherland' | 'saved'>('all');
@@ -265,6 +267,7 @@ export default function App() {
   }>({ isOpen: false, list: [], initialIndex: 0 });
 
   const [isMessagesOpen, setIsMessagesOpen] = useState(false);
+  const [messagesInitialTab, setMessagesInitialTab] = useState<MessengerTab>('chats');
   const [isNotificationsOpen, setIsNotificationsOpen] = useState(false);
   const [isPlatformHubOpen, setIsPlatformHubOpen] = useState(false);
   const [isSocialAppsOpen, setIsSocialAppsOpen] = useState(false);
@@ -402,6 +405,7 @@ export default function App() {
       } else if (evt.type === 'friend:update') {
         setFriendsRefreshSignal((s) => s + 1);
         refreshNotifications();
+        void refreshPeopleDiscovery();
         api.getCurrentUser().then((r) => {
           if (r.user) setCurrentUser(r.user);
         }).catch(() => {});
@@ -421,7 +425,13 @@ export default function App() {
           ...prev,
           [evt.userId]: Boolean(evt.isOnline),
         }));
-      } else if (typeof evt.type === 'string' && (evt.type.startsWith('spy:') || evt.type.startsWith('world:'))) {
+      } else if (
+        typeof evt.type === 'string' &&
+        (evt.type.startsWith('spy:') ||
+          evt.type.startsWith('world:') ||
+          evt.type.startsWith('gamehub:') ||
+          evt.type.startsWith('voice:'))
+      ) {
         spyEventListenersRef.current.forEach((cb) => cb(evt));
       }
     },
@@ -1210,6 +1220,9 @@ export default function App() {
     const isStale = Date.now() - lastAutoRefreshRef.current > 25000;
 
     if (options?.forceRefresh || wasOnHome || needsPostsRecovery || isStale) {
+      if (options?.forceRefresh || wasOnHome) {
+        rotateSessionSeed();
+      }
       lastAutoRefreshRef.current = Date.now();
       void loadPosts(feedFilterRef.current, true, { preserveExisting: true, silent: !needsPostsRecovery });
     }
@@ -1248,8 +1261,6 @@ export default function App() {
         setVideoRefreshSignal((s) => s + 1);
       } else if (activeNav === 'youtube') {
         setYtRefreshSignal((s) => s + 1);
-      } else if (activeNav === 'friends') {
-        setFriendsRefreshSignal((s) => s + 1);
       }
     };
 
@@ -1334,6 +1345,7 @@ export default function App() {
 
   const refreshAll = async () => {
     setIsRefreshing(true);
+    rotateSessionSeed();
     await bootstrapApp({ preserveExisting: true });
     setIsRefreshing(false);
   };
@@ -1491,6 +1503,7 @@ export default function App() {
   const handleLogout = async () => {
     try {
       await api.logout();
+      await signOutFirebase().catch(() => {});
       setCurrentUser(null);
       setAuthToken('');
       setNotifications([]);
@@ -1688,7 +1701,11 @@ export default function App() {
           </div>
           <button
             type="button"
-            onClick={() => setActiveNav('friends')}
+            onClick={() => {
+              if (!requireSignedIn()) return;
+              setMessagesInitialTab('friends');
+              setIsMessagesOpen(true);
+            }}
             className="text-xs font-bold text-[var(--accent-primary)] hover:underline flex items-center gap-0.5 min-h-[36px] px-1 shrink-0"
           >
             <span>See all</span>
@@ -1850,7 +1867,8 @@ export default function App() {
               type="button"
               onClick={() => {
                 if (currentUser) {
-                  setActiveNav('friends');
+                  setMessagesInitialTab('friends');
+                  setIsMessagesOpen(true);
                 } else {
                   setIsAuthOpen(true);
                 }
@@ -1862,11 +1880,11 @@ export default function App() {
               </div>
               <div className="min-w-0">
                 <p className="text-xs font-bold text-[var(--text-primary)]">
-                  {currentUser ? 'Find friends on MOTHERLAND' : 'Sign in to discover people'}
+                  {currentUser ? 'Find friends in Messenger' : 'Sign in to discover people'}
                 </p>
                 <p className="text-[11px] text-[var(--text-secondary)] mt-0.5">
                   {currentUser
-                    ? 'Search real accounts or manage requests in Friends.'
+                    ? 'Search real accounts or manage requests inside MOTHERLAND Messenger.'
                     : 'Create an account or sign in to add friends.'}
                 </p>
               </div>
@@ -1897,7 +1915,7 @@ export default function App() {
         <Header
           currentUser={currentUser}
           unreadNotifications={unreadNotificationsCount}
-          unreadMessages={unreadMessagesCount}
+          unreadMessages={unreadMessagesCount + peopleDiscovery.pendingRequests.length}
           isYouTubeActive={false}
           isMotherlandLiveActive={activeNav === 'motherland_live'}
           onOpenNotifications={() => {
@@ -1909,6 +1927,7 @@ export default function App() {
           onOpenMessages={() => {
             if (requireSignedIn()) {
               refreshUnreadMessages();
+              setMessagesInitialTab('chats');
               setIsMessagesOpen(true);
             }
           }}
@@ -2394,33 +2413,7 @@ export default function App() {
           </PullToRefresh>
         </div>
 
-        {/* ========================================================= */}
-        {/* TAB 2: FRIENDS & SOCIAL GRAPH                             */}
-        {/* ========================================================= */}
-        {activeNav === 'friends' && (
-          <FriendsView
-            currentUser={currentUser}
-            onRefreshUser={bootstrapApp}
-            onOpenChatWithUser={(userId) => {
-              if (!requireSignedIn()) return;
-              setChatTargetUserId(userId);
-              setIsMessagesOpen(true);
-            }}
-            onCallUser={async (userId, callType) => {
-              if (!requireSignedIn()) return;
-              try {
-                const res = await api.createDirectConversation(userId);
-                if (res.conversation) {
-                  startCall(res.conversation, callType);
-                }
-              } catch (err) {
-                console.error('Direct call error:', err);
-              }
-            }}
-            onOpenAuth={() => setIsAuthOpen(true)}
-            refreshSignal={friendsRefreshSignal}
-          />
-        )}
+        {/* Friends & People Discovery are integrated natively inside MOTHERLAND Messenger */}
 
         {/* ========================================================= */}
         {/* TAB 3: VIDEO (Persists exact state when hidden/Shorts!)   */}
@@ -2471,7 +2464,12 @@ export default function App() {
             unreadMessages={unreadMessagesCount}
             youtubeKeyConnected={Boolean(youtubeStatus.configured && youtubeStatus.valid)}
             onOpenProfile={() => setActiveNav('profile')}
-            onOpenFriends={() => setActiveNav('friends')}
+            onOpenFriends={() => {
+              if (requireSignedIn()) {
+                setMessagesInitialTab('friends');
+                setIsMessagesOpen(true);
+              }
+            }}
             onOpenSavedPosts={() => {
               if (!requireSignedIn()) return;
               setActiveNav('home');
@@ -2481,7 +2479,10 @@ export default function App() {
               if (requireSignedIn()) setIsNotificationsOpen(true);
             }}
             onOpenMessages={() => {
-              if (requireSignedIn()) setIsMessagesOpen(true);
+              if (requireSignedIn()) {
+                setMessagesInitialTab('chats');
+                setIsMessagesOpen(true);
+              }
             }}
             onOpenYouTubePublish={() => {
               if (requireSignedIn()) {
@@ -2508,6 +2509,8 @@ export default function App() {
               const idx = list.findIndex((s) => s.id === short.id);
               openShortsPlayer(list.length > 0 ? list : [short], idx >= 0 ? idx : 0);
             }}
+            posts={posts}
+            onAuthSuccess={handleAuthSuccess}
             onOpenAuth={() => setIsAuthOpen(true)}
             onLogout={handleLogout}
           />
@@ -2579,6 +2582,27 @@ export default function App() {
             currentUser={currentUser}
             sendWsEvent={sendWsEvent}
             subscribeSpyEvents={subscribeSpyEvents}
+            unreadMessagesCount={unreadMessagesCount}
+            onlineUsersMap={onlineUsersMap}
+            onOpenMessenger={(tab) => {
+              if (!requireSignedIn()) return;
+              setMessagesInitialTab(tab || 'chats');
+              setIsMessagesOpen(true);
+            }}
+            onOpenChatWithUser={(userId) => {
+              if (!requireSignedIn()) return;
+              setChatTargetUserId(userId);
+              setIsMessagesOpen(true);
+            }}
+            onViewUserProfile={(u) =>
+              setCreatorTarget({
+                userId: u.userId,
+                displayName: u.displayName,
+                username: u.username,
+                avatar: u.avatar,
+                source: 'motherland',
+              })
+            }
             onBack={() => navigateToHome({ scrollMode: 'restore' })}
             onRequireAuth={() => setIsAuthOpen(true)}
           />
@@ -2660,9 +2684,7 @@ export default function App() {
               return;
             }
             setActiveNav(tab);
-            if (tab === 'friends') {
-              setFriendsRefreshSignal((s) => s + 1);
-            } else if (tab === 'video') {
+            if (tab === 'video') {
               setVideoRefreshSignal((s) => s + 1);
             } else if (tab === 'menu') {
               refreshNotifications();
@@ -2677,9 +2699,6 @@ export default function App() {
               setCreateModalState({ isOpen: true, initialMode: 'menu' });
             }
           }}
-          unreadFriendsCount={
-            currentUser ? notifications.filter((n) => n.type === 'friend_request' && !n.isRead).length : 0
-          }
         />
       )}
 
@@ -2694,7 +2713,10 @@ export default function App() {
             setCreateModalState({ isOpen: false, initialMode: 'menu' });
             setVideoPublishState({ isOpen: true, initialDestination: 'select' });
           }}
-          onPostCreated={() => {
+          onPostCreated={(createdPost) => {
+            if (createdPost) {
+              void syncPostToCloud(createdPost);
+            }
             void loadPosts(feedFilterRef.current, true, { preserveExisting: true });
             void refreshCurrentUserCounts();
           }}
@@ -2775,12 +2797,18 @@ export default function App() {
         }
       />
 
-      {/* 7. Messenger Drawer */}
+      {/* 7. MOTHERLAND Messenger Drawer (Chats, Friends, Requests, Suggestions & Calls) */}
       <MessagesDrawer
         isOpen={isMessagesOpen}
         onClose={() => setIsMessagesOpen(false)}
         currentUser={currentUser}
         targetUserId={chatTargetUserId}
+        initialTab={messagesInitialTab}
+        friendsRefreshSignal={friendsRefreshSignal}
+        onRefreshUser={() => {
+          void refreshPeopleDiscovery();
+          void refreshCurrentUserCounts();
+        }}
         onClearTargetUser={() => setChatTargetUserId(null)}
         onUnreadCountChange={(totalUnread) => setUnreadMessagesCount(totalUnread)}
         realtimeSignal={messagesRealtimeSignal}

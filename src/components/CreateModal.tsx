@@ -30,7 +30,7 @@ interface CreateModalProps {
   currentUser: UserProfile;
   initialMode?: CreateEntryMode;
   onOpenVideoPublish: () => void;
-  onPostCreated: () => void;
+  onPostCreated: (createdPost?: import('../types').Post) => void;
   onStoryCreated: () => void;
   onShortCreated: () => void;
 }
@@ -266,7 +266,7 @@ export const CreateModal: React.FC<CreateModalProps> = ({
         uploadedUrls.push(res.url);
       }
 
-      await api.createPost({
+      const createdRes = await api.createPost({
         content: caption.trim(),
         mediaType: uploadedUrls.length > 0 ? 'image' : 'none',
         mediaUrl: uploadedUrls[0],
@@ -280,7 +280,7 @@ export const CreateModal: React.FC<CreateModalProps> = ({
         api.deleteDraft(activeDraftId).catch(() => {});
       }
 
-      onPostCreated();
+      onPostCreated(createdRes?.post);
       handleClose();
     } catch (err: any) {
       setErrorMsg(err.message || 'Unable to publish right now.');

@@ -22,6 +22,7 @@ import {
   X,
 } from 'lucide-react';
 import { api } from '../../api';
+import { isMotherlandServerAvailable } from '../../services/offlineVideoEngine';
 import type { UserProfile } from '../../types';
 import { buildYouTubeEmbedUrl } from '../../utils/youtubePlayerBridge';
 import { MotherlandLiveIcon } from './MotherlandLiveIcon';
@@ -404,8 +405,9 @@ export const MotherlandLiveView: React.FC<MotherlandLiveViewProps> = ({
     }
 
     const canTryDirect = currentStream.url.startsWith('https://');
-    const sourceUrl =
-      preferDirectStream && canTryDirect ? currentStream.url : buildHlsProxySrc(currentStream);
+    const serverUp = isMotherlandServerAvailable();
+    const usingDirect = preferDirectStream || !serverUp;
+    const sourceUrl = usingDirect ? currentStream.url : buildHlsProxySrc(currentStream);
 
     if (hlsRef.current) {
       hlsRef.current.destroy();
@@ -419,7 +421,7 @@ export const MotherlandLiveView: React.FC<MotherlandLiveViewProps> = ({
 
     const handleStreamFailure = () => {
       if (cancelled) return;
-      if (!preferDirectStream && canTryDirect) {
+      if (!usingDirect && canTryDirect) {
         setPreferDirectStream(true);
         return;
       }

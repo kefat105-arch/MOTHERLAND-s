@@ -1,22 +1,13 @@
 import type * as THREE from 'three';
+import type { HospitalPropKind } from '../../../shared/hospitalPropHuntLayout';
 import type { RobloxAvatarConfig } from '../../../types';
 
 export type RobloxWorldId =
-  | 'adopt_island'
-  | 'pet_swarm'
+  | 'horror_hospital'
   | 'squid_game'
-  | 'brookhaven_rp'
-  | 'blox_arena'
-  | 'tower_obby'
-  | 'bedwars_sky'
-  | 'tycoon_empire'
-  | 'natural_disaster'
-  | 'doors_hotel'
-  | 'mm2_manor'
-  | 'sky_citadel'
   | 'cyber_velocity'
-  | 'volcano_temple'
-  | 'ocean_odyssey';
+  | 'sky_citadel'
+  | 'tower_obby';
 
 export type CustomGameBiome = 'sky_day' | 'golden_sunset' | 'cyber_night' | 'volcano_ash';
 export type CustomGroundMaterial = 'grass' | 'marble' | 'asphalt' | 'basalt' | 'sand';
@@ -169,6 +160,30 @@ export interface RobloxHudState {
     targetLabel: string;
   } | null;
   inCar?: boolean;
+  hospitalHud?: {
+    matchPhase: 'waiting' | 'starting' | 'hiding' | 'seeking' | 'ended';
+    role: 'hider' | 'seeker';
+    doorOpen: boolean;
+    morphedProp: HospitalPropKind | null;
+    nearestProp: { kind: HospitalPropKind; label: string; bnLabel: string } | null;
+    propLocked: boolean;
+    caught: boolean;
+    lives: number;
+    maxLives: number;
+    panicking: boolean;
+    hunterHp: number;
+    stunnedSec: number;
+    scanCooldownSec: number;
+    scanTarget: { x: number; y: number; z: number; floorNum: number; dist: number } | null;
+    aliveHiders: number;
+    totalHiders: number;
+    humanCount: number;
+    npcCount: number;
+    floorNum: number;
+    winner: 'hiders' | 'seekers' | null;
+    winnerReason: string;
+    round: number;
+  } | null;
   serverSyncEvent?: {
     actionType: string;
     data: Record<string, any>;
@@ -190,6 +205,7 @@ export interface ServerWorldContext {
   phaseData: Record<string, any>;
   playerCount: number;
   selfUserId?: string;
+  selfScore?: number;
 }
 
 export interface WorldController {
@@ -210,6 +226,8 @@ export interface WorldController {
   setAvatarConfig?: (config: RobloxAvatarConfig) => void;
   setSquidStage?: (stageId: SquidStageId) => void;
   submitDalgonaProgress?: (progress: number, cracks: number, failed: boolean, completed: boolean) => void;
+  selectHospitalProp?: (kind: HospitalPropKind | null) => void;
+  cycleNextHospitalProp?: () => void;
   reset: () => void;
   dispose: () => void;
 }

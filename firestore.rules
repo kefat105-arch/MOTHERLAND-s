@@ -1,0 +1,331 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Pillar 0: Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Phase 3: Hardened Global Helpers
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedEmail() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isOptStr(data, key, maxLen) {
+      return !(key in data) || (data[key] is string && data[key].size() <= maxLen);
+    }
+
+    // Pillar 2: Validation Blueprints (No existing()/diff() inside helpers)
+    function isValidPublicProfile(data) {
+      return data.keys().hasAll(['uid', 'motherlandUserId', 'username', 'displayName', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'motherlandUserId', 'username', 'displayName', 'avatar', 'bio', 'updatedAt'])
+        && isValidId(data.uid)
+        && data.uid == request.auth.uid
+        && isValidId(data.motherlandUserId)
+        && data.username is string
+        && data.username.size() >= 2
+        && data.username.size() <= 40
+        && data.username.matches('^[a-zA-Z0-9_.]{2,40}$')
+        && data.displayName is string
+        && data.displayName.size() >= 1
+        && data.displayName.size() <= 80
+        && isOptStr(data, 'avatar', 512)
+        && isOptStr(data, 'bio', 300)
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPrivateAccount(data) {
+      return data.keys().hasAll(['uid', 'motherlandUserId', 'email', 'provider', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'motherlandUserId', 'email', 'provider', 'createdAt', 'updatedAt'])
+        && isValidId(data.uid)
+        && data.uid == request.auth.uid
+        && isValidId(data.motherlandUserId)
+        && data.email is string
+        && data.email.size() >= 3
+        && data.email.size() <= 160
+        && data.provider is string
+        && data.provider == 'google'
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSocialPost(data) {
+      return data.keys().hasAll([
+          'id', 'motherlandPostId', 'authorUid', 'authorName', 'authorUsername',
+          'content', 'mediaType', 'audience', 'likesCount', 'commentsCount', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'motherlandPostId', 'authorUid', 'authorName', 'authorUsername', 'authorAvatar',
+          'content', 'mediaType', 'mediaUrl', 'audience', 'likesCount', 'commentsCount', 'lastCommentId',
+          'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.id)
+        && isValidId(data.motherlandPostId)
+        && isValidId(data.authorUid)
+        && data.authorName is string
+        && data.authorName.size() >= 1
+        && data.authorName.size() <= 80
+        && data.authorUsername is string
+        && data.authorUsername.size() >= 2
+        && data.authorUsername.size() <= 40
+        && isOptStr(data, 'authorAvatar', 512)
+        && data.content is string
+        && data.content.size() >= 1
+        && data.content.size() <= 2000
+        && data.mediaType is string
+        && data.mediaType in ['none', 'image', 'video']
+        && isOptStr(data, 'mediaUrl', 512)
+        && data.audience is string
+        && data.audience in ['public', 'only_me']
+        && data.likesCount is int
+        && data.likesCount >= 0
+        && data.likesCount <= 1000000
+        && data.commentsCount is int
+        && data.commentsCount >= 0
+        && data.commentsCount <= 1000000
+        && (!('lastCommentId' in data) || isValidId(data.lastCommentId))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPostLike(data) {
+      return data.keys().hasAll(['userId', 'postId', 'createdAt'])
+        && data.keys().hasOnly(['userId', 'postId', 'createdAt'])
+        && isValidId(data.userId)
+        && data.userId == request.auth.uid
+        && isValidId(data.postId)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidPostComment(data) {
+      return data.keys().hasAll([
+          'id', 'postId', 'postAuthorUid', 'postAudience', 'authorUid', 'authorName', 'text', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'postId', 'postAuthorUid', 'postAudience', 'authorUid', 'authorName', 'authorAvatar', 'text', 'createdAt'
+        ])
+        && isValidId(data.id)
+        && isValidId(data.postId)
+        && isValidId(data.postAuthorUid)
+        && data.postAudience is string
+        && data.postAudience in ['public', 'only_me']
+        && isValidId(data.authorUid)
+        && data.authorUid == request.auth.uid
+        && data.authorName is string
+        && data.authorName.size() >= 1
+        && data.authorName.size() <= 80
+        && isOptStr(data, 'authorAvatar', 512)
+        && data.text is string
+        && data.text.size() >= 1
+        && data.text.size() <= 1000
+        && data.createdAt is timestamp;
+    }
+
+    // 1. Public Profiles (No PII)
+    match /public_profiles/{userId} {
+      allow get: if isSignedIn() && isValidId(userId);
+      allow create: if isVerifiedEmail()
+        && isValidId(userId)
+        && isOwner(userId)
+        && isValidPublicProfile(incoming())
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedEmail()
+        && isValidId(userId)
+        && isOwner(userId)
+        && isValidPublicProfile(incoming())
+        && incoming().uid == existing().uid
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['motherlandUserId', 'username', 'displayName', 'avatar', 'bio', 'updatedAt']);
+      allow delete: if isVerifiedEmail() && isOwner(userId) && isValidId(userId);
+    }
+
+    // 2. Private User Account Metadata (PII isolated strictly to owner)
+    match /users/{userId}/private/account {
+      allow get: if isOwner(userId) && isValidId(userId);
+      allow create: if isVerifiedEmail()
+        && isValidId(userId)
+        && isOwner(userId)
+        && isValidPrivateAccount(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedEmail()
+        && isValidId(userId)
+        && isOwner(userId)
+        && isValidPrivateAccount(incoming())
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['motherlandUserId', 'email', 'updatedAt']);
+      allow delete: if isVerifiedEmail() && isOwner(userId) && isValidId(userId);
+    }
+
+    // 3. Social Posts (Mirrored MOTHERLAND social feed items)
+    match /social_posts/{postId} {
+      allow get: if isSignedIn()
+        && isValidId(postId)
+        && (existing().audience == 'public' || existing().authorUid == request.auth.uid);
+
+      allow list: if isSignedIn()
+        && (resource.data.audience == 'public' || resource.data.authorUid == request.auth.uid);
+
+      allow create: if isVerifiedEmail()
+        && isValidId(postId)
+        && isValidSocialPost(incoming())
+        && incoming().id == postId
+        && incoming().authorUid == request.auth.uid
+        && incoming().likesCount == 0
+        && incoming().commentsCount == 0
+        && !('lastCommentId' in incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedEmail()
+        && isValidId(postId)
+        && isValidSocialPost(incoming())
+        && incoming().id == existing().id
+        && incoming().motherlandPostId == existing().motherlandPostId
+        && incoming().authorUid == existing().authorUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action 1: Author edits post content/media (audience kept immutable so comments stay consistent)
+          (
+            existing().authorUid == request.auth.uid
+            && incoming().audience == existing().audience
+            && incoming().diff(existing()).affectedKeys().hasOnly(['content', 'mediaType', 'mediaUrl', 'authorName', 'authorAvatar', 'updatedAt'])
+          )
+          ||
+          // Action 2: Signed-in user likes post atomically with /likes/{uid}
+          (
+            (existing().audience == 'public' || existing().authorUid == request.auth.uid)
+            && incoming().diff(existing()).affectedKeys().hasOnly(['likesCount', 'updatedAt'])
+            && incoming().likesCount == existing().likesCount + 1
+            && !exists(/databases/$(database)/documents/social_posts/$(postId)/likes/$(request.auth.uid))
+            && existsAfter(/databases/$(database)/documents/social_posts/$(postId)/likes/$(request.auth.uid))
+          )
+          ||
+          // Action 3: Signed-in user unlikes post atomically deleting /likes/{uid}
+          (
+            (existing().audience == 'public' || existing().authorUid == request.auth.uid)
+            && incoming().diff(existing()).affectedKeys().hasOnly(['likesCount', 'updatedAt'])
+            && incoming().likesCount == existing().likesCount - 1
+            && exists(/databases/$(database)/documents/social_posts/$(postId)/likes/$(request.auth.uid))
+            && !existsAfter(/databases/$(database)/documents/social_posts/$(postId)/likes/$(request.auth.uid))
+          )
+          ||
+          // Action 4: Increment commentsCount atomically with new comment doc
+          (
+            (existing().audience == 'public' || existing().authorUid == request.auth.uid)
+            && incoming().diff(existing()).affectedKeys().hasOnly(['commentsCount', 'lastCommentId', 'updatedAt'])
+            && incoming().commentsCount == existing().commentsCount + 1
+            && 'lastCommentId' in incoming()
+            && isValidId(incoming().lastCommentId)
+            && !exists(/databases/$(database)/documents/social_posts/$(postId)/comments/$(incoming().lastCommentId))
+            && existsAfter(/databases/$(database)/documents/social_posts/$(postId)/comments/$(incoming().lastCommentId))
+          )
+        );
+
+      allow delete: if isVerifiedEmail()
+        && isValidId(postId)
+        && existing().authorUid == request.auth.uid;
+
+      // 3a. Post Likes Subcollection (Master Gate + Atomicity)
+      match /likes/{userId} {
+        allow get: if isSignedIn()
+          && isValidId(postId)
+          && isValidId(userId)
+          && exists(/databases/$(database)/documents/social_posts/$(postId))
+          && (
+            get(/databases/$(database)/documents/social_posts/$(postId)).data.audience == 'public'
+            || get(/databases/$(database)/documents/social_posts/$(postId)).data.authorUid == request.auth.uid
+          );
+
+        allow create: if isVerifiedEmail()
+          && isValidId(postId)
+          && isValidId(userId)
+          && isOwner(userId)
+          && isValidPostLike(incoming())
+          && incoming().postId == postId
+          && incoming().createdAt == request.time
+          && exists(/databases/$(database)/documents/social_posts/$(postId))
+          && (
+            get(/databases/$(database)/documents/social_posts/$(postId)).data.audience == 'public'
+            || get(/databases/$(database)/documents/social_posts/$(postId)).data.authorUid == request.auth.uid
+          )
+          && getAfter(/databases/$(database)/documents/social_posts/$(postId)).data.likesCount
+             == get(/databases/$(database)/documents/social_posts/$(postId)).data.likesCount + 1;
+
+        allow delete: if isVerifiedEmail()
+          && isValidId(postId)
+          && isValidId(userId)
+          && isOwner(userId)
+          && exists(/databases/$(database)/documents/social_posts/$(postId))
+          && getAfter(/databases/$(database)/documents/social_posts/$(postId)).data.likesCount
+             == get(/databases/$(database)/documents/social_posts/$(postId)).data.likesCount - 1;
+      }
+
+      // 3b. Post Comments Subcollection (Master Gate + Atomicity + Private List Protection)
+      match /comments/{commentId} {
+        allow get: if isSignedIn()
+          && isValidId(postId)
+          && isValidId(commentId)
+          && exists(/databases/$(database)/documents/social_posts/$(postId))
+          && (
+            get(/databases/$(database)/documents/social_posts/$(postId)).data.audience == 'public'
+            || get(/databases/$(database)/documents/social_posts/$(postId)).data.authorUid == request.auth.uid
+          );
+
+        allow list: if isSignedIn()
+          && resource.data.postId == postId
+          && (
+            resource.data.postAudience == 'public'
+            || resource.data.postAuthorUid == request.auth.uid
+            || resource.data.authorUid == request.auth.uid
+          );
+
+        allow create: if isVerifiedEmail()
+          && isValidId(postId)
+          && isValidId(commentId)
+          && isValidPostComment(incoming())
+          && incoming().id == commentId
+          && incoming().postId == postId
+          && incoming().createdAt == request.time
+          && exists(/databases/$(database)/documents/social_posts/$(postId))
+          && incoming().postAuthorUid == get(/databases/$(database)/documents/social_posts/$(postId)).data.authorUid
+          && incoming().postAudience == get(/databases/$(database)/documents/social_posts/$(postId)).data.audience
+          && (
+            get(/databases/$(database)/documents/social_posts/$(postId)).data.audience == 'public'
+            || get(/databases/$(database)/documents/social_posts/$(postId)).data.authorUid == request.auth.uid
+          )
+          && getAfter(/databases/$(database)/documents/social_posts/$(postId)).data.commentsCount
+             == get(/databases/$(database)/documents/social_posts/$(postId)).data.commentsCount + 1;
+
+        allow delete: if isVerifiedEmail()
+          && isValidId(postId)
+          && isValidId(commentId)
+          && existing().authorUid == request.auth.uid;
+      }
+    }
+  }
+}

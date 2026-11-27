@@ -1,6 +1,8 @@
 import {createRoot} from 'react-dom/client';
 import App from './App.tsx';
 import './index.css';
+import { FirebaseErrorBoundary } from './components/common/FirebaseErrorBoundary';
+import { FirebaseProvider } from './contexts/FirebaseContext';
 
 if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
   window.addEventListener('load', () => {
@@ -10,4 +12,10 @@ if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
   });
 }
 
-createRoot(document.getElementById('root')!).render(<App />);
+createRoot(document.getElementById('root')!).render(
+  <FirebaseErrorBoundary>
+    <FirebaseProvider>
+      <App />
+    </FirebaseProvider>
+  </FirebaseErrorBoundary>
+);

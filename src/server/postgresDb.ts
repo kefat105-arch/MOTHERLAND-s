@@ -2030,7 +2030,7 @@ export class MotherlandPostgresDb implements DatabaseBackend {
 
   public async getFriendRequests(userId: string): Promise<FriendRequest[]> {
     const res = await pgQuery(
-      `SELECT fr.*, u.*
+      `SELECT fr.id AS req_id, fr.receiver_id, fr.status, fr.created_at AS req_created_at, u.*
        FROM friend_requests fr
        JOIN users u ON u.id = fr.sender_id
        WHERE fr.receiver_id = $1 AND fr.status = 'pending'
@@ -2045,11 +2045,11 @@ export class MotherlandPostgresDb implements DatabaseBackend {
     const out: FriendRequest[] = [];
     for (const r of res.rows) {
       out.push({
-        id: r.id,
+        id: r.req_id,
         sender: await this.toPublicProfile(mapUserRow(r), userId),
         receiverId: r.receiver_id,
         status: r.status,
-        createdAt: toIso(r.created_at),
+        createdAt: toIso(r.req_created_at),
       });
     }
     return out;
@@ -2287,27 +2287,20 @@ export class MotherlandPostgresDb implements DatabaseBackend {
     return res.rows.map((r) => r.blocked_user_id);
   }
 
-  public async getSuggestedFriends(userId: string): Promise<UserProfile[]> {
+  public async getSuggestedFriends(userId: string, onlineIds?: Set<string>): Promise<UserProfile[]> {
     const res = await pgQuery(
       `SELECT u.* FROM users u
        WHERE u.id <> $1
          AND NOT EXISTS (SELECT 1 FROM friendships f WHERE (f.user1_id = $1 AND f.user2_id = u.id) OR (f.user1_id = u.id AND f.user2_id = $1))
-         AND NOT EXISTS (SELECT 1 FROM blocks b WHERE b.user_id = $1 AND b.blocked_user_id = u.id)
-         AND NOT EXISTS (SELECT 1 FROM friend_requests fr WHERE fr.sender_id = $1 AND fr.receiver_id = u.id AND fr.status = 'pending')
-       ORDER BY u.created_at ASC`,
+         AND NOT EXISTS (SELECT 1 FROM blocks b WHERE (b.user_id = $1 AND b.blocked_user_id = u.id) OR (b.user_id = u.id AND b.blocked_user_id = $1))
+         AND NOT EXISTS (SELECT 1 FROM friend_requests fr WHERE ((fr.sender_id = $1 AND fr.receiver_id = u.id) OR (fr.sender_id = u.id AND fr.receiver_id = $1)) AND fr.status = 'pending')
+       ORDER BY u.created_at DESC
+       LIMIT 16`,
       [userId]
     );
-    const totalEligible = res.rows.length;
-    let maxCount = 0;
-    if (totalEligible < 3) maxCount = 0;
-    else if (totalEligible === 3) maxCount = 2;
-    else if (totalEligible < 10) maxCount = Math.min(3, totalEligible - 1);
-    else if (totalEligible < 50) maxCount = Math.min(5, Math.floor(totalEligible * 0.4));
-    else maxCount = Math.min(12, Math.floor(totalEligible * 0.15));
-
     const out: UserProfile[] = [];
-    for (const row of res.rows.slice(0, maxCount)) {
-      out.push(await this.toPublicProfile(mapUserRow(row), userId));
+    for (const row of res.rows) {
+      out.push(await this.toPublicProfile(mapUserRow(row), userId, onlineIds));
     }
     return out;
   }

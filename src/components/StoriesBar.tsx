@@ -1,7 +1,8 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { Plus, X, Trash2, Heart, Send } from 'lucide-react';
+import { Plus, X, Trash2, Send } from 'lucide-react';
 import type { Story, UserProfile } from '../types';
 import { useBackHandler } from '../hooks/useBackNavigation';
+import { FireLikeIcon } from './fire/MotherlandIcons';
 
 interface StoriesBarProps {
   currentUser: UserProfile | null;
@@ -23,11 +24,16 @@ export const StoriesBar: React.FC<StoriesBarProps> = ({
   const [isPaused, setIsPaused] = useState(false);
   const [replyText, setReplyText] = useState('');
   const [replySentNotice, setReplySentNotice] = useState(false);
-  const [isLiked, setIsLiked] = useState(false);
+  const [likedStories, setLikedStories] = useState<Record<string, boolean>>({});
+  const [fireBursts, setFireBursts] = useState<Array<{ id: number; x: number; y: number; tilt: number }>>([]);
   const [dragDownY, setDragDownY] = useState(0);
 
   const touchStartXRef = useRef<number | null>(null);
   const touchStartYRef = useRef<number | null>(null);
+  const storyStageRef = useRef<HTMLDivElement | null>(null);
+  const lastTapTimeRef = useRef<number>(0);
+  const lastBurstTimeRef = useRef<number>(0);
+  const burstIdRef = useRef<number>(0);
 
   useBackHandler(
     'stories-viewer',
@@ -80,6 +86,31 @@ export const StoriesBar: React.FC<StoriesBarProps> = ({
       setSelectedStoryIndex(selectedStoryIndex - 1);
       setProgress(0);
     }
+  };
+
+  const handleStoryStageTap = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (!currentStory) return;
+    const now = Date.now();
+    const isMultiTapBurst = now - lastTapTimeRef.current < 280 || now - lastBurstTimeRef.current < 380;
+    if (isMultiTapBurst) {
+      lastTapTimeRef.current = 0;
+      lastBurstTimeRef.current = now;
+      setLikedStories((prev) => ({ ...prev, [currentStory.id]: true }));
+      const rect = storyStageRef.current?.getBoundingClientRect();
+      const burstId = ++burstIdRef.current;
+      const burst = {
+        id: burstId,
+        x: rect ? e.clientX - rect.left : 180,
+        y: rect ? e.clientY - rect.top : 300,
+        tilt: ((burstId % 3) - 1) * 12,
+      };
+      setFireBursts((prev) => [...prev.slice(-5), burst]);
+      window.setTimeout(() => {
+        setFireBursts((prev) => prev.filter((item) => item.id !== burstId));
+      }, 750);
+      return;
+    }
+    lastTapTimeRef.current = now;
   };
 
   const handleViewerTouchStart = (e: React.TouchEvent) => {
@@ -377,9 +408,11 @@ export const StoriesBar: React.FC<StoriesBarProps> = ({
 
             {/* Content */}
             <div
+              ref={storyStageRef}
               className="relative flex-1 bg-black flex items-center justify-center overflow-hidden"
               onMouseDown={() => setIsPaused(true)}
               onMouseUp={() => setIsPaused(false)}
+              onClick={handleStoryStageTap}
             >
               {currentStory.mediaType === 'video' ? (
                 currentStory.mediaUrl ? (
@@ -403,6 +436,29 @@ export const StoriesBar: React.FC<StoriesBarProps> = ({
               {/* Tap Navigation Zones */}
               <div className="absolute inset-y-0 left-0 w-1/3 z-20 cursor-pointer" onClick={handlePrev} />
               <div className="absolute inset-y-0 right-0 w-1/3 z-20 cursor-pointer" onClick={handleNext} />
+
+              {/* Multi-Tap MOTHERLAND Fire Emoji Burst */}
+              {fireBursts.map((burst) => (
+                <div
+                  key={burst.id}
+                  className="absolute pointer-events-none z-30 select-none"
+                  style={{ left: burst.x, top: burst.y, transform: `translate(-50%, -50%) rotate(${burst.tilt}deg)` }}
+                >
+                  <img
+                    src="/assets/fire-emojis/reactions/like.png"
+                    alt=""
+                    aria-hidden="true"
+                    className="w-24 h-24 object-contain opacity-60 animate-ping drop-shadow-[0_0_24px_rgba(249,115,22,0.95)]"
+                    draggable={false}
+                  />
+                  <img
+                    src="/assets/fire-emojis/reactions/like.png"
+                    alt="Fire Like"
+                    className="absolute inset-0 m-auto w-20 h-20 object-contain animate-bounce drop-shadow-[0_6px_20px_rgba(249,115,22,0.9)]"
+                    draggable={false}
+                  />
+                </div>
+              ))}
 
               {currentStory.caption && (
                 <div className="absolute bottom-6 left-4 right-4 z-25 bg-[#0A1324]/75 backdrop-blur-md border border-white/10 p-3 rounded-2xl text-white text-xs sm:text-sm">
@@ -435,12 +491,20 @@ export const StoriesBar: React.FC<StoriesBarProps> = ({
               </button>
               <button
                 type="button"
-                onClick={() => setIsLiked((l) => !l)}
-                className={`w-9 h-9 rounded-xl flex items-center justify-center ${
-                  isLiked ? 'text-[#E05858] bg-red-500/15' : 'text-white/80 bg-[#162846]'
+                onClick={() =>
+                  setLikedStories((prev) => ({
+                    ...prev,
+                    [currentStory.id]: !prev[currentStory.id],
+                  }))
+                }
+                aria-label="Fire Like Story"
+                className={`w-9 h-9 rounded-xl flex items-center justify-center transition-all ${
+                  likedStories[currentStory.id]
+                    ? 'text-orange-400 bg-orange-500/20 border border-orange-400/50'
+                    : 'text-white/80 bg-[#162846]'
                 }`}
               >
-                <Heart className={`w-4 h-4 ${isLiked ? 'fill-current' : ''}`} />
+                <FireLikeIcon size={18} active={Boolean(likedStories[currentStory.id])} />
               </button>
             </div>
           </div>

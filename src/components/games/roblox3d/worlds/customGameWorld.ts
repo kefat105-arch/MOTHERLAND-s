@@ -378,10 +378,10 @@ export function createCustomUserGameWorld(
 
       _fwd.set(Math.sin(yaw), 0, Math.cos(yaw)).normalize();
       _rgt.set(-Math.cos(yaw), 0, Math.sin(yaw)).normalize();
-      const baseSpd = Math.min(24, Math.max(5, Number(definition.moveSpeed) || 10.5));
-      const spd = input.sprint ? baseSpd * 1.35 : baseSpd;
-      vx = THREE.MathUtils.damp(vx, (_fwd.x * -input.moveZ + _rgt.x * input.moveX) * spd, 10, dt);
-      vz = THREE.MathUtils.damp(vz, (_fwd.z * -input.moveZ + _rgt.z * input.moveX) * spd, 10, dt);
+      const baseSpd = Math.min(24, Math.max(6, Number(definition.moveSpeed) || 12.5));
+      const spd = input.sprint ? baseSpd * 1.32 : baseSpd;
+      vx = THREE.MathUtils.damp(vx, (_fwd.x * -input.moveZ + _rgt.x * input.moveX) * spd, 16, dt);
+      vz = THREE.MathUtils.damp(vz, (_fwd.z * -input.moveZ + _rgt.z * input.moveX) * spd, 16, dt);
 
       if (input.jumpPressed && grounded) {
         vy = Math.min(22, Math.max(7, Number(definition.jumpPower) || 12.2));

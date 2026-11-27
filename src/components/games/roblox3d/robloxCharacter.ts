@@ -122,26 +122,29 @@ function createRobloxFaceTexture(
   ctx.fillRect(0, 0, size, size);
 
   if (mood === 'cool_shades') {
-    // Sleek dark shades + confident grin
+    // Iconic Roblox Aviator Shades + confident smirk
     ctx.fillStyle = '#090d16';
-    ctx.fillRect(54, 92, 62, 34);
-    ctx.fillRect(140, 92, 62, 34);
-    ctx.fillRect(114, 102, 28, 8);
-    ctx.fillStyle = 'rgba(56,189,248,0.45)';
-    ctx.fillRect(62, 97, 22, 6);
-    ctx.fillRect(148, 97, 22, 6);
+    ctx.beginPath();
+    ctx.roundRect(52, 88, 66, 38, 9);
+    ctx.roundRect(138, 88, 66, 38, 9);
+    ctx.fill();
+    ctx.fillRect(114, 100, 28, 8);
+    ctx.fillStyle = 'rgba(56,189,248,0.48)';
+    ctx.fillRect(60, 95, 24, 6);
+    ctx.fillRect(146, 95, 24, 6);
     ctx.strokeStyle = '#111827';
     ctx.lineWidth = 7;
     ctx.lineCap = 'round';
     ctx.beginPath();
-    ctx.moveTo(98, 158);
-    ctx.quadraticCurveTo(132, 180, 162, 152);
+    ctx.moveTo(96, 160);
+    ctx.quadraticCurveTo(132, 182, 164, 152);
     ctx.stroke();
   } else {
+    // Classic Roblox expressive oval eyes with dual specular catchlights
     ctx.fillStyle = '#111827';
     ctx.beginPath();
-    ctx.ellipse(90, 112, 11, mood === 'focused' ? 14 : 16, 0, 0, Math.PI * 2);
-    ctx.ellipse(166, 112, 11, mood === 'focused' ? 14 : 16, 0, 0, Math.PI * 2);
+    ctx.ellipse(90, 112, 11.5, mood === 'focused' ? 14 : 17, 0, 0, Math.PI * 2);
+    ctx.ellipse(166, 112, 11.5, mood === 'focused' ? 14 : 17, 0, 0, Math.PI * 2);
     ctx.fill();
 
     ctx.strokeStyle = '#1f2937';
@@ -149,35 +152,49 @@ function createRobloxFaceTexture(
     ctx.lineCap = 'round';
     ctx.beginPath();
     if (mood === 'focused') {
-      ctx.moveTo(72, 92);
-      ctx.lineTo(106, 98);
-      ctx.moveTo(184, 92);
-      ctx.lineTo(150, 98);
+      ctx.moveTo(70, 90);
+      ctx.lineTo(106, 97);
+      ctx.moveTo(186, 90);
+      ctx.lineTo(150, 97);
     } else {
-      ctx.moveTo(74, 88);
-      ctx.quadraticCurveTo(90, 82, 105, 88);
-      ctx.moveTo(151, 88);
-      ctx.quadraticCurveTo(166, 82, 182, 88);
+      ctx.moveTo(73, 86);
+      ctx.quadraticCurveTo(90, 79, 106, 86);
+      ctx.moveTo(150, 86);
+      ctx.quadraticCurveTo(166, 79, 183, 86);
     }
     ctx.stroke();
 
+    // Subtle cheek blush on smile/confident faces
+    if (mood === 'smile' || mood === 'confident') {
+      ctx.fillStyle = 'rgba(244, 114, 182, 0.22)';
+      ctx.beginPath();
+      ctx.ellipse(66, 140, 13, 7, 0, 0, Math.PI * 2);
+      ctx.ellipse(190, 140, 13, 7, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
     ctx.fillStyle = '#ffffff';
     ctx.beginPath();
-    ctx.arc(94, 106, 3.6, 0, Math.PI * 2);
-    ctx.arc(170, 106, 3.6, 0, Math.PI * 2);
+    ctx.arc(94, 105, 4.0, 0, Math.PI * 2);
+    ctx.arc(170, 105, 4.0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = 'rgba(255,255,255,0.65)';
+    ctx.beginPath();
+    ctx.arc(87, 119, 2.1, 0, Math.PI * 2);
+    ctx.arc(163, 119, 2.1, 0, Math.PI * 2);
     ctx.fill();
 
     ctx.strokeStyle = '#111827';
     ctx.lineWidth = 7;
     ctx.beginPath();
     if (mood === 'scared') {
-      ctx.ellipse(128, 166, 14, 11, 0, 0, Math.PI * 2);
+      ctx.ellipse(128, 166, 15, 12, 0, 0, Math.PI * 2);
     } else if (mood === 'focused') {
       ctx.moveTo(104, 166);
-      ctx.quadraticCurveTo(128, 161, 152, 166);
+      ctx.quadraticCurveTo(128, 160, 152, 166);
     } else {
-      ctx.moveTo(96, 156);
-      ctx.quadraticCurveTo(128, 182, 160, 156);
+      ctx.moveTo(94, 154);
+      ctx.quadraticCurveTo(128, 185, 162, 154);
     }
     ctx.stroke();
   }
@@ -267,29 +284,30 @@ function createJerseyTexture(shirtHex: number, numberText?: string, isSquidTrack
 
 function createNametagSprite(name: string): THREE.Sprite {
   const canvas = document.createElement('canvas');
-  canvas.width = 256;
-  canvas.height = 64;
+  canvas.width = 320;
+  canvas.height = 68;
   const ctx = canvas.getContext('2d')!;
-  ctx.fillStyle = 'rgba(9, 13, 24, 0.78)';
-  ctx.roundRect(12, 10, 232, 44, 12);
-  ctx.fill();
-  ctx.strokeStyle = 'rgba(255, 255, 255, 0.28)';
-  ctx.lineWidth = 2;
-  ctx.roundRect(12, 10, 232, 44, 12);
-  ctx.stroke();
+  ctx.clearRect(0, 0, 320, 68);
 
-  ctx.fillStyle = '#f8fafc';
-  ctx.font = 'bold 22px system-ui, sans-serif';
+  // Authentic clean Roblox overhead floating display name with soft translucent pill & crisp shadow
+  ctx.fillStyle = 'rgba(15, 18, 25, 0.56)';
+  ctx.roundRect(24, 14, 272, 40, 20);
+  ctx.fill();
+
+  ctx.font = '700 23px system-ui, -apple-system, sans-serif';
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
-  ctx.fillText(name.slice(0, 16), 128, 33);
+  ctx.fillStyle = 'rgba(0, 0, 0, 0.85)';
+  ctx.fillText(name.slice(0, 18), 161, 36);
+  ctx.fillStyle = '#ffffff';
+  ctx.fillText(name.slice(0, 18), 160, 34);
 
   const tex = new THREE.CanvasTexture(canvas);
   tex.colorSpace = THREE.SRGBColorSpace;
   const mat = new THREE.SpriteMaterial({ map: tex, transparent: true, depthTest: false });
   const sprite = new THREE.Sprite(mat);
-  sprite.position.set(0, 3.45, 0);
-  sprite.scale.set(2.4, 0.6, 1);
+  sprite.position.set(0, 3.42, 0);
+  sprite.scale.set(2.55, 0.54, 1);
   return sprite;
 }
 
@@ -321,7 +339,7 @@ export function createRobloxCharacter(style: RobloxCharacterStyle = {}): RobloxC
   const shoeMat = new THREE.MeshStandardMaterial({ color: shoeHex, roughness: 0.45, metalness: 0.16 });
   const hairMat = new THREE.MeshStandardMaterial({ color: hairHex, roughness: 0.65, metalness: 0.08 });
 
-  const torsoGeom = makeRoundedBoxGeom(1.02, 1.06, 0.56, 0.05);
+  const torsoGeom = makeRoundedBoxGeom(1.02, 0.96, 0.56, 0.055);
   const torsoMesh = new THREE.Mesh(torsoGeom, [
     shirtSideMat,
     shirtSideMat,
@@ -330,10 +348,17 @@ export function createRobloxCharacter(style: RobloxCharacterStyle = {}): RobloxC
     shirtFrontMat,
     shirtSideMat,
   ]);
-  torsoMesh.position.y = 1.66;
+  torsoMesh.position.y = 1.7;
   torsoMesh.castShadow = true;
   torsoMesh.receiveShadow = true;
   bodyPivot.add(torsoMesh);
+
+  // R15 Waist / Pelvis Hip Segment for Roblox articulation silhouette
+  const pelvisMesh = new THREE.Mesh(makeRoundedBoxGeom(0.98, 0.24, 0.53, 0.045), pantsMat);
+  pelvisMesh.position.y = 1.14;
+  pelvisMesh.castShadow = true;
+  pelvisMesh.receiveShadow = true;
+  bodyPivot.add(pelvisMesh);
 
   const neckMesh = new THREE.Mesh(
     new THREE.CylinderGeometry(0.18, 0.21, 0.16, 12),
@@ -361,7 +386,17 @@ export function createRobloxCharacter(style: RobloxCharacterStyle = {}): RobloxC
   headMesh.castShadow = true;
   headGroup.add(headMesh);
 
-  const facePlateGeom = new THREE.PlaneGeometry(0.52, 0.48);
+  // Curved cylindrical face wrap hugging the front (+Z) of the Roblox Lathe head!
+  const faceArcGeom = new THREE.CylinderGeometry(
+    0.364,
+    0.364,
+    0.47,
+    20,
+    1,
+    true,
+    -0.8,
+    1.6
+  );
   const facePlateMat = isGuard
     ? new THREE.MeshStandardMaterial({
         map: createGuardMaskTexture(
@@ -373,14 +408,15 @@ export function createRobloxCharacter(style: RobloxCharacterStyle = {}): RobloxC
         ),
         roughness: 0.35,
         metalness: 0.22,
+        transparent: true,
       })
     : new THREE.MeshStandardMaterial({
         map: createRobloxFaceTexture(skinHex, style.faceMood),
-        roughness: 0.5,
+        roughness: 0.52,
         metalness: 0.04,
       });
-  const facePlate = new THREE.Mesh(facePlateGeom, facePlateMat);
-  facePlate.position.set(0, 0.31, 0.362);
+  const facePlate = new THREE.Mesh(faceArcGeom, facePlateMat);
+  facePlate.position.set(0, 0.31, 0);
   headGroup.add(facePlate);
 
   if (isGuard) {
@@ -391,33 +427,47 @@ export function createRobloxCharacter(style: RobloxCharacterStyle = {}): RobloxC
   } else {
     const hatStyle = style.hatStyle ?? 'hair_swept';
     if (hatStyle === 'hair_swept') {
-      const topHair = new THREE.Mesh(makeRoundedBoxGeom(0.78, 0.24, 0.76, 0.06), hairMat);
-      topHair.position.set(0, 0.58, -0.02);
-      const backHair = new THREE.Mesh(makeRoundedBoxGeom(0.76, 0.42, 0.26, 0.05), hairMat);
-      backHair.position.set(0, 0.35, -0.27);
-      headGroup.add(topHair, backHair);
+      const topHair = new THREE.Mesh(makeRoundedBoxGeom(0.79, 0.23, 0.78, 0.065), hairMat);
+      topHair.position.set(0, 0.59, -0.02);
+      const sweptFringe = new THREE.Mesh(makeRoundedBoxGeom(0.68, 0.16, 0.22, 0.045), hairMat);
+      sweptFringe.position.set(0.06, 0.54, 0.3);
+      sweptFringe.rotation.z = -0.14;
+      const backHair = new THREE.Mesh(makeRoundedBoxGeom(0.77, 0.44, 0.28, 0.05), hairMat);
+      backHair.position.set(0, 0.34, -0.27);
+      const leftSide = new THREE.Mesh(makeRoundedBoxGeom(0.14, 0.28, 0.28, 0.03), hairMat);
+      leftSide.position.set(-0.34, 0.42, -0.02);
+      const rightSide = new THREE.Mesh(makeRoundedBoxGeom(0.14, 0.28, 0.28, 0.03), hairMat);
+      rightSide.position.set(0.34, 0.42, -0.02);
+      headGroup.add(topHair, sweptFringe, backHair, leftSide, rightSide);
     } else if (hatStyle === 'hair_spiky') {
-      const base = new THREE.Mesh(makeRoundedBoxGeom(0.76, 0.22, 0.74, 0.05), hairMat);
-      base.position.set(0, 0.56, -0.02);
-      headGroup.add(base);
+      const base = new THREE.Mesh(makeRoundedBoxGeom(0.77, 0.22, 0.75, 0.05), hairMat);
+      base.position.set(0, 0.57, -0.02);
+      const back = new THREE.Mesh(makeRoundedBoxGeom(0.74, 0.34, 0.22, 0.04), hairMat);
+      back.position.set(0, 0.36, -0.27);
+      headGroup.add(base, back);
       for (let s = 0; s < 5; s++) {
-        const spike = new THREE.Mesh(new THREE.ConeGeometry(0.16, 0.36, 6), hairMat);
-        spike.position.set((s - 2) * 0.16, 0.74, (s % 2 === 0 ? 0.1 : -0.1));
+        const spike = new THREE.Mesh(new THREE.ConeGeometry(0.15, 0.35, 6), hairMat);
+        spike.position.set((s - 2) * 0.155, 0.74, s % 2 === 0 ? 0.12 : -0.1);
         spike.rotation.z = (2 - s) * 0.18;
         headGroup.add(spike);
       }
     } else if (hatStyle === 'cap') {
       const capCrown = new THREE.Mesh(
-        new THREE.CylinderGeometry(0.39, 0.4, 0.22, 16),
-        new THREE.MeshStandardMaterial({ color: 0x0f172a, roughness: 0.55 })
+        new THREE.CylinderGeometry(0.39, 0.4, 0.23, 18),
+        new THREE.MeshStandardMaterial({ color: 0x0f172a, roughness: 0.52 })
       );
-      capCrown.position.set(0, 0.55, 0);
+      capCrown.position.set(0, 0.56, 0);
+      const capBand = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.402, 0.402, 0.055, 18),
+        new THREE.MeshStandardMaterial({ color: 0x00b06f, roughness: 0.4 })
+      );
+      capBand.position.set(0, 0.475, 0);
       const brim = new THREE.Mesh(
         makeRoundedBoxGeom(0.68, 0.06, 0.42, 0.02),
         new THREE.MeshStandardMaterial({ color: 0xf59e0b, roughness: 0.45 })
       );
       brim.position.set(0, 0.46, 0.34);
-      headGroup.add(capCrown, brim);
+      headGroup.add(capCrown, capBand, brim);
     } else if (hatStyle === 'sheriff_hat') {
       const hatMat = new THREE.MeshStandardMaterial({ color: 0x5c3a21, roughness: 0.65 });
       const brim = new THREE.Mesh(new THREE.CylinderGeometry(0.64, 0.66, 0.07, 18), hatMat);
@@ -495,39 +545,48 @@ export function createRobloxCharacter(style: RobloxCharacterStyle = {}): RobloxC
     root.add(auraRing);
   }
 
-  // Arms & Legs
+  // R15 Articulated Arms & Hands
+  const handMat = isGuard ? new THREE.MeshStandardMaterial({ color: 0x111827, roughness: 0.5 }) : skinMat;
+  const soleMat = new THREE.MeshStandardMaterial({ color: 0xf8fafc, roughness: 0.55 });
   const buildArm = (side: -1 | 1): THREE.Group => {
     const pivot = new THREE.Group();
     pivot.position.set(side * 0.74, 2.12, 0);
-    const sleeve = new THREE.Mesh(makeRoundedBoxGeom(0.42, 0.56, 0.44, 0.04), shirtSideMat);
-    sleeve.position.y = -0.26;
+    const shoulder = new THREE.Mesh(makeRoundedBoxGeom(0.43, 0.22, 0.45, 0.06), shirtSideMat);
+    shoulder.position.y = -0.08;
+    pivot.add(shoulder);
+    const sleeve = new THREE.Mesh(makeRoundedBoxGeom(0.42, 0.44, 0.44, 0.04), shirtSideMat);
+    sleeve.position.y = -0.34;
     sleeve.castShadow = true;
     pivot.add(sleeve);
-    const forearm = new THREE.Mesh(
-      makeRoundedBoxGeom(0.38, 0.46, 0.4, 0.04),
-      isGuard ? new THREE.MeshStandardMaterial({ color: 0x111827, roughness: 0.5 }) : skinMat
-    );
-    forearm.position.y = -0.72;
+    const forearm = new THREE.Mesh(makeRoundedBoxGeom(0.38, 0.34, 0.4, 0.04), handMat);
+    forearm.position.y = -0.68;
     forearm.castShadow = true;
     pivot.add(forearm);
+    const hand = new THREE.Mesh(makeRoundedBoxGeom(0.35, 0.17, 0.36, 0.045), handMat);
+    hand.position.y = -0.9;
+    pivot.add(hand);
     return pivot;
   };
   const leftArmPivot = buildArm(-1);
   const rightArmPivot = buildArm(1);
   bodyPivot.add(leftArmPivot, rightArmPivot);
 
+  // R15 Articulated Legs & Two-Tone Sneakers
   const buildLeg = (side: -1 | 1): THREE.Group => {
     const pivot = new THREE.Group();
-    pivot.position.set(side * 0.26, 1.12, 0);
-    const legMesh = new THREE.Mesh(makeRoundedBoxGeom(0.45, 0.9, 0.48, 0.04), pantsMat);
-    legMesh.position.y = -0.46;
+    pivot.position.set(side * 0.26, 1.08, 0);
+    const legMesh = new THREE.Mesh(makeRoundedBoxGeom(0.45, 0.84, 0.48, 0.045), pantsMat);
+    legMesh.position.y = -0.44;
     legMesh.castShadow = true;
     legMesh.receiveShadow = true;
     pivot.add(legMesh);
-    const shoeMesh = new THREE.Mesh(makeRoundedBoxGeom(0.47, 0.22, 0.58, 0.03), shoeMat);
-    shoeMesh.position.set(0, -1.01, 0.04);
+    const shoeMesh = new THREE.Mesh(makeRoundedBoxGeom(0.47, 0.19, 0.58, 0.03), shoeMat);
+    shoeMesh.position.set(0, -0.94, 0.04);
     shoeMesh.castShadow = true;
     pivot.add(shoeMesh);
+    const soleMesh = new THREE.Mesh(makeRoundedBoxGeom(0.48, 0.07, 0.6, 0.02), soleMat);
+    soleMesh.position.set(0, -1.045, 0.04);
+    pivot.add(soleMesh);
     return pivot;
   };
   const leftLegPivot = buildLeg(-1);
@@ -583,6 +642,7 @@ export function createRobloxCharacter(style: RobloxCharacterStyle = {}): RobloxC
       headGroup.visible = !isFp;
       neckMesh.visible = !isFp;
       torsoMesh.visible = !isFp;
+      pelvisMesh.visible = !isFp;
       if (capeMesh) capeMesh.visible = !isFp;
     },
     setCarMode: (inCar: boolean) => {
@@ -592,7 +652,7 @@ export function createRobloxCharacter(style: RobloxCharacterStyle = {}): RobloxC
   };
 }
 
-export function smoothRotateYaw(current: number, target: number, dt: number, speed = 11): number {
+export function smoothRotateYaw(current: number, target: number, dt: number, speed = 13): number {
   let diff = target - current;
   while (diff > Math.PI) diff -= Math.PI * 2;
   while (diff < -Math.PI) diff += Math.PI * 2;
@@ -611,39 +671,44 @@ export function animateRobloxCharacter(
     rig.rightLegPivot.rotation.x = -Math.PI / 2.4;
     rig.leftArmPivot.rotation.x = -0.6;
     rig.rightArmPivot.rotation.x = -0.6;
+    rig.bodyPivot.rotation.x = 0;
     return;
   }
 
-  const normalizedSpeed = Math.min(1.25, speed / 9.2);
-  const stridePhase = elapsed * (6.2 + normalizedSpeed * 4.2);
+  const normalizedSpeed = Math.min(1.3, speed / 13.5);
+  const stridePhase = elapsed * (7.2 + normalizedSpeed * 5.2);
 
   if (!grounded) {
-    rig.leftArmPivot.rotation.x = THREE.MathUtils.lerp(rig.leftArmPivot.rotation.x, -2.55, 0.18);
-    rig.rightArmPivot.rotation.x = THREE.MathUtils.lerp(rig.rightArmPivot.rotation.x, -2.55, 0.18);
-    rig.leftLegPivot.rotation.x = THREE.MathUtils.lerp(rig.leftLegPivot.rotation.x, 0.35, 0.18);
-    rig.rightLegPivot.rotation.x = THREE.MathUtils.lerp(rig.rightLegPivot.rotation.x, -0.35, 0.18);
-  } else if (normalizedSpeed > 0.07) {
-    const swing = Math.sin(stridePhase) * 0.78 * Math.min(1, normalizedSpeed);
+    rig.leftArmPivot.rotation.x = THREE.MathUtils.lerp(rig.leftArmPivot.rotation.x, -2.55, 0.22);
+    rig.rightArmPivot.rotation.x = THREE.MathUtils.lerp(rig.rightArmPivot.rotation.x, -2.55, 0.22);
+    rig.leftLegPivot.rotation.x = THREE.MathUtils.lerp(rig.leftLegPivot.rotation.x, 0.36, 0.22);
+    rig.rightLegPivot.rotation.x = THREE.MathUtils.lerp(rig.rightLegPivot.rotation.x, -0.36, 0.22);
+    rig.bodyPivot.rotation.x = THREE.MathUtils.lerp(rig.bodyPivot.rotation.x, 0.04, 0.16);
+  } else if (normalizedSpeed > 0.06) {
+    const amp = Math.min(1, normalizedSpeed);
+    const swing = Math.sin(stridePhase) * 0.84 * amp;
     rig.leftLegPivot.rotation.x = swing;
     rig.rightLegPivot.rotation.x = -swing;
-    rig.leftArmPivot.rotation.x = -swing * 0.78;
-    rig.rightArmPivot.rotation.x = swing * 0.78;
-    rig.bodyPivot.position.y = Math.abs(Math.cos(stridePhase)) * 0.06 * Math.min(1, normalizedSpeed);
-    if (rig.capeMesh) rig.capeMesh.rotation.x = 0.22 + normalizedSpeed * 0.32 + Math.sin(stridePhase) * 0.08;
+    rig.leftArmPivot.rotation.x = -swing * 0.85;
+    rig.rightArmPivot.rotation.x = swing * 0.85;
+    rig.bodyPivot.position.y = Math.abs(Math.cos(stridePhase)) * 0.065 * amp;
+    rig.bodyPivot.rotation.x = THREE.MathUtils.lerp(rig.bodyPivot.rotation.x, 0.075 * amp, 0.18);
+    if (rig.capeMesh) rig.capeMesh.rotation.x = 0.22 + normalizedSpeed * 0.34 + Math.sin(stridePhase) * 0.08;
   } else {
-    rig.leftLegPivot.rotation.x = THREE.MathUtils.lerp(rig.leftLegPivot.rotation.x, 0, 0.16);
-    rig.rightLegPivot.rotation.x = THREE.MathUtils.lerp(rig.rightLegPivot.rotation.x, 0, 0.16);
+    rig.leftLegPivot.rotation.x = THREE.MathUtils.lerp(rig.leftLegPivot.rotation.x, 0, 0.18);
+    rig.rightLegPivot.rotation.x = THREE.MathUtils.lerp(rig.rightLegPivot.rotation.x, 0, 0.18);
     rig.leftArmPivot.rotation.x = THREE.MathUtils.lerp(
       rig.leftArmPivot.rotation.x,
       Math.sin(elapsed * 2.1) * 0.04,
-      0.14
+      0.16
     );
     rig.rightArmPivot.rotation.x = THREE.MathUtils.lerp(
       rig.rightArmPivot.rotation.x,
       -Math.sin(elapsed * 2.1) * 0.04,
-      0.14
+      0.16
     );
     rig.bodyPivot.position.y = Math.sin(elapsed * 2.2) * 0.02;
+    rig.bodyPivot.rotation.x = THREE.MathUtils.lerp(rig.bodyPivot.rotation.x, 0, 0.16);
     if (rig.capeMesh) rig.capeMesh.rotation.x = 0.12 + Math.sin(elapsed * 2.0) * 0.04;
   }
 

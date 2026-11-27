@@ -182,6 +182,24 @@ function restoreFireTokens(translated: string, tokens: string[]): string {
   return result;
 }
 
+async function translateSingleDirect(maskedText: string, targetLang: string): Promise<string | null> {
+  try {
+    const url = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=${encodeURIComponent(
+      targetLang
+    )}&dt=t&q=${encodeURIComponent(maskedText.slice(0, 1500))}`;
+    const res = await fetch(url);
+    if (!res.ok) return null;
+    const data = await res.json();
+    if (!Array.isArray(data?.[0])) return null;
+    const combined = data[0]
+      .map((seg: any) => (Array.isArray(seg) ? String(seg[0] || '') : ''))
+      .join('');
+    return combined.trim() || null;
+  } catch {
+    return null;
+  }
+}
+
 async function flushLangQueue(targetLang: string): Promise<void> {
   flushTimersByLang.delete(targetLang);
   const queue = pendingQueuesByLang.get(targetLang) || [];
@@ -235,9 +253,30 @@ async function flushLangQueue(targetLang: string): Promise<void> {
         item.resolve(outcome);
       });
     } catch {
-      chunk.forEach((item) => {
-        item.resolve({ translatedText: item.text, unchanged: true });
-      });
+      // Backend translation unavailable: fall back to direct client-side translation in small parallel batches
+      for (let j = 0; j < chunk.length; j += 5) {
+        const sub = chunk.slice(j, j + 5);
+        await Promise.all(
+          sub.map(async (item) => {
+            const direct = await translateSingleDirect(item.maskedText, targetLang);
+            if (!direct) {
+              item.resolve({ translatedText: item.text, unchanged: true });
+              return;
+            }
+            const restored = restoreFireTokens(direct, item.tokens);
+            const isSame = restored.trim() === item.text.trim();
+            const outcome: TranslationOutcome = {
+              translatedText: isSame ? item.text : restored,
+              unchanged: isSame,
+            };
+            if (CLIENT_TRANSLATION_CACHE.size >= MAX_CLIENT_CACHE) {
+              CLIENT_TRANSLATION_CACHE.clear();
+            }
+            CLIENT_TRANSLATION_CACHE.set(item.cacheKey, outcome);
+            item.resolve(outcome);
+          })
+        );
+      }
     }
   }
 }

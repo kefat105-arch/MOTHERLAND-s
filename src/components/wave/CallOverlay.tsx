@@ -233,7 +233,7 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
         <div className="flex items-center gap-2.5">
           <WaveLogo size={26} />
           <div>
-            <p className="text-xs font-bold tracking-wider uppercase text-[#E6C987]">MOTHERLAND WAVE</p>
+            <p className="text-xs font-bold tracking-wider uppercase text-[#E6C987]">MOTHERLAND Messenger</p>
             <p className="text-xs text-slate-300 tabular-nums">{statusLabel}</p>
           </div>
         </div>

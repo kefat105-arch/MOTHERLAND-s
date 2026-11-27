@@ -17,6 +17,7 @@ export class RobloxCameraController {
   public pitch = 0.28;
   public targetDistance = 9.2;
   public currentDistance = 9.2;
+  public sensitivity = 1.0;
 
   private readonly minDistance = 0;
   private readonly maxDistance = 20;
@@ -26,6 +27,10 @@ export class RobloxCameraController {
   private lastPinchSpan: number | null = null;
   private lookPointerId: number | null = null;
   private domEl: HTMLElement | null = null;
+
+  public setSensitivity(mult: number): void {
+    this.sensitivity = THREE.MathUtils.clamp(mult, 0.4, 2.2);
+  }
 
   public attach(el: HTMLElement): () => void {
     this.domEl = el;
@@ -112,7 +117,8 @@ export class RobloxCameraController {
   }
 
   public rotateBy(dx: number, dy: number): void {
-    const sens = this.isFirstPerson() ? 0.0044 : 0.0052;
+    const baseSens = this.isFirstPerson() ? 0.0044 : 0.0052;
+    const sens = baseSens * this.sensitivity;
     this.yaw -= dx * sens;
     this.pitch = THREE.MathUtils.clamp(this.pitch + dy * sens, -0.55, 1.15);
   }
@@ -163,7 +169,8 @@ export class RobloxCameraController {
     eyeHeight: number,
     groundHeightAt: (x: number, z: number) => number,
     dt: number,
-    shakeOffset?: THREE.Vector3
+    shakeOffset?: THREE.Vector3,
+    maxCeilingY?: number
   ): boolean {
     // Deliberate, smooth damping (6.5) prevents jarring snaps!
     this.currentDistance = THREE.MathUtils.damp(this.currentDistance, this.targetDistance, 6.5, dt);
@@ -190,7 +197,10 @@ export class RobloxCameraController {
       const camZ = eyeZ - Math.cos(this.yaw) * cosP * this.currentDistance;
       const rawCamY = eyeY + sinP * this.currentDistance + 0.35;
       const floorY = groundHeightAt(camX, camZ);
-      const clampedY = Math.max(floorY + 0.55, rawCamY);
+      let clampedY = Math.max(floorY + 0.55, rawCamY);
+      if (typeof maxCeilingY === 'number' && Number.isFinite(maxCeilingY)) {
+        clampedY = Math.min(maxCeilingY, clampedY);
+      }
 
       _camTarget.set(camX, clampedY, camZ);
       if (shakeOffset) _camTarget.add(shakeOffset);

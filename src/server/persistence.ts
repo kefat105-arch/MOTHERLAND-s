@@ -39,9 +39,22 @@ export interface ExpiredStoryArchiveEntry {
   expiredAtUtc: string;
 }
 
+export const MEDIA_CATEGORIES = ['posts', 'stories', 'videos', 'avatars', 'chat', 'general'] as const;
+export type MediaCategory = (typeof MEDIA_CATEGORIES)[number];
+
+export function normalizeMediaCategory(raw?: unknown, hasConversationId = false): MediaCategory {
+  const val = String(raw || '').trim().toLowerCase();
+  if ((MEDIA_CATEGORIES as readonly string[]).includes(val)) {
+    return val as MediaCategory;
+  }
+  if (hasConversationId) return 'chat';
+  return 'general';
+}
+
 export interface PersistencePaths {
   env: 'production' | 'development';
   dataDir: string;
+  domainsDir: string;
   dbPath: string;
   uploadsDir: string;
   backupsDir: string;
@@ -71,23 +84,45 @@ export function resolvePersistencePaths(): PersistencePaths {
     'motherland_db.json'
   ).trim();
 
+  const domainsDir = path.join(dataDir, 'domains');
   const dbPath = path.join(dataDir, dbFileName);
   const uploadsDir = process.env.UPLOADS_DIR
     ? path.resolve(process.env.UPLOADS_DIR)
     : path.join(dataDir, 'uploads');
-  const backupsDir = process.env.BACKUPS_DIR
+  const backupsDir = path.join(dataDir, 'backups');
+  const backupsDirResolved = process.env.BACKUPS_DIR
     ? path.resolve(process.env.BACKUPS_DIR)
-    : path.join(dataDir, 'backups');
+    : backupsDir;
   const authSecretPath = path.join(dataDir, '.auth_secret');
 
   return {
     env: isProd ? 'production' : 'development',
     dataDir,
+    domainsDir,
     dbPath,
     uploadsDir,
-    backupsDir,
+    backupsDir: backupsDirResolved,
     authSecretPath,
   };
+}
+
+export function resolveUploadedMediaPath(uploadsDir: string, storedFilename: string): string | null {
+  const safeName = path.basename(String(storedFilename || '').trim());
+  if (!safeName || safeName === '.' || safeName === '..') return null;
+
+  for (const cat of MEDIA_CATEGORIES) {
+    const candidate = path.join(uploadsDir, cat, safeName);
+    if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+      return candidate;
+    }
+  }
+
+  const legacyPath = path.join(uploadsDir, safeName);
+  if (fs.existsSync(legacyPath) && fs.statSync(legacyPath).isFile()) {
+    return legacyPath;
+  }
+
+  return null;
 }
 
 export function ensureDirExists(dirPath: string): void {

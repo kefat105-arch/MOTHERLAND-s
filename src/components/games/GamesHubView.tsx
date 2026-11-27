@@ -1,36 +1,47 @@
-import React, { Suspense, lazy, useEffect, useMemo, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useState } from 'react';
 import {
   ArrowLeft,
-  Camera,
-  ChevronRight,
-  Clock,
+  Award,
+  Coins,
+  Compass,
   Edit3,
   Gamepad2,
+  Gift,
   Hammer,
+  KeyRound,
   Layers,
   Loader2,
+  Lock,
+  MessageCircle,
   Mic,
-  MessageSquare,
   Play,
   Plus,
-  Search,
   Server,
-  Shield,
   Sparkles,
   Trash2,
+  Trophy,
+  User,
   UserCog,
   Users,
   Video,
+  X,
 } from 'lucide-react';
 import { api } from '../../api';
+import type { MessengerTab } from '../MessagesDrawer';
+import type { RealtimeEvent } from '../../hooks/useRealtime';
 import type {
   GameCatalogEntry,
-  GameCategoryFilter,
   LiveSpyCapacity,
   RobloxAvatarConfig,
   UserProfile,
 } from '../../types';
-import type { RealtimeEvent } from '../../hooks/useRealtime';
+import type {
+  CoinTransaction,
+  GameTaskItem,
+  RecentlyPlayedEntry,
+  VoiceRoomFullState,
+  VoiceRoomSummary,
+} from '../../types/gameCenter';
 import { BmGamesIcon } from './BmGamesIcon';
 import { LiveSpyEmblem } from './LiveSpyEmblem';
 import { AvatarCustomizerModal } from './roblox3d/AvatarCustomizerModal';
@@ -42,21 +53,14 @@ import {
 import { ROBLOX_DEFAULT_GAMES, ROBLOX_GAME_THUMBNAILS } from './roblox3d/gameCatalog';
 import {
   CUSTOM_GAME_THUMBNAIL,
-  PORTAL_PLAY_THUMBNAIL,
   ROBLOX_WORLD_ID_SET,
-  ROBLOX_WORLD_REGISTRY,
 } from './roblox3d/gameRegistry';
 import { loadSavedRobloxAvatar, saveRobloxAvatar } from './roblox3d/robloxCharacter';
-import {
-  SQUID_STAGES,
-  type CustomGameDefinition,
-  type RobloxWorldId,
-  type SquidStageId,
-} from './roblox3d/types';
-
-const LazyLiveSpyGame = lazy(() =>
-  import('./LiveSpyGame').then((mod) => ({ default: mod.LiveSpyGame }))
-);
+import type { CustomGameDefinition, RobloxWorldId, SquidStageId } from './roblox3d/types';
+import { ExplorePlayersTab } from './center/ExplorePlayersTab';
+import { PlayerProfileModal, type PlayerPopupSeed } from './center/PlayerProfileModal';
+import { RankingsModal, TasksWalletModal } from './center/RankingsTasksModals';
+import { VoiceRoomStage } from './center/VoiceRoomStage';
 
 const LazyRobloxGameStage = lazy(() =>
   import('./roblox3d/RobloxGameStage').then((mod) => ({ default: mod.RobloxGameStage }))
@@ -66,24 +70,29 @@ const LazyGameCreatorStudio = lazy(() =>
   import('./roblox3d/GameCreatorStudio').then((mod) => ({ default: mod.GameCreatorStudio }))
 );
 
+const LazyLiveSpyGame = lazy(() =>
+  import('./LiveSpyGame').then((mod) => ({ default: mod.LiveSpyGame }))
+);
+
 interface GamesHubViewProps {
   currentUser: UserProfile | null;
   sendWsEvent: (event: string, payload: Record<string, any>) => boolean;
   subscribeSpyEvents: (listener: (evt: RealtimeEvent) => void) => () => void;
+  unreadMessagesCount?: number;
+  onlineUsersMap?: Record<string, boolean>;
+  onOpenMessenger?: (tab?: MessengerTab) => void;
+  onOpenChatWithUser?: (userId: string) => void;
+  onViewUserProfile?: (user: {
+    userId: string;
+    displayName: string;
+    username?: string;
+    avatar?: string;
+  }) => void;
   onBack: () => void;
   onRequireAuth: () => void;
 }
 
-const CATEGORIES: Array<{ id: GameCategoryFilter; label: string }> = [
-  { id: 'all', label: 'Discover All' },
-  { id: 'roleplay', label: 'Ocean, Pets & City' },
-  { id: 'obby', label: 'Sky Citadel & Obby' },
-  { id: 'action', label: 'Cyber Velocity & Combat' },
-  { id: 'survival', label: 'Volcano & Squid S1' },
-  { id: 'tycoon', label: 'Swarm & Tycoon' },
-  { id: 'horror', label: 'Doors 100' },
-  { id: 'multiplayer', label: 'Live Spy' },
-];
+type CenterTab = 'games' | 'voice' | 'chats' | 'explore' | 'me';
 
 type ServerStatsMap = Record<
   string,
@@ -99,30 +108,120 @@ export const GamesHubView: React.FC<GamesHubViewProps> = ({
   currentUser,
   sendWsEvent,
   subscribeSpyEvents,
+  unreadMessagesCount = 0,
+  onOpenMessenger,
+  onOpenChatWithUser,
+  onViewUserProfile,
   onBack,
   onRequireAuth,
 }) => {
-  // Always open the Game Icon with the Two-Box Portal: Box 1 ("গেম খেলুন") & Box 2 ("গেম তৈরি করুন")
-  const [hubMode, setHubMode] = useState<'portal' | 'play' | 'studio'>('portal');
-  const [activeCategory, setActiveCategory] = useState<GameCategoryFilter>('all');
-  const [searchQuery, setSearchQuery] = useState('');
-  const [games, setGames] = useState<GameCatalogEntry[]>(ROBLOX_DEFAULT_GAMES);
-  const [customGames, setCustomGames] = useState<CustomGameDefinition[]>(() => loadLocalCustomGames());
-  const [editingCustomGame, setEditingCustomGame] = useState<CustomGameDefinition | null>(null);
-  const [serverStats, setServerStats] = useState<ServerStatsMap>({});
-  const [selectedCapacity, setSelectedCapacity] = useState<LiveSpyCapacity>(6);
-  const [activeLiveSpyCapacity, setActiveLiveSpyCapacity] = useState<LiveSpyCapacity | null>(null);
+  // Primary Game Center Tab (Direct entry, no old 2-box portal barrier)
+  const [centerTab, setCenterTab] = useState<CenterTab>('games');
 
+  // Overview / Economy / Tasks / History state (100% real backend)
+  const [walletBalance, setWalletBalance] = useState(0);
+  const [transactions, setTransactions] = useState<CoinTransaction[]>([]);
+  const [recentlyPlayed, setRecentlyPlayed] = useState<RecentlyPlayedEntry[]>([]);
+  const [tasks, setTasks] = useState<GameTaskItem[]>([]);
+  const [matchesPlayed, setMatchesPlayed] = useState(0);
+  const [matchesWon, setMatchesWon] = useState(0);
+
+  // Modals
+  const [showRankings, setShowRankings] = useState(false);
+  const [walletModalTab, setWalletModalTab] = useState<'tasks' | 'wallet' | null>(null);
+  const [playerPopupState, setPlayerPopupState] = useState<{
+    seed: PlayerPopupSeed;
+    roomModeration?: {
+      isHost: boolean;
+      isMuted?: boolean;
+      isLocalAudioMuted?: boolean;
+      onToggleRoomMute?: () => void;
+      onKickFromRoom?: () => void;
+      onToggleLocalAudioMute?: () => void;
+    };
+  } | null>(null);
+
+  const [joinPasswordPrompt, setJoinPasswordPrompt] = useState<{
+    kind: 'voice';
+    roomId?: string;
+    roomCode?: string;
+    title: string;
+  } | null>(null);
+  const [joinPassText, setJoinPassText] = useState('');
+  const [roomActionError, setRoomActionError] = useState('');
+
+  // Voice Rooms Browser & Active Room
+  const [voiceRooms, setVoiceRooms] = useState<VoiceRoomSummary[]>([]);
+  const [activeVoiceRoom, setActiveVoiceRoom] = useState<VoiceRoomFullState | null>(null);
+  const [showCreateVoiceModal, setShowCreateVoiceModal] = useState(false);
+  const [newVoiceTitle, setNewVoiceTitle] = useState('');
+  const [newVoiceTopic, setNewVoiceTopic] = useState('Chill Chat · Music · Games');
+  const [newVoiceTheme, setNewVoiceTheme] = useState<VoiceRoomSummary['coverTheme']>('midnight');
+  const [newVoicePrivate, setNewVoicePrivate] = useState(false);
+  const [newVoicePassword, setNewVoicePassword] = useState('');
+  const [voiceJoinCode, setVoiceJoinCode] = useState('');
+
+  // Preserved 3D Worlds + Studio + LiveSpy 3D Lounge
+  const [studioMode, setStudioMode] = useState(false);
+  const [editingCustomGame, setEditingCustomGame] = useState<CustomGameDefinition | null>(null);
+  const [robloxGames, setRobloxGames] = useState<GameCatalogEntry[]>(ROBLOX_DEFAULT_GAMES);
+  const [customGames, setCustomGames] = useState<CustomGameDefinition[]>(() => loadLocalCustomGames());
+  const [serverStats, setServerStats] = useState<ServerStatsMap>({});
   const [avatarConfig, setAvatarConfig] = useState<RobloxAvatarConfig>(() => loadSavedRobloxAvatar());
   const [showAvatarModal, setShowAvatarModal] = useState(false);
-
   const [activeRobloxLaunch, setActiveRobloxLaunch] = useState<{
     worldId: string;
     squidStage?: SquidStageId;
     customGameDef?: CustomGameDefinition;
   } | null>(null);
+  const [activeLiveSpyCap, setActiveLiveSpyCap] = useState<LiveSpyCapacity | null>(null);
   const [failedImages, setFailedImages] = useState<Record<string, boolean>>({});
 
+  // Invite Banner Notification Toast
+  const [inviteToast, setInviteToast] = useState<{
+    kind: 'voice';
+    roomId: string;
+    roomCode: string;
+    roomTitle: string;
+    fromUserName: string;
+  } | null>(null);
+
+  const loadOverview = useCallback(async () => {
+    const res = await api.getGameCenterOverview();
+    setWalletBalance(res.walletBalance || 0);
+    setTransactions(res.transactions || []);
+    setRecentlyPlayed(res.recentlyPlayed || []);
+    setTasks(res.tasks || []);
+    setMatchesPlayed(res.matchesPlayed || 0);
+    setMatchesWon(res.matchesWon || 0);
+  }, []);
+
+  const loadVoiceRooms = useCallback(async () => {
+    const res = await api.getVoiceRooms();
+    setVoiceRooms(res.rooms || []);
+  }, []);
+
+  useEffect(() => {
+    void loadOverview();
+    void loadVoiceRooms();
+  }, [loadOverview, loadVoiceRooms, currentUser?.id]);
+
+  // Listen to real-time voice room invites inside Game Center
+  useEffect(() => {
+    return subscribeSpyEvents((evt) => {
+      if (evt.type === 'voice:invite' && evt.roomId) {
+        setInviteToast({
+          kind: 'voice',
+          roomId: String(evt.roomId),
+          roomCode: String(evt.roomCode || ''),
+          roomTitle: String(evt.roomTitle || 'Voice Room'),
+          fromUserName: String(evt.fromUserName || 'Friend'),
+        });
+      }
+    });
+  }, [subscribeSpyEvents]);
+
+  // Preserved 3D catalog + custom games + live server counts
   useEffect(() => {
     api
       .getGamesCatalog()
@@ -131,16 +230,15 @@ export const GamesHubView: React.FC<GamesHubViewProps> = ({
           const byId = new Map<string, GameCatalogEntry>();
           for (const g of ROBLOX_DEFAULT_GAMES) byId.set(g.id, g);
           for (const srv of res.games) {
+            if (!ROBLOX_WORLD_ID_SET.has(srv.id)) continue;
             const existing = byId.get(srv.id);
             byId.set(srv.id, existing ? { ...srv, ...existing } : srv);
           }
-          setGames(Array.from(byId.values()));
+          setRobloxGames(Array.from(byId.values()));
         }
       })
       .catch(() => {});
-  }, []);
 
-  useEffect(() => {
     api
       .getCustomGames()
       .then((res) => {
@@ -160,7 +258,7 @@ export const GamesHubView: React.FC<GamesHubViewProps> = ({
   }, []);
 
   useEffect(() => {
-    if (activeRobloxLaunch || hubMode !== 'play') return;
+    if (activeRobloxLaunch || centerTab !== 'games') return;
     let cancelled = false;
     const refreshStats = () => {
       api
@@ -171,108 +269,107 @@ export const GamesHubView: React.FC<GamesHubViewProps> = ({
         .catch(() => {});
     };
     refreshStats();
-    const timer = window.setInterval(refreshStats, 12000);
+    const t = window.setInterval(refreshStats, 14000);
     return () => {
       cancelled = true;
-      window.clearInterval(timer);
+      window.clearInterval(t);
     };
-  }, [activeRobloxLaunch, hubMode]);
+  }, [activeRobloxLaunch, centerTab]);
 
-  const filteredGames = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-    const catFiltered =
-      activeCategory === 'all'
-        ? games
-        : activeCategory === 'multiplayer' || activeCategory === 'social'
-        ? games.filter((g) => g.id === 'live_spy')
-        : games.filter((g) => g.category === activeCategory);
-
-    if (!q) return catFiltered;
-    return catFiltered.filter(
-      (g) =>
-        g.name.toLowerCase().includes(q) ||
-        (g.subtitle || '').toLowerCase().includes(q) ||
-        (g.description || '').toLowerCase().includes(q) ||
-        (g.tagline || '').toLowerCase().includes(q)
-    );
-  }, [activeCategory, games, searchQuery]);
-
-  const filteredCustomGames = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-    if (!q) return customGames;
-    return customGames.filter(
-      (g) =>
-        g.title.toLowerCase().includes(q) ||
-        (g.description || '').toLowerCase().includes(q)
-    );
-  }, [customGames, searchQuery]);
-
-  const topPickUltraWorld =
-    !searchQuery.trim() && activeCategory === 'all'
-      ? filteredGames.find((g) => g.id === 'sky_citadel') || null
-      : null;
-
-  const squidGame = filteredGames.find((g) => g.id === 'squid_game') || null;
-  const otherRobloxGames = filteredGames.filter(
-    (g) =>
-      g.id !== 'squid_game' &&
-      g.id !== 'live_spy' &&
-      g.id !== topPickUltraWorld?.id &&
-      ROBLOX_WORLD_ID_SET.has(g.id)
-  );
-  const liveSpyGame = filteredGames.find((g) => g.id === 'live_spy') || null;
-
-  const formatServerLabel = (worldId: string) => {
+  const formatServerLabel = (worldId: string, fallbackMax = 25) => {
     const stat = serverStats[worldId];
+    const maxCap = stat?.maxPerRoom || fallbackMax;
     if (!stat || stat.activeServers === 0 || !stat.rooms || stat.rooms.length === 0) {
-      return 'Server #1 · 0/25 Open';
+      return `Server #1 · 0/${maxCap} Open`;
     }
-    const openRoom =
-      stat.rooms.find((r) => r.players < stat.maxPerRoom) || stat.rooms[stat.rooms.length - 1];
-    return `${stat.activeServers} Server${stat.activeServers > 1 ? 's' : ''} · S#${
-      openRoom.serverNumber
-    } (${openRoom.players}/25)`;
-  };
-
-  const handlePlayLiveSpy = () => {
-    if (!currentUser) {
-      onRequireAuth();
-      return;
-    }
-    setActiveLiveSpyCapacity(selectedCapacity);
+    const openRoom = stat.rooms.find((r) => r.players < maxCap) || stat.rooms[stat.rooms.length - 1];
+    return `${stat.activeServers} Server${stat.activeServers > 1 ? 's' : ''} · S#${openRoom.serverNumber} (${openRoom.players}/${maxCap})`;
   };
 
   const handleLaunchRobloxWorld = (worldId: RobloxWorldId, squidStage?: SquidStageId) => {
+    const meta = robloxGames.find((g) => g.id === worldId);
+    if (meta) {
+      void api.recordGameCenterRecentlyPlayed(worldId, meta.name, squidStage || '3d_world');
+    }
     setActiveRobloxLaunch({ worldId, squidStage });
   };
 
   const handleLaunchCustomGame = (def: CustomGameDefinition) => {
+    void api.recordGameCenterRecentlyPlayed(def.id, def.title, 'custom_3d');
     setActiveRobloxLaunch({ worldId: def.id, customGameDef: def });
   };
 
-  const handleDeleteCustomGame = async (id: string) => {
-    const next = removeLocalCustomGame(id);
-    setCustomGames(next);
-    if (currentUser) {
-      api.deleteCustomGame(id).catch(() => {});
+  const handleLaunchLiveSpy = (cap: LiveSpyCapacity) => {
+    if (!currentUser) {
+      onRequireAuth();
+      return;
+    }
+    void api.recordGameCenterRecentlyPlayed('live_spy', "Who's The Spy 3D", `${cap}p_lounge`);
+    setActiveLiveSpyCap(cap);
+  };
+
+  const handleCreateVoiceRoom = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!currentUser) {
+      onRequireAuth();
+      return;
+    }
+    setRoomActionError('');
+    try {
+      const res = await api.createVoiceRoom({
+        title: newVoiceTitle.trim() || `${currentUser.displayName}'s Voice Lounge`,
+        topic: newVoiceTopic.trim(),
+        coverTheme: newVoiceTheme,
+        isPrivate: newVoicePrivate,
+        password: newVoicePassword.trim() || undefined,
+      });
+      setShowCreateVoiceModal(false);
+      setNewVoiceTitle('');
+      setNewVoicePassword('');
+      setActiveVoiceRoom(res.room);
+      void loadVoiceRooms();
+    } catch (err: any) {
+      setRoomActionError(err?.message || 'Unable to create Voice Room');
     }
   };
 
-  const handleUpdateAvatar = (next: RobloxAvatarConfig) => {
-    setAvatarConfig(next);
-    saveRobloxAvatar(next);
+  const handleJoinVoiceRoom = async (opts: { roomId?: string; roomCode?: string; password?: string }) => {
+    if (!currentUser) {
+      onRequireAuth();
+      return;
+    }
+    setRoomActionError('');
+    try {
+      const res = await api.joinVoiceRoom(opts);
+      setJoinPasswordPrompt(null);
+      setJoinPassText('');
+      setActiveVoiceRoom(res.room);
+      setCenterTab('voice');
+    } catch (err: any) {
+      const msg = String(err?.message || 'Unable to join voice room');
+      if (msg.toLowerCase().includes('password') && !opts.password) {
+        setJoinPasswordPrompt({
+          kind: 'voice',
+          roomId: opts.roomId,
+          roomCode: opts.roomCode,
+          title: opts.roomCode || 'Locked Voice Room',
+        });
+      } else {
+        setRoomActionError(msg);
+      }
+    }
   };
 
-  // Active 3D Game Stage (Built-in OR User-Created Studio Game)
+  // =========================================================================
+  // FULL-SCREEN SUB-LAUNCHES (PRESERVED 3D STAGE, CREATOR STUDIO, LIVE SPY, ACTIVE ROOMS)
+  // =========================================================================
   if (activeRobloxLaunch) {
     return (
       <Suspense
         fallback={
           <div className="fixed inset-0 z-50 bg-[#070a12] text-slate-100 flex flex-col items-center justify-center gap-3">
-            <Loader2 className="w-8 h-8 text-amber-400 animate-spin" />
-            <p className="text-sm font-black tracking-wide text-slate-100">
-              Joining 25-Player Server...
-            </p>
+            <Loader2 className="w-8 h-8 text-[#00b06f] animate-spin" />
+            <p className="text-sm font-black">Joining 3D World Server...</p>
           </div>
         }
       >
@@ -283,42 +380,22 @@ export const GamesHubView: React.FC<GamesHubViewProps> = ({
           currentUser={currentUser}
           sendWsEvent={sendWsEvent}
           subscribeSpyEvents={subscribeSpyEvents}
-          onExit={() => setActiveRobloxLaunch(null)}
+          onExit={() => {
+            setActiveRobloxLaunch(null);
+            void loadOverview();
+          }}
         />
       </Suspense>
     );
   }
 
-  // Active Live Spy Multiplayer Lounge
-  if (activeLiveSpyCapacity && currentUser) {
-    return (
-      <Suspense
-        fallback={
-          <div className="fixed inset-0 z-50 bg-[#0b0e14] text-slate-100 flex flex-col items-center justify-center gap-3">
-            <Loader2 className="w-8 h-8 text-teal-400 animate-spin" />
-            <p className="text-sm font-bold text-slate-200">Entering 3D Private Lounge...</p>
-          </div>
-        }
-      >
-        <LazyLiveSpyGame
-          currentUser={currentUser}
-          capacity={activeLiveSpyCapacity}
-          sendWsEvent={sendWsEvent}
-          subscribeSpyEvents={subscribeSpyEvents}
-          onExit={() => setActiveLiveSpyCapacity(null)}
-        />
-      </Suspense>
-    );
-  }
-
-  // Active 3D Game Creator Studio ("গেম তৈরি করুন")
-  if (hubMode === 'studio') {
+  if (studioMode) {
     return (
       <Suspense
         fallback={
           <div className="w-full max-w-6xl mx-auto px-4 py-16 flex flex-col items-center justify-center gap-3">
-            <Loader2 className="w-8 h-8 text-amber-400 animate-spin" />
-            <p className="text-sm font-bold text-[var(--text-secondary)]">Loading 3D Game Studio...</p>
+            <Loader2 className="w-8 h-8 text-amber-500 animate-spin" />
+            <p className="text-sm font-bold text-slate-600">Loading 3D Game Studio...</p>
           </div>
         }
       >
@@ -327,7 +404,7 @@ export const GamesHubView: React.FC<GamesHubViewProps> = ({
           currentUser={currentUser}
           onBack={() => {
             setEditingCustomGame(null);
-            setHubMode('portal');
+            setStudioMode(false);
           }}
           onRunAndPlay={(def) => handleLaunchCustomGame(def)}
           onPublished={(def) => {
@@ -341,800 +418,1015 @@ export const GamesHubView: React.FC<GamesHubViewProps> = ({
     );
   }
 
-  // =========================================================================
-  // ENTRY VIEW ON GAME ICON CLICK: TWO-BOX PORTAL ("গেম খেলুন" & "গেম তৈরি করুন")
-  // =========================================================================
-  if (hubMode === 'portal') {
-    const totalPlayableCount = ROBLOX_WORLD_REGISTRY.length + 1 + customGames.length;
+  if (activeLiveSpyCap && currentUser) {
     return (
-      <div
-        data-testid="games-hub-portal"
-        className="w-full max-w-5xl mx-auto px-3 sm:px-4 py-5 space-y-6 pb-24"
-      >
-        {showAvatarModal && (
-          <AvatarCustomizerModal
-            config={avatarConfig}
-            onChange={handleUpdateAvatar}
-            onClose={() => setShowAvatarModal(false)}
-          />
-        )}
-
-        {/* Portal Header */}
-        <div className="ml-glass rounded-2xl p-3.5 sm:p-4 border border-[var(--border-subtle)] flex items-center justify-between gap-3">
-          <div className="flex items-center gap-3 min-w-0">
-            <button
-              type="button"
-              data-testid="games-hub-back-btn"
-              onClick={onBack}
-              className="w-10 h-10 rounded-xl bg-[var(--bg-surface-alt)] hover:bg-[var(--bg-surface)] border border-[var(--border-subtle)] flex items-center justify-center text-[var(--text-primary)] shrink-0 transition-colors"
-              aria-label="Back to Home Feed"
-            >
-              <ArrowLeft className="w-5 h-5" />
-            </button>
-
-            <div className="w-10 h-10 rounded-2xl bg-[var(--accent-primary-soft)] border border-[var(--accent-primary-border)] flex items-center justify-center shrink-0">
-              <BmGamesIcon className="w-6 h-6" />
-            </div>
-
-            <div className="min-w-0">
-              <h1 className="text-base sm:text-xl font-black tracking-tight text-[var(--text-primary)] truncate">
-                BM GAMES · 3D WORLD PLATFORM
-              </h1>
-              <p className="text-[11px] sm:text-xs font-medium text-[var(--text-secondary)] truncate">
-                খেলুন অথবা নিজেই তৈরি করুন আল্ট্রা প্রোম্যাক্স ৩ডি গেম (২৫ প্লেয়ার সার্ভার)
-              </p>
-            </div>
+      <Suspense
+        fallback={
+          <div className="w-full max-w-4xl mx-auto py-16 flex justify-center">
+            <Loader2 className="w-8 h-8 text-rose-500 animate-spin" />
           </div>
-
-          <button
-            type="button"
-            data-testid="hub-avatar-customizer-btn"
-            onClick={() => setShowAvatarModal(true)}
-            className="min-h-[40px] px-3.5 py-2 rounded-xl bg-[var(--accent-primary-soft)] hover:bg-[var(--accent-primary)] hover:text-[var(--accent-primary-contrast)] border border-[var(--accent-primary-border)] text-xs font-black text-[var(--accent-primary)] flex items-center gap-1.5 shrink-0 transition-all"
-          >
-            <UserCog className="w-4 h-4" />
-            <span className="hidden sm:inline">ক্যারেক্টার</span>
-          </button>
-        </div>
-
-        {/* Two Prominent Interactive Boxes */}
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
-          {/* BOX 1: গেম খেলুন */}
-          <button
-            type="button"
-            data-testid="portal-box-play"
-            onClick={() => setHubMode('play')}
-            className="group text-left rounded-3xl overflow-hidden border border-emerald-400/40 bg-gradient-to-br from-[#0b1f2a] via-[#102937] to-[#08121b] text-slate-100 shadow-2xl hover:border-emerald-400 hover:-translate-y-0.5 transition-all flex flex-col justify-between"
-          >
-            <div className="relative h-56 sm:h-64 w-full bg-[#07111a] overflow-hidden">
-              <img
-                src={PORTAL_PLAY_THUMBNAIL}
-                alt="গেম খেলুন - 3D Games Arena"
-                className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
-              />
-              <div className="absolute inset-0 bg-gradient-to-t from-[#08121b] via-[#08121b]/20 to-transparent" />
-              <div className="absolute top-3.5 left-3.5 px-3 py-1 rounded-lg bg-emerald-500 text-slate-950 text-[11px] font-black shadow">
-                {totalPlayableCount} 3D WORLDS · 25/SERVER
-              </div>
-            </div>
-
-            <div className="p-5 sm:p-6 space-y-3 w-full">
-              <div className="flex items-center justify-between gap-2">
-                <h2 className="text-2xl sm:text-3xl font-black tracking-tight text-white">
-                  গেম খেলুন
-                </h2>
-                <span className="w-11 h-11 rounded-2xl bg-emerald-500 text-slate-950 flex items-center justify-center shadow-lg group-hover:bg-emerald-400 transition-colors shrink-0">
-                  <Play className="w-5 h-5 fill-current" />
-                </span>
-              </div>
-
-              <p className="text-xs sm:text-sm text-slate-300 leading-relaxed">
-                Aether Sky Citadel, Cyber Velocity 2099, Obsidian Volcano, Ocean Odyssey, Squid Game Season 1 এবং আপনার তৈরি সকল ৩ডি গেম খেলুন!
-              </p>
-
-              <div className="pt-2 border-t border-white/10 flex items-center justify-between text-xs font-black text-emerald-300">
-                <span className="flex items-center gap-1.5">
-                  <Mic className="w-3.5 h-3.5" /> ভয়েস + মেসেজ + 1P/3P
-                </span>
-                <span className="inline-flex items-center gap-1 group-hover:translate-x-1 transition-transform">
-                  <span>খেলতে ঢুকুন</span>
-                  <ChevronRight className="w-4 h-4" />
-                </span>
-              </div>
-            </div>
-          </button>
-
-          {/* BOX 2: গেম তৈরি করুন */}
-          <button
-            type="button"
-            data-testid="portal-box-create"
-            onClick={() => {
-              setEditingCustomGame(null);
-              setHubMode('studio');
-            }}
-            className="group text-left rounded-3xl overflow-hidden border border-amber-400/40 bg-gradient-to-br from-[#231426] via-[#201936] to-[#0b101d] text-slate-100 shadow-2xl hover:border-amber-400 hover:-translate-y-0.5 transition-all flex flex-col justify-between"
-          >
-            <div className="relative h-56 sm:h-64 w-full bg-[#120d1d] overflow-hidden">
-              <img
-                src={CUSTOM_GAME_THUMBNAIL}
-                alt="গেম তৈরি করুন - 3D Creator Studio"
-                className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
-              />
-              <div className="absolute inset-0 bg-gradient-to-t from-[#0b101d] via-[#0b101d]/20 to-transparent" />
-              <div className="absolute top-3.5 left-3.5 px-3 py-1 rounded-lg bg-amber-400 text-slate-950 text-[11px] font-black shadow">
-                3D CREATOR STUDIO · BUILD & PLAY
-              </div>
-            </div>
-
-            <div className="p-5 sm:p-6 space-y-3 w-full">
-              <div className="flex items-center justify-between gap-2">
-                <h2 className="text-2xl sm:text-3xl font-black tracking-tight text-white">
-                  গেম তৈরি করুন
-                </h2>
-                <span className="w-11 h-11 rounded-2xl bg-amber-400 text-slate-950 flex items-center justify-center shadow-lg group-hover:bg-amber-300 transition-colors shrink-0">
-                  <Hammer className="w-5 h-5" />
-                </span>
-              </div>
-
-              <p className="text-xs sm:text-sm text-slate-300 leading-relaxed">
-                মার্বেল প্ল্যাটফর্ম, নিয়ন ব্রিজ, ক্রিস্টাল, গাছ, লেজার ও বিজয় পোর্টাল সাজিয়ে নিজের ৩ডি গেম তৈরি করুন, সরাসরি চালিয়ে দেখুন ও প্রকাশ করুন!
-              </p>
-
-              <div className="pt-2 border-t border-white/10 flex items-center justify-between text-xs font-black text-amber-300">
-                <span className="flex items-center gap-1.5">
-                  <Sparkles className="w-3.5 h-3.5" /> সেভ করা গেম: {customGames.length}টি
-                </span>
-                <span className="inline-flex items-center gap-1 group-hover:translate-x-1 transition-transform">
-                  <span>স্টুডিও খুলুন</span>
-                  <ChevronRight className="w-4 h-4" />
-                </span>
-              </div>
-            </div>
-          </button>
-        </div>
-      </div>
+        }
+      >
+        <LazyLiveSpyGame
+          currentUser={currentUser}
+          capacity={activeLiveSpyCap}
+          sendWsEvent={sendWsEvent}
+          subscribeSpyEvents={subscribeSpyEvents}
+          onExit={() => {
+            setActiveLiveSpyCap(null);
+            void loadOverview();
+          }}
+        />
+      </Suspense>
     );
   }
 
+  const readyTasksCount = tasks.filter((t) => t.canClaim).length;
+  const visibleRecentlyPlayed = useMemo(
+    () =>
+      recentlyPlayed.filter(
+        (rp) =>
+          ROBLOX_WORLD_ID_SET.has(rp.gameId) ||
+          rp.gameId === 'live_spy' ||
+          customGames.some((cg) => cg.id === rp.gameId)
+      ),
+    [recentlyPlayed, customGames]
+  );
+
   // =========================================================================
-  // PLAY HUB ("গেম খেলুন" — ALL 15 BUILT-IN 3D WORLDS + CUSTOM GAMES + LIVE SPY)
+  // MAIN GAME CENTER SHELL (WEPLAY-INSPIRED LIGHT HOME + IMO VOICE ROOMS + EXPLORE)
   // =========================================================================
   return (
     <div
       data-testid="games-hub-view"
-      className="w-full max-w-6xl mx-auto px-3 sm:px-4 py-4 space-y-5 pb-24"
+      className="min-h-screen bg-[#F4F7FC] text-slate-900 pb-28"
     >
-      {/* Avatar Editor Modal */}
       {showAvatarModal && (
         <AvatarCustomizerModal
           config={avatarConfig}
-          onChange={handleUpdateAvatar}
+          onChange={(next) => {
+            setAvatarConfig(next);
+            saveRobloxAvatar(next);
+          }}
           onClose={() => setShowAvatarModal(false)}
         />
       )}
 
-      {/* Roblox-Style Platform Launcher Header */}
-      <div className="ml-glass rounded-2xl p-3.5 sm:p-4 border border-[var(--border-subtle)] space-y-3">
-        <div className="flex items-center justify-between gap-2.5 flex-wrap">
+      {showRankings && (
+        <RankingsModal
+          onClose={() => setShowRankings(false)}
+          currentUserId={currentUser?.id}
+          onSelectPlayer={(seed) => setPlayerPopupState({ seed })}
+        />
+      )}
+
+      {walletModalTab && (
+        <TasksWalletModal
+          initialTab={walletModalTab}
+          balance={walletBalance}
+          tasks={tasks}
+          transactions={transactions}
+          isSignedIn={Boolean(currentUser)}
+          onRequireAuth={onRequireAuth}
+          onUpdated={(nextBal, nextTasks, nextTx) => {
+            setWalletBalance(nextBal);
+            setTasks(nextTasks);
+            if (nextTx) setTransactions(nextTx);
+          }}
+          onClose={() => setWalletModalTab(null)}
+        />
+      )}
+
+      {/* Room Invite Toast */}
+      {inviteToast && (
+        <div className="fixed top-4 right-4 left-4 sm:left-auto sm:w-96 z-50 rounded-2xl bg-slate-900 text-white p-3.5 shadow-2xl border border-teal-400/40 flex items-center justify-between gap-3">
+          <div className="min-w-0">
+            <p className="text-xs font-black text-teal-300">
+              {inviteToast.fromUserName} invited you!
+            </p>
+            <p className="text-xs text-slate-200 truncate">
+              {inviteToast.kind === 'voice' ? 'Voice Room' : 'Game Room'}: {inviteToast.roomTitle}
+            </p>
+          </div>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                const t = inviteToast;
+                setInviteToast(null);
+                void handleJoinVoiceRoom({ roomId: t.roomId });
+              }}
+              className="px-3 py-1.5 rounded-xl bg-teal-500 text-slate-950 text-xs font-black"
+            >
+              Join
+            </button>
+            <button
+              type="button"
+              onClick={() => setInviteToast(null)}
+              className="w-8 h-8 rounded-xl bg-white/10 flex items-center justify-center"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+      )}
+
+      <div className="max-w-6xl mx-auto px-3 sm:px-5 pt-3 sm:pt-4 space-y-5">
+        {/* TOP PROFILE & ECONOMY HEADER */}
+        <header className="rounded-3xl bg-white border border-slate-200/80 px-3.5 py-3 shadow-sm flex items-center justify-between gap-2.5">
           <div className="flex items-center gap-2.5 min-w-0">
             <button
               type="button"
               data-testid="games-hub-back-btn"
-              onClick={() => setHubMode('portal')}
-              className="w-10 h-10 rounded-xl bg-[var(--bg-surface-alt)] hover:bg-[var(--bg-surface)] border border-[var(--border-subtle)] flex items-center justify-center text-[var(--text-primary)] shrink-0 transition-colors"
-              aria-label="Back to Games Portal"
+              onClick={onBack}
+              className="min-w-[44px] min-h-[44px] rounded-2xl bg-slate-100 hover:bg-slate-200 text-slate-800 flex items-center justify-center shrink-0 transition-colors"
+              aria-label="Back to MOTHERLAND Home"
             >
               <ArrowLeft className="w-5 h-5" />
             </button>
 
-            <div className="w-10 h-10 rounded-2xl bg-[var(--accent-primary-soft)] border border-[var(--accent-primary-border)] flex items-center justify-center shrink-0">
-              <BmGamesIcon className="w-6 h-6" />
-            </div>
-
-            <div className="min-w-0">
-              <h1 className="text-base sm:text-xl font-black tracking-tight text-[var(--text-primary)] truncate">
-                গেম খেলুন · BM 3D ARENA
-              </h1>
-              <p className="text-[11px] sm:text-xs font-medium text-[var(--text-secondary)] truncate flex items-center gap-2">
-                <span>25 Players/Server Auto-Match</span>
-                <span className="inline-flex items-center gap-1 text-emerald-500 font-bold">
-                  <Mic className="w-3 h-3" /> ভয়েস
-                </span>
-                <span className="inline-flex items-center gap-1 text-sky-400 font-bold">
-                  <MessageSquare className="w-3 h-3" /> মেসেজ
-                </span>
-              </p>
-            </div>
-          </div>
-
-          <div className="flex items-center gap-2 w-full sm:w-auto">
-            {/* Search Experiences Input */}
-            <div className="flex-1 sm:w-52 h-10 rounded-xl bg-[var(--bg-surface-alt)] border border-[var(--border-subtle)] px-3 flex items-center gap-2">
-              <Search className="w-4 h-4 text-[var(--text-muted)] shrink-0" />
-              <input
-                type="text"
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Search 3D games..."
-                className="w-full bg-transparent text-xs text-[var(--text-primary)] placeholder-[var(--text-muted)] focus:outline-none"
-              />
-            </div>
-
             <button
               type="button"
-              data-testid="hub-open-studio-btn"
-              onClick={() => {
-                setEditingCustomGame(null);
-                setHubMode('studio');
-              }}
-              className="min-h-[40px] px-3 py-2 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-black flex items-center gap-1 shrink-0 transition-all"
+              onClick={() => setCenterTab('me')}
+              className="flex items-center gap-2.5 min-w-0 text-left"
             >
-              <Plus className="w-4 h-4" />
-              <span className="hidden md:inline">গেম তৈরি করুন</span>
-            </button>
-
-            <button
-              type="button"
-              data-testid="hub-avatar-customizer-btn"
-              onClick={() => setShowAvatarModal(true)}
-              className="min-h-[40px] px-3 py-2 rounded-xl bg-[var(--accent-primary-soft)] hover:bg-[var(--accent-primary)] hover:text-[var(--accent-primary-contrast)] border border-[var(--accent-primary-border)] text-xs font-black text-[var(--accent-primary)] flex items-center gap-1.5 shrink-0 transition-all"
-            >
-              <UserCog className="w-4 h-4" />
-              <span className="hidden lg:inline">ক্যারেক্টার</span>
-            </button>
-          </div>
-        </div>
-      </div>
-
-      {/* Category Filter Strip */}
-      <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-1">
-        {CATEGORIES.map((cat) => {
-          const isActive = activeCategory === cat.id;
-          return (
-            <button
-              key={cat.id}
-              type="button"
-              data-testid={`games-cat-${cat.id}`}
-              onClick={() => setActiveCategory(cat.id)}
-              className={`min-h-[38px] px-3.5 py-1.5 rounded-xl text-xs font-bold whitespace-nowrap border transition-all ${
-                isActive
-                  ? 'bg-[var(--accent-primary)] text-[var(--accent-primary-contrast)] border-transparent shadow-sm'
-                  : 'ml-glass text-[var(--text-secondary)] hover:text-[var(--text-primary)] border-[var(--border-subtle)]'
-              }`}
-            >
-              {cat.label}
-            </button>
-          );
-        })}
-      </div>
-
-      {/* USER-CREATED STUDIO WORLDS SECTION */}
-      {filteredCustomGames.length > 0 && activeCategory === 'all' && (
-        <section data-testid="custom-games-section" className="space-y-3">
-          <div className="flex items-center justify-between gap-2">
-            <h2 className="text-sm sm:text-base font-black text-[var(--text-primary)] flex items-center gap-2">
-              <Hammer className="w-4 h-4 text-amber-400" />
-              <span>আপনার ও কমিউনিটির তৈরি গেম ({filteredCustomGames.length})</span>
-            </h2>
-            <button
-              type="button"
-              onClick={() => {
-                setEditingCustomGame(null);
-                setHubMode('studio');
-              }}
-              className="text-xs font-black text-amber-400 hover:underline flex items-center gap-1"
-            >
-              <Plus className="w-3.5 h-3.5" />
-              <span>নতুন তৈরি করুন</span>
-            </button>
-          </div>
-
-          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-            {filteredCustomGames.map((cg) => (
-              <article
-                key={cg.id}
-                data-testid={`custom-game-card-${cg.id}`}
-                className="ml-glass rounded-3xl overflow-hidden border border-amber-400/35 flex flex-col justify-between shadow-lg"
-              >
-                <div>
-                  <div className="relative h-36 bg-[#0b101b] overflow-hidden">
-                    <img
-                      src={CUSTOM_GAME_THUMBNAIL}
-                      alt={cg.title}
-                      className="w-full h-full object-cover"
-                    />
-                    <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-transparent to-transparent" />
-                    <span className="absolute top-2.5 left-2.5 px-2.5 py-0.5 rounded-lg bg-amber-400 text-slate-950 text-[10px] font-black">
-                      USER STUDIO · {cg.objects.length} OBJECTS
-                    </span>
-                    <span className="absolute bottom-2.5 left-2.5 px-2 py-0.5 rounded-lg bg-[#0d1322]/90 border border-teal-400/35 text-[10px] font-black text-teal-300">
-                      {formatServerLabel(cg.id)}
-                    </span>
-                  </div>
-                  <div className="p-4 space-y-1.5">
-                    <h3 className="text-base font-black text-[var(--text-primary)] truncate">{cg.title}</h3>
-                    <p className="text-xs text-[var(--text-secondary)] line-clamp-2">
-                      {cg.description || 'কাস্টম থ্রিডি ওয়ার্ল্ড — ২৫ প্লেয়ার সার্ভারে খেলুন!'}
-                    </p>
-                    <p className="text-[11px] font-bold text-amber-400">
-                      by {cg.creatorName || 'Creator'} · Biome: {cg.biome}
-                    </p>
-                  </div>
+              {currentUser ? (
+                <img
+                  src={currentUser.avatar}
+                  alt={currentUser.displayName}
+                  className="w-10 h-10 rounded-2xl object-cover border border-slate-200 shrink-0"
+                />
+              ) : (
+                <div className="w-10 h-10 rounded-2xl bg-slate-100 border border-slate-200 flex items-center justify-center shrink-0">
+                  <BmGamesIcon className="w-6 h-6" />
                 </div>
+              )}
+              <div className="min-w-0">
+                <p className="text-sm font-black text-slate-900 truncate">
+                  {currentUser ? currentUser.displayName : 'MOTHERLAND Game Center'}
+                </p>
+                <p className="text-[11px] font-bold text-slate-500 truncate">
+                  {currentUser ? `${matchesWon} Wins · ${matchesPlayed} Matches` : 'Tap to Sign In'}
+                </p>
+              </div>
+            </button>
+          </div>
 
-                <div className="px-4 pb-4 pt-2 border-t border-[var(--border-subtle)] flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-1.5">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setEditingCustomGame(cg);
-                        setHubMode('studio');
-                      }}
-                      className="p-2 rounded-xl bg-[var(--bg-surface-alt)] border border-[var(--border-subtle)] text-[var(--text-primary)] hover:border-amber-400"
-                      title="Edit in Studio"
-                    >
-                      <Edit3 className="w-3.5 h-3.5" />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => handleDeleteCustomGame(cg.id)}
-                      className="p-2 rounded-xl bg-rose-500/15 border border-rose-400/30 text-rose-400 hover:bg-rose-500/25"
-                      title="Delete Custom Game"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
+          <div className="flex items-center gap-2 shrink-0">
+            {/* Real Coin Balance + Add Coin */}
+            <div className="flex items-center rounded-2xl bg-amber-50 border border-amber-200 p-1 pl-2.5 gap-2">
+              <button
+                type="button"
+                onClick={() => setWalletModalTab('wallet')}
+                className="flex items-center gap-1.5 text-xs font-black text-amber-800 tabular-nums"
+              >
+                <Coins className="w-4 h-4 text-amber-500" />
+                <span>{walletBalance.toLocaleString()}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setWalletModalTab('wallet')}
+                className="w-7 h-7 rounded-xl bg-amber-500 hover:bg-amber-400 text-white flex items-center justify-center shadow-sm"
+                title="Add / Earn Coins"
+                aria-label="Wallet & Coins"
+              >
+                <Plus className="w-4 h-4" />
+              </button>
+            </div>
+
+            {/* Events / Tasks */}
+            <button
+              type="button"
+              onClick={() => setWalletModalTab('tasks')}
+              className="relative min-w-[44px] min-h-[44px] px-3 rounded-2xl bg-gradient-to-r from-rose-500 to-orange-500 text-white text-xs font-black flex items-center gap-1.5 shadow-sm"
+            >
+              <Gift className="w-4 h-4" />
+              <span className="hidden sm:inline">Events</span>
+              {readyTasksCount > 0 && (
+                <span className="px-1.5 py-0.5 rounded-full bg-white text-rose-600 text-[10px] font-black leading-none">
+                  {readyTasksCount}
+                </span>
+              )}
+            </button>
+          </div>
+        </header>
+
+        {/* ACTIVE VOICE ROOM OVERRIDE */}
+        {centerTab === 'voice' && activeVoiceRoom && currentUser ? (
+          <VoiceRoomStage
+            initialRoom={activeVoiceRoom}
+            currentUser={currentUser}
+            unreadMessagesCount={unreadMessagesCount}
+            sendWsEvent={sendWsEvent}
+            subscribeSpyEvents={subscribeSpyEvents}
+            onOpenMessenger={(tab) => onOpenMessenger?.(tab || 'chats')}
+            onSelectPlayer={(seed) => setPlayerPopupState({ seed })}
+            onExit={() => {
+              setActiveVoiceRoom(null);
+              void loadVoiceRooms();
+            }}
+          />
+        ) : (
+          <>
+            {/* ========================================================= */}
+            {/* TAB 1: GAMES HOME (WEPLAY-INSPIRED GRID + ROOMS + 3D)     */}
+            {/* ========================================================= */}
+            {centerTab === 'games' && (
+              <div className="space-y-6">
+                {/* 3 Large Quick Access Cards: Ranking | Tasks | Friends */}
+                <div className="grid grid-cols-3 gap-2.5 sm:gap-4">
+                  <button
+                    type="button"
+                    data-testid="quick-tile-ranking"
+                    onClick={() => setShowRankings(true)}
+                    className="rounded-3xl bg-gradient-to-br from-amber-400 to-orange-500 text-white p-3.5 sm:p-4 text-left shadow-md hover:-translate-y-0.5 transition-all flex flex-col justify-between min-h-[88px]"
+                  >
+                    <Trophy className="w-6 h-6" />
+                    <div>
+                      <p className="text-xs sm:text-sm font-black">Ranking</p>
+                      <p className="text-[10px] text-amber-50 font-semibold hidden sm:block">
+                        Global & Friends
+                      </p>
+                    </div>
+                  </button>
 
                   <button
                     type="button"
-                    data-testid={`play-custom-${cg.id}`}
-                    onClick={() => handleLaunchCustomGame(cg)}
-                    className="min-h-[40px] px-4 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-xs font-black flex items-center gap-1.5"
+                    data-testid="quick-tile-tasks"
+                    onClick={() => setWalletModalTab('tasks')}
+                    className="rounded-3xl bg-gradient-to-br from-sky-500 to-indigo-600 text-white p-3.5 sm:p-4 text-left shadow-md hover:-translate-y-0.5 transition-all flex flex-col justify-between min-h-[88px]"
                   >
-                    <Play className="w-3.5 h-3.5 fill-current" />
-                    <span>PLAY NOW</span>
+                    <div className="flex items-center justify-between w-full">
+                      <Gift className="w-6 h-6" />
+                      {readyTasksCount > 0 && (
+                        <span className="px-2 py-0.5 rounded-full bg-white text-indigo-700 text-[10px] font-black">
+                          {readyTasksCount} Ready
+                        </span>
+                      )}
+                    </div>
+                    <div>
+                      <p className="text-xs sm:text-sm font-black">Tasks</p>
+                      <p className="text-[10px] text-sky-100 font-semibold hidden sm:block">
+                        Earn Free Coins
+                      </p>
+                    </div>
+                  </button>
+
+                  <button
+                    type="button"
+                    data-testid="quick-tile-friends"
+                    onClick={() => onOpenMessenger?.('friends')}
+                    className="rounded-3xl bg-gradient-to-br from-emerald-500 to-teal-600 text-white p-3.5 sm:p-4 text-left shadow-md hover:-translate-y-0.5 transition-all flex flex-col justify-between min-h-[88px]"
+                  >
+                    <Users className="w-6 h-6" />
+                    <div>
+                      <p className="text-xs sm:text-sm font-black">Friends</p>
+                      <p className="text-[10px] text-emerald-50 font-semibold hidden sm:block">
+                        Invite & Chat
+                      </p>
+                    </div>
                   </button>
                 </div>
-              </article>
-            ))}
-          </div>
-        </section>
-      )}
 
-      {/* NEW ULTRA PRO MAX TOP PICK HERO: AETHER SKY CITADEL */}
-      {topPickUltraWorld && (
-        <section
-          data-testid="sky-citadel-featured-card"
-          className="rounded-3xl overflow-hidden border border-sky-400/40 bg-gradient-to-br from-[#0e1e36] via-[#132946] to-[#0a1322] text-slate-100 shadow-2xl"
-        >
-          <div className="grid grid-cols-1 lg:grid-cols-12">
-            <div className="lg:col-span-6 relative min-h-[220px] sm:min-h-[260px] bg-[#0b1322] overflow-hidden">
-              {!failedImages['sky_citadel'] ? (
-                <img
-                  src={ROBLOX_GAME_THUMBNAILS.sky_citadel}
-                  alt={topPickUltraWorld.name}
-                  onError={() => setFailedImages((p) => ({ ...p, sky_citadel: true }))}
-                  className="w-full h-full object-cover"
-                />
-              ) : (
-                <div className="w-full h-full flex items-center justify-center bg-sky-950">
-                  <Gamepad2 className="w-16 h-16 text-sky-400" />
-                </div>
-              )}
-              <div className="absolute inset-0 bg-gradient-to-t from-[#0b1322]/90 via-transparent to-black/25" />
-              <div className="absolute top-3 left-3 px-2.5 py-1 rounded-lg bg-amber-400 text-slate-950 text-[11px] font-black shadow">
-                NEW ULTRA PRO MAX · PBR 3D
-              </div>
-              <div className="absolute top-3 right-3 px-2.5 py-1 rounded-lg bg-[#0d1322]/90 border border-teal-400/40 text-[11px] font-black text-teal-300 flex items-center gap-1">
-                <Server className="w-3 h-3" />
-                <span>{formatServerLabel('sky_citadel')}</span>
-              </div>
-            </div>
-
-            <div className="lg:col-span-6 p-4 sm:p-6 flex flex-col justify-between gap-4">
-              <div className="space-y-2.5">
-                <h2 className="text-xl sm:text-2xl font-black tracking-tight text-white">
-                  {topPickUltraWorld.name}
-                </h2>
-                {topPickUltraWorld.subtitle && (
-                  <p className="text-xs sm:text-sm font-bold text-sky-300">
-                    {topPickUltraWorld.subtitle}
-                  </p>
-                )}
-                <p className="text-xs sm:text-sm text-slate-200 leading-relaxed">
-                  {topPickUltraWorld.description}
-                </p>
-                <div className="flex flex-wrap gap-2 pt-1 text-[11px] font-bold text-amber-300">
-                  {(topPickUltraWorld.features || []).map((f) => (
-                    <span key={f} className="px-2.5 py-1 rounded-lg bg-white/10 border border-white/10">
-                      {f}
-                    </span>
-                  ))}
-                </div>
-              </div>
-
-              <div className="pt-3 border-t border-white/10 flex items-center justify-between gap-3">
-                <span className="text-xs font-bold text-teal-300 flex items-center gap-1.5">
-                  <Users className="w-4 h-4" />
-                  <span>25 Players / Room · Voice + Chat Built-In</span>
-                </span>
-                <button
-                  type="button"
-                  data-testid="play-roblox-sky_citadel"
-                  onClick={() => handleLaunchRobloxWorld('sky_citadel')}
-                  className="min-h-[46px] px-6 py-2.5 rounded-2xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-sm font-black tracking-wide flex items-center gap-2 shadow-lg active:scale-95 transition-all shrink-0"
-                >
-                  <Play className="w-4 h-4 fill-current" />
-                  <span>PLAY NOW</span>
-                </button>
-              </div>
-            </div>
-          </div>
-        </section>
-      )}
-
-      {/* FLAGSHIP FEATURED GAME: SQUID GAME SEASON 1 ONLY */}
-      {squidGame && (
-        <section
-          data-testid="squid-game-featured-card"
-          className="rounded-3xl overflow-hidden border border-rose-500/40 bg-gradient-to-br from-[#130b14] via-[#171222] to-[#0a1019] text-slate-100 shadow-2xl"
-        >
-          <div className="grid grid-cols-1 lg:grid-cols-12">
-            {/* Hero Visual */}
-            <div className="lg:col-span-5 relative min-h-[240px] sm:min-h-[290px] bg-[#090c14] overflow-hidden border-b lg:border-b-0 lg:border-r border-white/10">
-              {!failedImages['squid_game'] ? (
-                <img
-                  src={ROBLOX_GAME_THUMBNAILS.squid_game}
-                  alt="Squid Game Season 1 3D Arena"
-                  onError={() => setFailedImages((prev) => ({ ...prev, squid_game: true }))}
-                  className="w-full h-full object-cover"
-                />
-              ) : (
-                <div className="w-full h-full flex items-center justify-center bg-gradient-to-br from-rose-950 to-slate-950 p-6">
-                  <Gamepad2 className="w-16 h-16 text-rose-400" />
-                </div>
-              )}
-              <div className="absolute inset-0 bg-gradient-to-t from-[#0d0a12] via-transparent to-black/30" />
-              <div className="absolute top-3 left-3 px-2.5 py-1 rounded-lg bg-rose-600 text-[11px] font-black text-white shadow">
-                SEASON 1 ONLY · 6 FULL GAMES
-              </div>
-              <div className="absolute top-3 right-3 px-2.5 py-1 rounded-lg bg-[#0d1322]/90 border border-teal-400/40 text-[11px] font-black text-teal-300 flex items-center gap-1">
-                <Server className="w-3 h-3" />
-                <span>{formatServerLabel('squid_game')}</span>
-              </div>
-              <div className="absolute bottom-3 inset-x-3 flex items-center justify-between gap-2 text-xs font-bold text-slate-100">
-                <span>25 Players / Server · Auto Room #2 on Full</span>
-              </div>
-            </div>
-
-            {/* Season 1 Info + Direct 6-Stage Launcher */}
-            <div className="lg:col-span-7 p-4 sm:p-6 flex flex-col justify-between gap-4">
-              <div className="space-y-3">
-                <div>
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <h2 className="text-xl sm:text-2xl font-black tracking-tight text-white">
-                      {squidGame.name}
-                    </h2>
-                    <span className="text-xs font-extrabold text-amber-400 flex items-center gap-1">
-                      <Clock className="w-3.5 h-3.5" />
-                      <span>{squidGame.estimatedSession || '30–60 Mins'} · 25/Room</span>
-                    </span>
-                  </div>
-                  {squidGame.subtitle && (
-                    <p className="text-xs sm:text-sm font-bold text-rose-300 mt-0.5">
-                      {squidGame.subtitle}
-                    </p>
-                  )}
-                </div>
-
-                <p className="text-xs sm:text-sm text-slate-300 leading-relaxed">
-                  {squidGame.description}
-                </p>
-
-                {/* Season 1 Stages Only */}
-                <div className="space-y-2 pt-1">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-xs font-black text-slate-200 flex items-center gap-1.5">
-                      <Layers className="w-3.5 h-3.5 text-rose-400" />
-                      <span>সিজন ১-এর ৬টি পূর্ণাঙ্গ স্টেজ:</span>
-                    </span>
-                  </div>
-
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                    {SQUID_STAGES.map((stage) => (
-                      <button
-                        key={stage.id}
-                        type="button"
-                        data-testid={`launch-squid-${stage.id}`}
-                        onClick={() => handleLaunchRobloxWorld('squid_game', stage.id)}
-                        className="text-left p-2.5 rounded-xl bg-white/5 hover:bg-rose-500/20 border border-white/10 hover:border-rose-400/50 transition-all group"
-                      >
-                        <div className="flex items-center justify-between gap-1">
-                          <span className="text-xs font-black text-white truncate">
-                            {stage.episodeNum}. {stage.title}
-                          </span>
-                          <ChevronRight className="w-3.5 h-3.5 text-rose-300 shrink-0 group-hover:translate-x-0.5 transition-transform" />
-                        </div>
-                        <p className="text-[11px] font-bold text-amber-300 truncate">{stage.bnTitle}</p>
-                        <p className="text-[10px] text-slate-300 mt-0.5 line-clamp-1">{stage.ruleSummary}</p>
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              </div>
-
-              <div className="pt-3 border-t border-white/10 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                <p className="text-[11px] font-semibold text-teal-300 flex items-center gap-1.5">
-                  <Users className="w-4 h-4 shrink-0" />
-                  <span>প্রতি সার্ভারে ২৫ জন একসাথে · ২৬তম প্লেয়ারে অটো সার্ভার #২</span>
-                </p>
-
-                <button
-                  type="button"
-                  data-testid="squid-play-campaign-btn"
-                  onClick={() => handleLaunchRobloxWorld('squid_game', 's1_red_light')}
-                  className="min-h-[46px] px-6 py-2.5 rounded-2xl bg-rose-600 hover:bg-rose-500 text-white text-sm font-black tracking-wide flex items-center justify-center gap-2 shadow-lg active:scale-[0.98] transition-all shrink-0"
-                >
-                  <Play className="w-4 h-4 fill-current" />
-                  <span>PLAY SEASON 1</span>
-                </button>
-              </div>
-            </div>
-          </div>
-        </section>
-      )}
-
-      {/* ALL 25-PLAYER 3D ROBLOX & ULTRA PRO MAX EXPERIENCES GRID */}
-      {otherRobloxGames.length > 0 && (
-        <section className="space-y-3">
-          <div className="flex items-center justify-between gap-2">
-            <h2 className="text-sm sm:text-base font-black text-[var(--text-primary)] flex items-center gap-2">
-              <Sparkles className="w-4 h-4 text-[var(--accent-gold)]" />
-              <span>সকল আল্ট্রা প্রোম্যাক্স ও ২৫-প্লেয়ার ৩ডি ওয়ার্ল্ড</span>
-            </h2>
-            <span className="text-xs font-bold text-[var(--text-secondary)]">
-              {otherRobloxGames.length} Worlds
-            </span>
-          </div>
-
-          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-            {otherRobloxGames.map((game) => {
-              const worldId = game.id as RobloxWorldId;
-              const thumb = ROBLOX_GAME_THUMBNAILS[worldId];
-              return (
-                <article
-                  key={game.id}
-                  data-testid={`roblox-card-${game.id}`}
-                  className="ml-glass rounded-3xl overflow-hidden border border-[var(--border-subtle)] flex flex-col justify-between shadow-lg hover:border-[var(--accent-primary-border)] transition-all"
-                >
-                  <div>
-                    <div className="relative h-44 bg-[#0b101b] overflow-hidden">
-                      {!failedImages[game.id] && thumb ? (
-                        <img
-                          src={thumb}
-                          alt={game.name}
-                          onError={() => setFailedImages((prev) => ({ ...prev, [game.id]: true }))}
-                          className="w-full h-full object-cover"
-                        />
-                      ) : (
-                        <div className="w-full h-full flex items-center justify-center bg-slate-900">
-                          <Gamepad2 className="w-12 h-12 text-amber-400" />
-                        </div>
-                      )}
-                      <div className="absolute inset-0 bg-gradient-to-t from-black/75 via-transparent to-transparent" />
-                      <span className="absolute top-2.5 left-2.5 px-2.5 py-0.5 rounded-lg bg-[#0d1322]/90 border border-white/15 text-[10px] font-black text-amber-300">
-                        {game.badge}
-                      </span>
-                      <span className="absolute bottom-2.5 left-2.5 px-2.5 py-0.5 rounded-lg bg-[#0d1322]/90 border border-teal-400/35 text-[10px] font-black text-teal-300 flex items-center gap-1">
-                        <Server className="w-3 h-3" />
-                        <span>{formatServerLabel(game.id)}</span>
+                {/* RECENTLY PLAYED (REAL DB HISTORY ONLY) */}
+                {visibleRecentlyPlayed.length > 0 && (
+                  <section className="space-y-2.5">
+                    <div className="flex items-center justify-between">
+                      <h2 className="text-sm sm:text-base font-black text-slate-900 flex items-center gap-1.5">
+                        <Gamepad2 className="w-4 h-4 text-sky-600" />
+                        <span>Recently Played</span>
+                      </h2>
+                      <span className="text-[11px] font-bold text-slate-400">
+                        {visibleRecentlyPlayed.length} Recent
                       </span>
                     </div>
 
-                    <div className="p-4 space-y-2">
+                    <div className="flex gap-2.5 overflow-x-auto no-scrollbar pb-1">
+                      {visibleRecentlyPlayed.map((rp) => {
+                        const art = ROBLOX_GAME_THUMBNAILS[rp.gameId as RobloxWorldId];
+                        return (
+                          <button
+                            key={rp.gameId}
+                            type="button"
+                            onClick={() => {
+                              if (rp.gameId === 'live_spy') {
+                                handleLaunchLiveSpy(6);
+                              } else if (ROBLOX_WORLD_ID_SET.has(rp.gameId)) {
+                                handleLaunchRobloxWorld(rp.gameId as RobloxWorldId);
+                              } else {
+                                const cg = customGames.find((g) => g.id === rp.gameId);
+                                if (cg) handleLaunchCustomGame(cg);
+                              }
+                            }}
+                            className="shrink-0 w-32 sm:w-36 rounded-2xl bg-white border border-slate-200 p-2 text-left shadow-sm hover:border-teal-400 transition-all"
+                          >
+                            <div className="h-16 sm:h-20 rounded-xl overflow-hidden bg-slate-900 mb-1.5 flex items-center justify-center">
+                              {art ? (
+                                <img src={art} alt={rp.title} className="w-full h-full object-cover" />
+                              ) : rp.gameId === 'live_spy' ? (
+                                <LiveSpyEmblem className="w-10 h-10" />
+                              ) : (
+                                <img
+                                  src={CUSTOM_GAME_THUMBNAIL}
+                                  alt={rp.title}
+                                  className="w-full h-full object-cover"
+                                />
+                              )}
+                            </div>
+                            <p className="text-[11px] font-black text-slate-900 truncate">{rp.title}</p>
+                            <p className="text-[10px] font-semibold text-slate-400 truncate">
+                              {new Date(rp.playedAt).toLocaleDateString()}
+                            </p>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </section>
+                )}
+
+                {/* FEATURED 3D ARENA & VOICE LOUNGE BANNER */}
+                <section className="rounded-3xl overflow-hidden bg-gradient-to-r from-[#1A1438] via-[#2B1D52] to-[#132A4A] text-white p-4 sm:p-5 shadow-xl flex flex-col sm:flex-row items-center justify-between gap-3.5">
+                  <div className="space-y-1.5 text-center sm:text-left">
+                    <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-lg bg-amber-400 text-slate-950 text-[10px] font-black uppercase">
+                      <Sparkles className="w-3 h-3" /> MOTHERLAND 3D ARENA & VOICE
+                    </span>
+                    <h2 className="text-lg sm:text-2xl font-black tracking-tight">
+                      3D Worlds · Live Spy Lounge · Voice Rooms
+                    </h2>
+                    <p className="text-xs text-slate-200 max-w-xl">
+                      Play Horror Hospital, Squid Game, Cyber Velocity, Sky Citadel, 40-Stage Obby, or jump into imo-style Voice Rooms & 3D Game Studio!
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap justify-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => setCenterTab('voice')}
+                      className="min-h-[42px] px-4 rounded-2xl bg-teal-400 hover:bg-teal-300 text-slate-950 text-xs font-black flex items-center gap-1.5 shadow"
+                    >
+                      <Mic className="w-4 h-4" />
+                      <span>Voice Rooms</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEditingCustomGame(null);
+                        setStudioMode(true);
+                      }}
+                      className="min-h-[42px] px-4 rounded-2xl bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-black flex items-center gap-1.5 shadow"
+                    >
+                      <Hammer className="w-4 h-4" />
+                      <span>3D Game Studio</span>
+                    </button>
+                  </div>
+                </section>
+
+                {/* EXISTING GAMES — STRICT 3-PER-ROW (LEFT-TO-RIGHT) GRID */}
+                <section className="space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <h2 className="text-base sm:text-lg font-black text-slate-900 flex items-center gap-2">
+                      <Layers className="w-5 h-5 text-emerald-600" />
+                      <span>MOTHERLAND Games ({robloxGames.length + 1})</span>
+                    </h2>
+                    <button
+                      type="button"
+                      onClick={() => setShowAvatarModal(true)}
+                      className="min-h-[38px] px-3 rounded-xl bg-white border border-slate-200 text-xs font-black text-slate-700 flex items-center gap-1.5 shrink-0"
+                    >
+                      <UserCog className="w-4 h-4 text-teal-600" />
+                      <span>3D Avatar</span>
+                    </button>
+                  </div>
+
+                  <div
+                    data-testid="existing-games-grid-3col"
+                    className="grid grid-cols-3 gap-2 sm:gap-3.5"
+                  >
+                    {robloxGames.map((game) => {
+                      const wid = game.id as RobloxWorldId;
+                      const isHospital = wid === 'horror_hospital';
+                      const isSquid = wid === 'squid_game';
+                      const serverTxt = formatServerLabel(wid, isHospital ? 8 : 25);
+
+                      return (
+                        <div
+                          key={game.id}
+                          data-testid={`roblox-card-${game.id}`}
+                          className="rounded-2xl sm:rounded-3xl overflow-hidden bg-white border border-slate-200 shadow-sm hover:shadow-md transition-all flex flex-col justify-between"
+                        >
+                          <div>
+                            <div className="relative aspect-[4/3] w-full bg-slate-900 overflow-hidden">
+                              <img
+                                src={ROBLOX_GAME_THUMBNAILS[wid]}
+                                alt={game.name}
+                                className="w-full h-full object-cover"
+                              />
+                              <div className="absolute inset-0 bg-gradient-to-t from-black/60 via-transparent to-black/20" />
+                              <span
+                                className={`absolute top-1.5 left-1.5 sm:top-2.5 sm:left-2.5 px-1.5 sm:px-2 py-0.5 rounded-md sm:rounded-lg text-[8px] sm:text-[10px] font-black leading-tight ${
+                                  isHospital || isSquid
+                                    ? 'bg-rose-600 text-white'
+                                    : 'bg-slate-900/90 text-amber-300'
+                                }`}
+                              >
+                                {isSquid ? 'S1 · 6 STAGES' : game.badge}
+                              </span>
+                              <span className="hidden sm:inline-flex items-center gap-1 absolute bottom-2 right-2 px-2 py-0.5 rounded-lg bg-slate-900/85 text-teal-300 text-[9px] font-black">
+                                <Server className="w-2.5 h-2.5" /> {serverTxt}
+                              </span>
+                            </div>
+
+                            <div className="p-2 sm:p-3.5 space-y-0.5 sm:space-y-1">
+                              <h3 className="text-[11px] sm:text-sm font-black text-slate-900 leading-snug line-clamp-2">
+                                {game.name}
+                              </h3>
+                              <p className="hidden sm:line-clamp-2 text-[11px] text-slate-500">
+                                {game.description}
+                              </p>
+                              <p className="sm:hidden text-[9px] font-bold text-slate-500 truncate">
+                                {game.playersLabel}
+                              </p>
+                            </div>
+                          </div>
+
+                          <div className="px-2 pb-2 sm:px-3.5 sm:pb-3.5">
+                            <button
+                              type="button"
+                              data-testid={`play-roblox-${game.id}`}
+                              onClick={() =>
+                                handleLaunchRobloxWorld(
+                                  wid,
+                                  isSquid ? 's1_red_light' : undefined
+                                )
+                              }
+                              className={`w-full min-h-[34px] sm:min-h-[42px] rounded-xl text-white text-[10px] sm:text-xs font-black flex items-center justify-center gap-1 transition-colors ${
+                                isSquid
+                                  ? 'bg-rose-600 hover:bg-rose-500'
+                                  : 'bg-[#00b06f] hover:bg-[#00c47c]'
+                              }`}
+                            >
+                              <Play className="w-3 h-3 sm:w-3.5 sm:h-3.5 fill-current shrink-0" />
+                              <span className="truncate">PLAY</span>
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+
+                    {/* Preserved Live Spy 3D Video Lounge Card (6th Card -> completes 3x2 grid) */}
+                    <div
+                      data-testid="live-spy-preserved-card"
+                      className="rounded-2xl sm:rounded-3xl overflow-hidden bg-white border border-slate-200 shadow-sm hover:shadow-md transition-all flex flex-col justify-between"
+                    >
                       <div>
-                        <h3 className="text-base font-black text-[var(--text-primary)] leading-tight">
-                          {game.name}
-                        </h3>
-                        {game.subtitle && (
-                          <p className="text-xs font-bold text-[var(--accent-primary)] mt-0.5">
-                            {game.subtitle}
+                        <div className="relative aspect-[4/3] w-full bg-gradient-to-br from-[#0F172A] via-[#132234] to-[#090D16] flex items-center justify-center overflow-hidden">
+                          <LiveSpyEmblem className="w-12 h-12 sm:w-20 sm:h-20 drop-shadow-lg" />
+                          <span className="absolute top-1.5 left-1.5 sm:top-2.5 sm:left-2.5 px-1.5 sm:px-2 py-0.5 rounded-md sm:rounded-lg bg-rose-600 text-white text-[8px] sm:text-[10px] font-black leading-tight">
+                            LIVE CAM 3D
+                          </span>
+                        </div>
+
+                        <div className="p-2 sm:p-3.5 space-y-0.5 sm:space-y-1">
+                          <h3 className="text-[11px] sm:text-sm font-black text-slate-900 leading-snug line-clamp-2">
+                            WHO&apos;S THE SPY: 3D LOUNGE
+                          </h3>
+                          <p className="hidden sm:line-clamp-2 text-[11px] text-slate-500">
+                            Original 6P / 8P Live Camera & Voice 3D Teddy Social Deduction Lounge.
                           </p>
-                        )}
+                          <p className="sm:hidden text-[9px] font-bold text-slate-500 truncate">
+                            6–8 Players · Cam/Mic
+                          </p>
+                        </div>
                       </div>
 
-                      <p className="text-xs font-semibold text-[var(--text-secondary)]">
-                        {[game.difficulty, game.estimatedSession || '30–60 Mins', '25/Server']
-                          .filter(Boolean)
-                          .join(' · ')}
-                      </p>
-
-                      <p className="text-xs text-[var(--text-secondary)] leading-relaxed">
-                        {game.description}
-                      </p>
-
-                      {game.features && game.features.length > 0 && (
-                        <p className="text-[11px] font-bold text-[var(--text-primary)] pt-1">
-                          {game.features.join(' · ')}
-                        </p>
-                      )}
+                      <div className="px-2 pb-2 sm:px-3.5 sm:pb-3.5 flex gap-1 sm:gap-1.5">
+                        <button
+                          type="button"
+                          data-testid="play-live-spy-6p"
+                          onClick={() => handleLaunchLiveSpy(6)}
+                          className="flex-1 min-h-[34px] sm:min-h-[42px] rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-[10px] sm:text-xs font-black flex items-center justify-center gap-1"
+                        >
+                          <Video className="w-3 h-3 sm:w-3.5 sm:h-3.5 shrink-0" />
+                          <span>6P</span>
+                        </button>
+                        <button
+                          type="button"
+                          data-testid="play-live-spy-8p"
+                          onClick={() => handleLaunchLiveSpy(8)}
+                          className="min-h-[34px] sm:min-h-[42px] px-2 sm:px-3 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-[10px] sm:text-xs font-black"
+                        >
+                          8P
+                        </button>
+                      </div>
                     </div>
                   </div>
 
-                  <div className="px-4 pb-4 pt-2 border-t border-[var(--border-subtle)] flex items-center justify-between gap-2">
-                    <span className="text-[11px] font-bold text-teal-500 dark:text-teal-300 truncate flex items-center gap-1">
-                      <Users className="w-3.5 h-3.5 shrink-0" />
-                      <span>25 Players / Room</span>
-                    </span>
-                    <button
-                      type="button"
-                      data-testid={`play-roblox-${game.id}`}
-                      onClick={() => handleLaunchRobloxWorld(worldId)}
-                      className="min-h-[40px] px-4 py-2 rounded-xl bg-[var(--accent-primary)] hover:bg-[var(--accent-primary-hover)] text-[var(--accent-primary-contrast)] text-xs font-black flex items-center gap-1.5 shrink-0 active:scale-95 transition-all"
-                    >
-                      <Play className="w-3.5 h-3.5 fill-current" />
-                      <span>JOIN SERVER</span>
-                    </button>
-                  </div>
-                </article>
-              );
-            })}
-          </div>
-        </section>
-      )}
-
-      {/* PRESERVED FEATURED LIVE SPY MULTIPLAYER CARD */}
-      {liveSpyGame && (
-        <section
-          data-testid="live-spy-featured-card"
-          className="rounded-3xl overflow-hidden border border-[var(--accent-primary-border)] bg-gradient-to-br from-[#0e1726] via-[#101c2d] to-[#0a1019] text-slate-100 shadow-2xl"
-        >
-          <div className="grid grid-cols-1 lg:grid-cols-12">
-            {/* 3D Private Lounge Visual Preview */}
-            <div className="lg:col-span-5 relative min-h-[220px] sm:min-h-[250px] bg-[#0b1018] overflow-hidden flex items-center justify-center p-4 border-b lg:border-b-0 lg:border-r border-white/10">
-              <svg
-                viewBox="0 0 400 260"
-                className="w-full h-full max-w-[380px] drop-shadow-2xl"
-                aria-hidden="true"
-              >
-                <defs>
-                  <radialGradient id="lounge_glow" cx="50%" cy="38%" r="55%">
-                    <stop offset="0%" stopColor="#F59E0B" stopOpacity="0.32" />
-                    <stop offset="55%" stopColor="#14B8A6" stopOpacity="0.14" />
-                    <stop offset="100%" stopColor="#090D16" stopOpacity="0" />
-                  </radialGradient>
-                  <linearGradient id="screen_grad" x1="0" y1="0" x2="1" y2="1">
-                    <stop offset="0%" stopColor="#0F172A" />
-                    <stop offset="100%" stopColor="#082F49" />
-                  </linearGradient>
-                </defs>
-
-                <rect width="400" height="260" rx="18" fill="#0B111C" />
-                <ellipse cx="200" cy="115" rx="175" ry="105" fill="url(#lounge_glow)" />
-
-                {[38, 62, 86, 314, 338, 362].map((x) => (
-                  <rect key={x} x={x} y="18" width="8" height="175" rx="3" fill="#2B1D14" opacity="0.7" />
-                ))}
-
-                <rect x="115" y="24" width="170" height="72" rx="8" fill="url(#screen_grad)" stroke="#14B8A6" strokeWidth="2" />
-                <text x="200" y="51" textAnchor="middle" fill="#14B8A6" fontSize="10" fontWeight="800">
-                  MOTHERLAND LOUNGE
-                </text>
-                <text x="200" y="72" textAnchor="middle" fill="#F8FAFC" fontSize="17" fontWeight="900">
-                  LIVE SPY · 3D
-                </text>
-                <rect x="166" y="80" width="68" height="10" rx="4" fill="#F59E0B" opacity="0.85" />
-
-                <ellipse cx="200" cy="196" rx="108" ry="38" fill="#422618" stroke="#D97706" strokeWidth="2.5" />
-                <ellipse cx="200" cy="196" rx="44" ry="15" fill="none" stroke="#14B8A6" strokeWidth="1.5" opacity="0.8" />
-                <circle cx="200" cy="186" r="10" fill="#FFB86C" opacity="0.95" />
-
-                {[
-                  { x: 108, y: 158, cam: true },
-                  { x: 152, y: 136, cam: false },
-                  { x: 248, y: 136, cam: true },
-                  { x: 292, y: 158, cam: false },
-                ].map((s, idx) => (
-                  <g key={idx} transform={`translate(${s.x}, ${s.y})`}>
-                    <rect x="-14" y="8" width="28" height="22" rx="6" fill="#1E293B" stroke="#475569" strokeWidth="1.2" />
-                    {s.cam ? (
-                      <>
-                        <rect x="-15" y="-12" width="30" height="21" rx="4" fill="#0F172A" stroke="#14B8A6" strokeWidth="1.6" />
-                        <circle cx="0" cy="-3" r="4.5" fill="#94A3B8" />
-                        <circle cx="10" cy="-7" r="2.2" fill="#EF4444" />
-                      </>
-                    ) : (
-                      <>
-                        <circle cx="-6" cy="-10" r="4" fill="#B97A4B" />
-                        <circle cx="6" cy="-10" r="4" fill="#B97A4B" />
-                        <circle cx="0" cy="-4" r="9" fill="#B97A4B" />
-                        <ellipse cx="0" cy="-2" rx="4.5" ry="3.2" fill="#F1DCC2" />
-                        <circle cx="0" cy="-3" r="1.4" fill="#111827" />
-                      </>
-                    )}
-                  </g>
-                ))}
-              </svg>
-
-              <div className="absolute top-3 left-3 flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#0d1523]/95 border border-teal-400/40 text-[11px] font-extrabold text-teal-300">
-                <Video className="w-3.5 h-3.5" />
-                <span>3D Private Lounge</span>
+                  {/* User-Created Custom 3D Games (Also 3-per-row left-to-right) */}
+                  {customGames.length > 0 && (
+                    <div className="space-y-2.5 pt-2">
+                      <h3 className="text-sm font-black text-slate-800 flex items-center gap-1.5">
+                        <Hammer className="w-4 h-4 text-amber-500" />
+                        <span>My Custom 3D Worlds ({customGames.length})</span>
+                      </h3>
+                      <div className="grid grid-cols-3 gap-2 sm:gap-3.5">
+                        {customGames.map((cg) => (
+                          <div
+                            key={cg.id}
+                            className="rounded-2xl sm:rounded-3xl overflow-hidden bg-white border border-amber-300 shadow-sm flex flex-col justify-between"
+                          >
+                            <div>
+                              <div className="relative aspect-[4/3] w-full bg-slate-900">
+                                <img
+                                  src={CUSTOM_GAME_THUMBNAIL}
+                                  alt={cg.title}
+                                  className="w-full h-full object-cover"
+                                />
+                                <span className="absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded-md bg-amber-400 text-slate-950 text-[8px] sm:text-[10px] font-black">
+                                  {cg.objects.length} OBJ
+                                </span>
+                              </div>
+                              <div className="p-2 sm:p-3">
+                                <h4 className="text-[11px] sm:text-sm font-black text-slate-900 truncate">
+                                  {cg.title}
+                                </h4>
+                                <p className="text-[9px] sm:text-[11px] text-slate-500 truncate">
+                                  by {cg.creatorName}
+                                </p>
+                              </div>
+                            </div>
+                            <div className="px-2 pb-2 sm:px-3 sm:pb-3 flex items-center justify-between gap-1">
+                              <div className="flex gap-1">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setEditingCustomGame(cg);
+                                    setStudioMode(true);
+                                  }}
+                                  className="p-1.5 sm:p-2 rounded-lg sm:rounded-xl bg-slate-100 text-slate-700"
+                                  aria-label="Edit custom game"
+                                >
+                                  <Edit3 className="w-3 h-3 sm:w-3.5 sm:h-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setCustomGames(removeLocalCustomGame(cg.id));
+                                    if (currentUser) api.deleteCustomGame(cg.id).catch(() => {});
+                                  }}
+                                  className="p-1.5 sm:p-2 rounded-lg sm:rounded-xl bg-rose-50 text-rose-600"
+                                  aria-label="Delete custom game"
+                                >
+                                  <Trash2 className="w-3 h-3 sm:w-3.5 sm:h-3.5" />
+                                </button>
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => handleLaunchCustomGame(cg)}
+                                className="min-h-[30px] sm:min-h-[38px] px-2.5 sm:px-4 rounded-lg sm:rounded-xl bg-[#00b06f] text-white text-[10px] sm:text-xs font-black"
+                              >
+                                Play
+                              </button>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </section>
               </div>
-            </div>
+            )}
 
-            <div className="lg:col-span-7 p-4 sm:p-6 flex flex-col justify-between gap-4">
-              <div className="space-y-3">
-                <div className="flex items-start gap-3">
-                  <LiveSpyEmblem className="w-12 h-12 shrink-0" />
-                  <div className="min-w-0">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <h2 className="text-xl sm:text-2xl font-black tracking-tight text-white">
-                        {liveSpyGame.name}
-                      </h2>
-                      <span className="px-2.5 py-0.5 rounded-lg bg-teal-500/20 border border-teal-400/40 text-[11px] font-bold text-teal-300">
-                        {liveSpyGame.badge}
-                      </span>
-                    </div>
-                    <p className="text-xs sm:text-sm font-bold text-amber-400 mt-0.5">
-                      {liveSpyGame.tagline}
+            {/* ========================================================= */}
+            {/* TAB 2: IMO-STYLE SOCIAL VOICE ROOMS BROWSER               */}
+            {/* ========================================================= */}
+            {centerTab === 'voice' && (
+              <div className="space-y-4">
+                <div className="rounded-3xl bg-gradient-to-br from-[#0F132A] via-[#171E3E] to-[#111834] text-white p-5 shadow-xl flex flex-col sm:flex-row items-center justify-between gap-4">
+                  <div className="space-y-1 text-center sm:text-left">
+                    <span className="px-2.5 py-0.5 rounded-lg bg-teal-500/20 text-teal-300 text-[10px] font-black uppercase">
+                      SOCIAL VOICE LOUNGES
+                    </span>
+                    <h2 className="text-xl font-black">Live Voice Rooms</h2>
+                    <p className="text-xs text-slate-300">
+                      8 Speaker Seats, Request-to-Speak queue, real WebRTC audio, host controls & sound reactions
                     </p>
                   </div>
+                  <button
+                    type="button"
+                    data-testid="create-voice-room-btn"
+                    onClick={() => {
+                      if (!currentUser) onRequireAuth();
+                      else setShowCreateVoiceModal(true);
+                    }}
+                    className="min-h-[46px] px-5 rounded-2xl bg-teal-500 hover:bg-teal-400 text-slate-950 text-xs font-black flex items-center gap-2 shrink-0"
+                  >
+                    <Mic className="w-4 h-4" />
+                    <span>Create Voice Room</span>
+                  </button>
                 </div>
 
-                <p className="text-xs sm:text-sm text-slate-300 leading-relaxed">
-                  {liveSpyGame.description}
-                </p>
+                {/* Join Voice Room by ID */}
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    if (!voiceJoinCode.trim()) return;
+                    void handleJoinVoiceRoom({ roomCode: voiceJoinCode.trim() });
+                  }}
+                  className="flex gap-2 bg-white p-3 rounded-2xl border border-slate-200"
+                >
+                  <input
+                    type="text"
+                    value={voiceJoinCode}
+                    onChange={(e) => setVoiceJoinCode(e.target.value.toUpperCase())}
+                    placeholder="Enter Voice Room ID (e.g. VR-123456)..."
+                    className="flex-1 min-h-[42px] rounded-xl bg-slate-100 px-3 text-xs font-bold uppercase focus:outline-none"
+                  />
+                  <button
+                    type="submit"
+                    className="min-h-[42px] px-5 rounded-xl bg-slate-900 text-white text-xs font-black"
+                  >
+                    Join Room
+                  </button>
+                </form>
 
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-1">
-                  <div className="px-3 py-2 rounded-xl bg-white/5 border border-white/10 flex items-center gap-2 text-xs text-slate-200">
-                    <Camera className="w-4 h-4 text-teal-400 shrink-0" />
-                    <span>Live Cam + Teddy Avatar</span>
+                {roomActionError && (
+                  <p className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs font-bold text-rose-700">
+                    {roomActionError}
+                  </p>
+                )}
+
+                {voiceRooms.length === 0 ? (
+                  <div className="py-12 px-4 text-center rounded-3xl bg-white border border-slate-200 space-y-3">
+                    <Mic className="w-10 h-10 text-teal-500 mx-auto" />
+                    <h3 className="text-sm font-black text-slate-900">No Active Voice Rooms Yet</h3>
+                    <p className="text-xs text-slate-500 max-w-sm mx-auto">
+                      Create the first MOTHERLAND Social Voice Room and invite friends to talk live! Zero fake rooms or bots are listed.
+                    </p>
                   </div>
-                  <div className="px-3 py-2 rounded-xl bg-white/5 border border-white/10 flex items-center gap-2 text-xs text-slate-200">
-                    <Shield className="w-4 h-4 text-amber-400 shrink-0" />
-                    <span>Private Secret Roles</span>
+                ) : (
+                  <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3.5">
+                    {voiceRooms.map((vr) => (
+                      <div
+                        key={vr.roomId}
+                        className="rounded-3xl bg-[#12172E] text-white p-4 border border-white/10 shadow-md flex flex-col justify-between gap-3"
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="flex items-center gap-3 min-w-0">
+                            <img
+                              src={vr.ownerAvatar}
+                              alt={vr.ownerName}
+                              className="w-12 h-12 rounded-2xl object-cover border border-amber-400/50 shrink-0"
+                            />
+                            <div className="min-w-0">
+                              <h3 className="text-sm font-black truncate">{vr.title}</h3>
+                              <p className="text-[11px] text-slate-300 truncate">{vr.topic}</p>
+                              <p className="text-[10px] font-bold text-teal-300 mt-0.5">
+                                Host: {vr.ownerName} · {vr.roomCode}
+                              </p>
+                            </div>
+                          </div>
+                          {vr.hasPassword && <Lock className="w-4 h-4 text-amber-400 shrink-0" />}
+                        </div>
+
+                        <div className="pt-2 border-t border-white/10 flex items-center justify-between">
+                          <span className="text-xs font-bold text-slate-300">
+                            {vr.speakerCount}/{vr.maxSpeakers} Mics · {vr.participantCount} Online
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => void handleJoinVoiceRoom({ roomId: vr.roomId })}
+                            className="min-h-[40px] px-4 rounded-xl bg-teal-500 hover:bg-teal-400 text-slate-950 text-xs font-black"
+                          >
+                            Enter Room
+                          </button>
+                        </div>
+                      </div>
+                    ))}
                   </div>
-                  <div className="px-3 py-2 rounded-xl bg-white/5 border border-white/10 flex items-center gap-2 text-xs text-slate-200">
-                    <Users className="w-4 h-4 text-sky-400 shrink-0" />
-                    <span>Real Players Only</span>
+                )}
+              </div>
+            )}
+
+            {/* ========================================================= */}
+            {/* TAB 3: CHATS (BRIDGE TO EXISTING MOTHERLAND MESSENGER)    */}
+            {/* ========================================================= */}
+            {centerTab === 'chats' && (
+              <div className="rounded-3xl bg-white border border-slate-200 p-6 text-center space-y-4 shadow-sm">
+                <div className="w-14 h-14 rounded-2xl bg-sky-100 text-sky-600 flex items-center justify-center mx-auto">
+                  <MessageCircle className="w-7 h-7" />
+                </div>
+                <div className="space-y-1">
+                  <h2 className="text-lg font-black text-slate-900">MOTHERLAND Chats & Friends</h2>
+                  <p className="text-xs text-slate-500 max-w-md mx-auto">
+                    Your Game Center Chats connect directly to MOTHERLAND Messenger with real-time messages, friend requests, and voice/video calls.
+                  </p>
+                </div>
+                <div className="flex flex-wrap justify-center gap-3">
+                  <button
+                    type="button"
+                    onClick={() => onOpenMessenger?.('chats')}
+                    className="min-h-[46px] px-6 rounded-2xl bg-sky-600 hover:bg-sky-500 text-white text-xs font-black"
+                  >
+                    Open Messenger Chats ({unreadMessagesCount} Unread)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onOpenMessenger?.('friends')}
+                    className="min-h-[46px] px-6 rounded-2xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-black"
+                  >
+                    Manage Friends & Requests
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* ========================================================= */}
+            {/* TAB 4: EXPLORE PLAYERS + ACTIVITY + SAFE GPS              */}
+            {/* ========================================================= */}
+            {centerTab === 'explore' && (
+              <ExplorePlayersTab
+                currentUser={currentUser}
+                onRequireAuth={onRequireAuth}
+                onOpenChatWithUser={(uid) => onOpenChatWithUser?.(uid)}
+                onJoinVoiceRoomId={(rid) => void handleJoinVoiceRoom({ roomId: rid })}
+                onJoinGameRoomId={() => setCenterTab('games')}
+                onSelectPlayer={(seed) => setPlayerPopupState({ seed })}
+              />
+            )}
+
+            {/* ========================================================= */}
+            {/* TAB 5: ME / PROFILE                                       */}
+            {/* ========================================================= */}
+            {centerTab === 'me' && (
+              <div className="space-y-4">
+                <div className="rounded-3xl bg-white border border-slate-200 p-5 shadow-sm flex flex-col sm:flex-row items-center justify-between gap-4">
+                  <div className="flex items-center gap-4">
+                    {currentUser ? (
+                      <img
+                        src={currentUser.avatar}
+                        alt={currentUser.displayName}
+                        className="w-16 h-16 rounded-3xl object-cover border-2 border-teal-400"
+                      />
+                    ) : (
+                      <div className="w-16 h-16 rounded-3xl bg-slate-100 flex items-center justify-center">
+                        <User className="w-8 h-8 text-slate-400" />
+                      </div>
+                    )}
+                    <div>
+                      <h2 className="text-lg font-black text-slate-900">
+                        {currentUser ? currentUser.displayName : 'Guest Player'}
+                      </h2>
+                      <p className="text-xs font-semibold text-slate-500">
+                        {currentUser ? `@${currentUser.username}` : 'Sign in to save stats & coins'}
+                      </p>
+                      <div className="flex items-center gap-3 mt-1.5 text-xs font-black">
+                        <span className="text-amber-600">{walletBalance} Coins</span>
+                        <span className="text-emerald-600">{matchesWon} Wins</span>
+                        <span className="text-slate-600">{matchesPlayed} Matches</span>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setShowAvatarModal(true)}
+                      className="min-h-[42px] px-4 rounded-xl bg-teal-600 text-white text-xs font-black flex items-center gap-1.5"
+                    >
+                      <UserCog className="w-4 h-4" /> Edit 3D Avatar
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setWalletModalTab('wallet')}
+                      className="min-h-[42px] px-4 rounded-xl bg-amber-500 text-white text-xs font-black flex items-center gap-1.5"
+                    >
+                      <Coins className="w-4 h-4" /> Coin Wallet
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setShowRankings(true)}
+                      className="min-h-[42px] px-4 rounded-xl bg-slate-900 text-white text-xs font-black flex items-center gap-1.5"
+                    >
+                      <Award className="w-4 h-4" /> Rankings
+                    </button>
                   </div>
                 </div>
               </div>
+            )}
+          </>
+        )}
+      </div>
 
-              <div className="pt-2 border-t border-white/10 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                <div className="flex items-center gap-2">
-                  <span className="text-xs font-bold text-slate-400">Table Size:</span>
-                  {([6, 8] as const).map((cap) => (
-                    <button
-                      key={cap}
-                      type="button"
-                      data-testid={`live-spy-size-${cap}`}
-                      onClick={() => setSelectedCapacity(cap)}
-                      className={`min-h-[38px] px-3.5 py-1.5 rounded-xl text-xs font-extrabold border transition-all ${
-                        selectedCapacity === cap
-                          ? 'bg-amber-500 text-slate-950 border-amber-300 shadow-sm'
-                          : 'bg-slate-800/80 text-slate-200 border-white/10 hover:border-amber-400/40'
-                      }`}
-                    >
-                      {cap} Players
-                    </button>
-                  ))}
-                </div>
 
-                <button
-                  type="button"
-                  data-testid="live-spy-play-now-btn"
-                  onClick={handlePlayLiveSpy}
-                  className="min-h-[48px] px-7 py-2.5 rounded-2xl bg-[var(--accent-primary)] hover:bg-[var(--accent-primary-hover)] text-[var(--accent-primary-contrast)] text-sm font-black tracking-wide flex items-center justify-center gap-2 shadow-lg active:scale-[0.98] transition-all"
+
+      {/* CREATE VOICE ROOM MODAL */}
+      {showCreateVoiceModal && (
+        <div className="fixed inset-0 z-50 bg-slate-900/70 backdrop-blur-sm flex items-center justify-center p-4">
+          <form
+            onSubmit={handleCreateVoiceRoom}
+            className="w-full max-w-md bg-[#131832] text-white border border-white/15 rounded-3xl p-5 shadow-2xl space-y-4"
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="text-base font-black">Create Social Voice Room</h3>
+              <button
+                type="button"
+                onClick={() => setShowCreateVoiceModal(false)}
+                className="w-9 h-9 rounded-xl bg-white/10 flex items-center justify-center"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="space-y-3">
+              <div>
+                <label className="text-xs font-bold text-slate-300">Room Title</label>
+                <input
+                  type="text"
+                  required
+                  value={newVoiceTitle}
+                  onChange={(e) => setNewVoiceTitle(e.target.value)}
+                  placeholder="e.g. Late Night Adda & Music"
+                  className="mt-1 w-full min-h-[42px] rounded-xl bg-white/10 border border-white/10 px-3 text-xs text-white"
+                />
+              </div>
+
+              <div>
+                <label className="text-xs font-bold text-slate-300">Topic</label>
+                <input
+                  type="text"
+                  value={newVoiceTopic}
+                  onChange={(e) => setNewVoiceTopic(e.target.value)}
+                  className="mt-1 w-full min-h-[42px] rounded-xl bg-white/10 border border-white/10 px-3 text-xs text-white"
+                />
+              </div>
+
+              <div>
+                <label className="text-xs font-bold text-slate-300">Cover Theme</label>
+                <select
+                  value={newVoiceTheme}
+                  onChange={(e) => setNewVoiceTheme(e.target.value as any)}
+                  className="mt-1 w-full min-h-[42px] rounded-xl bg-slate-900 border border-white/15 px-3 text-xs font-bold text-white"
                 >
-                  <Play className="w-4 h-4 fill-current" />
-                  <span>PLAY NOW</span>
-                </button>
+                  <option value="midnight">Midnight Indigo</option>
+                  <option value="emerald">Emerald Lounge</option>
+                  <option value="crimson">Crimson Stage</option>
+                  <option value="aurora">Aurora Sky</option>
+                  <option value="royal">Royal Violet</option>
+                </select>
+              </div>
+
+              <label className="flex items-center justify-between p-3 rounded-xl bg-white/5 border border-white/10 text-xs font-bold cursor-pointer">
+                <span>Private Voice Room</span>
+                <input
+                  type="checkbox"
+                  checked={newVoicePrivate}
+                  onChange={(e) => setNewVoicePrivate(e.target.checked)}
+                  className="w-4 h-4 accent-teal-400"
+                />
+              </label>
+
+              <div>
+                <label className="text-xs font-bold text-slate-300">Optional Room Password</label>
+                <input
+                  type="password"
+                  value={newVoicePassword}
+                  onChange={(e) => setNewVoicePassword(e.target.value)}
+                  placeholder="Leave empty for public mic room"
+                  className="mt-1 w-full min-h-[42px] rounded-xl bg-white/10 border border-white/10 px-3 text-xs text-white"
+                />
               </div>
             </div>
-          </div>
-        </section>
+
+            <button
+              type="submit"
+              className="w-full min-h-[46px] rounded-2xl bg-teal-500 hover:bg-teal-400 text-slate-950 text-xs font-black"
+            >
+              Launch Voice Room
+            </button>
+          </form>
+        </div>
       )}
+
+      {/* PASSWORD ENTRY MODAL FOR LOCKED ROOMS */}
+      {joinPasswordPrompt && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-4">
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              void handleJoinVoiceRoom({
+                roomId: joinPasswordPrompt.roomId,
+                roomCode: joinPasswordPrompt.roomCode,
+                password: joinPassText,
+              });
+            }}
+            className="w-full max-w-sm bg-white text-slate-900 rounded-3xl p-5 shadow-2xl space-y-4"
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-black flex items-center gap-1.5">
+                <KeyRound className="w-4 h-4 text-amber-500" />
+                <span>Enter Password for {joinPasswordPrompt.title}</span>
+              </h3>
+              <button
+                type="button"
+                onClick={() => setJoinPasswordPrompt(null)}
+                className="w-8 h-8 rounded-lg bg-slate-100 flex items-center justify-center"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <input
+              type="password"
+              autoFocus
+              required
+              value={joinPassText}
+              onChange={(e) => setJoinPassText(e.target.value)}
+              placeholder="Room password..."
+              className="w-full min-h-[44px] rounded-xl bg-slate-100 px-3 text-xs font-bold"
+            />
+            <button
+              type="submit"
+              className="w-full min-h-[44px] rounded-xl bg-teal-600 text-white text-xs font-black"
+            >
+              Unlock & Join
+            </button>
+          </form>
+        </div>
+      )}
+
+      {/* Shared Clickable Player Profile & Friendship / Moderation Modal */}
+      {playerPopupState && (
+        <PlayerProfileModal
+          target={playerPopupState.seed}
+          currentUser={currentUser}
+          roomModeration={playerPopupState.roomModeration}
+          onClose={() => setPlayerPopupState(null)}
+          onRequireAuth={onRequireAuth}
+          onOpenChatWithUser={(uid) => onOpenChatWithUser?.(uid)}
+          onViewFullProfile={onViewUserProfile}
+          onJoinGameRoomId={() => {
+            setPlayerPopupState(null);
+            setCenterTab('games');
+          }}
+          onJoinVoiceRoomId={(rid) => {
+            setPlayerPopupState(null);
+            void handleJoinVoiceRoom({ roomId: rid });
+          }}
+          onRelationshipChanged={() => {
+            void loadOverview();
+          }}
+        />
+      )}
+
+      {/* =================================================================== */}
+      {/* GAME CENTER BOTTOM NAVIGATION BAR                                   */}
+      {/* Games | Voice Rooms | Chats | Explore | Me                          */}
+      {/* =================================================================== */}
+      <nav
+        aria-label="Game Center Navigation"
+        className="fixed bottom-0 left-0 right-0 z-[45] bg-white/95 backdrop-blur-md border-t border-slate-200/90 shadow-[0_-4px_20px_rgba(15,23,42,0.06)]"
+      >
+        <div className="max-w-3xl mx-auto grid grid-cols-5 h-16 items-center px-1">
+          {(
+            [
+              { id: 'games', label: 'Games', icon: Gamepad2 },
+              { id: 'voice', label: 'Voice Rooms', icon: Mic },
+              { id: 'chats', label: 'Chats', icon: MessageCircle, badge: unreadMessagesCount },
+              { id: 'explore', label: 'Explore', icon: Compass },
+              { id: 'me', label: 'Me', icon: User },
+            ] as Array<{
+              id: CenterTab;
+              label: string;
+              icon: React.ComponentType<{ className?: string }>;
+              badge?: number;
+            }>
+          ).map((item) => {
+            const Icon = item.icon;
+            const active = centerTab === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                data-testid={`gc-nav-${item.id}`}
+                onClick={() => {
+                  setCenterTab(item.id);
+                }}
+                className={`relative min-h-[44px] flex flex-col items-center justify-center gap-0.5 rounded-2xl transition-colors ${
+                  active ? 'text-teal-600' : 'text-slate-500 hover:text-slate-800'
+                }`}
+              >
+                <div className="relative">
+                  <Icon className="w-5 h-5" />
+                  {typeof item.badge === 'number' && item.badge > 0 && (
+                    <span className="absolute -top-1.5 -right-2.5 min-w-[16px] h-4 px-1 rounded-full bg-rose-600 text-white text-[9px] font-black flex items-center justify-center">
+                      {item.badge > 99 ? '99+' : item.badge}
+                    </span>
+                  )}
+                </div>
+                <span className="text-[10px] font-extrabold tracking-tight">{item.label}</span>
+              </button>
+            );
+          })}
+        </div>
+      </nav>
     </div>
   );
 };

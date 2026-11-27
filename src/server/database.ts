@@ -23,11 +23,25 @@ export async function initDatabase(): Promise<DatabaseBackend> {
       if (!isPostgresConfigured()) {
         throw new Error('DB_DRIVER=postgres is set, but DATABASE_URL is missing or invalid.');
       }
-      const pgDb = new MotherlandPostgresDb();
-      await pgDb.init();
-      activeBackend = pgDb;
-      console.log('[MOTHERLAND DB] Initialized PostgreSQL persistent backend (Supabase Session Pooler).');
-      return pgDb;
+      const maxAttempts = 3;
+      let lastError: unknown = null;
+      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        try {
+          const pgDb = new MotherlandPostgresDb();
+          await pgDb.init();
+          activeBackend = pgDb;
+          console.log('[MOTHERLAND DB] Initialized PostgreSQL persistent backend (Supabase Session Pooler).');
+          return pgDb;
+        } catch (err) {
+          lastError = err;
+          if (attempt < maxAttempts) {
+            const delayMs = attempt * 1200;
+            console.warn(`[MOTHERLAND DB] Postgres init attempt ${attempt}/${maxAttempts} failed; retrying in ${delayMs}ms...`);
+            await new Promise((r) => setTimeout(r, delayMs));
+          }
+        }
+      }
+      throw lastError;
     }
 
     const jsonDb = new MotherlandJsonAdapter();

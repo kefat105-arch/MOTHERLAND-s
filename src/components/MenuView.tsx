@@ -42,6 +42,7 @@ import { PWAInstallButton } from './PWAInstallButton';
 import { WaveLogo } from './wave/WaveLogo';
 import { MotherlandLiveIcon } from './live/MotherlandLiveIcon';
 import { HelperBdDownloader } from './HelperBdDownloader';
+import { FirebaseConsoleCard } from './FirebaseConsoleCard';
 import {
   SUPPORTED_TRANSLATION_LANGUAGES,
   setTranslationPrefs,
@@ -70,6 +71,8 @@ interface MenuViewProps {
   onUserUpdated?: (user: UserProfile) => void;
   onPlayOfflineVideo?: (video: LongVideo) => void;
   onPlayOfflineShort?: (short: ShortVideo, list: ShortVideo[]) => void;
+  posts?: Post[];
+  onAuthSuccess?: (user: UserProfile) => void;
   onOpenAuth: () => void;
   onLogout: () => void;
 }
@@ -113,6 +116,8 @@ export const MenuView: React.FC<MenuViewProps> = ({
   onUserUpdated,
   onPlayOfflineVideo,
   onPlayOfflineShort,
+  posts = [],
+  onAuthSuccess,
   onOpenAuth,
   onLogout,
 }) => {
@@ -684,6 +689,13 @@ export const MenuView: React.FC<MenuViewProps> = ({
         )}
       </div>
 
+      {/* 3b. Firebase Console & Cloud Firestore Sync Card (Alongside PostgreSQL) */}
+      <FirebaseConsoleCard
+        currentUser={currentUser}
+        posts={posts}
+        onAuthSuccess={onAuthSuccess}
+      />
+
       {/* 4. Quick Shortcuts Grid */}
       <div className="grid grid-cols-2 gap-2.5">
         <button
@@ -702,9 +714,9 @@ export const MenuView: React.FC<MenuViewProps> = ({
           className="ml-glass rounded-2xl p-3.5 text-left hover:border-[var(--accent-primary-border)] transition-all min-h-[78px]"
         >
           <Users className="w-5 h-5 text-[var(--accent-primary)] mb-2" />
-          <p className="text-xs font-bold text-[var(--text-primary)]">Friends</p>
+          <p className="text-xs font-bold text-[var(--text-primary)]">Friends &amp; Requests</p>
           <p className="text-[10px] text-[var(--text-secondary)]">
-            {currentUser ? `${currentUser.friendsCount} connections` : 'Sign in to connect'}
+            {currentUser ? `${currentUser.friendsCount} friends · Inside Messenger` : 'Sign in to connect'}
           </p>
         </button>
 
@@ -728,9 +740,9 @@ export const MenuView: React.FC<MenuViewProps> = ({
           <div className="mb-2">
             <WaveLogo size={22} />
           </div>
-          <p className="text-xs font-bold text-[var(--text-primary)]">MOTHERLAND WAVE</p>
+          <p className="text-xs font-bold text-[var(--text-primary)]">MOTHERLAND Messenger</p>
           <p className="text-[10px] text-[var(--text-secondary)]">
-            {currentUser ? (unreadMessages > 0 ? `${unreadMessages} unread` : 'Chats, Voice & Video Calls') : 'Sign in required'}
+            {currentUser ? (unreadMessages > 0 ? `${unreadMessages} unread` : 'Chats, Friends & Calls') : 'Sign in required'}
           </p>
         </button>
 

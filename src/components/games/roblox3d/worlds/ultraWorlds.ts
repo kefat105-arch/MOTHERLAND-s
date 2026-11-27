@@ -291,7 +291,7 @@ export function createSkyCitadelWorld(
 
       _fwd.set(Math.sin(yaw), 0, Math.cos(yaw)).normalize();
       _rgt.set(-Math.cos(yaw), 0, Math.sin(yaw)).normalize();
-      const spd = input.sprint ? 11.4 : 7.6;
+      const spd = input.sprint ? 16.4 : 12.8;
       vx = THREE.MathUtils.damp(vx, (_fwd.x * -input.moveZ + _rgt.x * input.moveX) * spd, 10, dt);
       vz = THREE.MathUtils.damp(vz, (_fwd.z * -input.moveZ + _rgt.z * input.moveX) * spd, 10, dt);
 
@@ -595,7 +595,7 @@ export function createCyberVelocityWorld(
 
       _fwd.set(Math.sin(yaw), 0, Math.cos(yaw)).normalize();
       _rgt.set(-Math.cos(yaw), 0, Math.sin(yaw)).normalize();
-      const baseSpeed = inCar ? (input.sprint ? 26 : 19) : input.sprint ? 11 : 7.4;
+      const baseSpeed = inCar ? (input.sprint ? 28 : 21) : input.sprint ? 16.2 : 12.6;
       const tVx = (_fwd.x * -input.moveZ + _rgt.x * input.moveX) * baseSpeed;
       const tVz = (_fwd.z * -input.moveZ + _rgt.z * input.moveX) * baseSpeed;
       vx = THREE.MathUtils.damp(vx, tVx, inCar ? 4.5 : 10, dt);
@@ -832,7 +832,7 @@ export function createVolcanoTempleWorld(
 
       _fwd.set(Math.sin(yaw), 0, Math.cos(yaw)).normalize();
       _rgt.set(-Math.cos(yaw), 0, Math.sin(yaw)).normalize();
-      const spd = input.sprint ? 11.2 : 7.5;
+      const spd = input.sprint ? 16.2 : 12.8;
       vx = THREE.MathUtils.damp(vx, (_fwd.x * -input.moveZ + _rgt.x * input.moveX) * spd, 10, dt);
       vz = THREE.MathUtils.damp(vz, (_fwd.z * -input.moveZ + _rgt.z * input.moveX) * spd, 10, dt);
 
@@ -1132,7 +1132,7 @@ export function createOceanOdysseyWorld(
 
       _fwd.set(Math.sin(yaw), 0, Math.cos(yaw)).normalize();
       _rgt.set(-Math.cos(yaw), 0, Math.sin(yaw)).normalize();
-      const spd = inBoat ? (input.sprint ? 23 : 16) : input.sprint ? 10.6 : 7.2;
+      const spd = inBoat ? (input.sprint ? 25 : 18) : input.sprint ? 15.8 : 12.4;
       vx = THREE.MathUtils.damp(vx, (_fwd.x * -input.moveZ + _rgt.x * input.moveX) * spd, inBoat ? 4.5 : 10, dt);
       vz = THREE.MathUtils.damp(vz, (_fwd.z * -input.moveZ + _rgt.z * input.moveX) * spd, inBoat ? 4.5 : 10, dt);
 

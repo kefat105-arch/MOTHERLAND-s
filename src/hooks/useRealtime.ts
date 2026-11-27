@@ -28,7 +28,23 @@ export interface RealtimeEvent {
     | 'world:action'
     | 'world:voice_state'
     | 'world:voice_signal'
-    | 'world:error';
+    | 'world:error'
+    | 'gamehub:state'
+    | 'gamehub:chat'
+    | 'gamehub:left'
+    | 'gamehub:error'
+    | 'gamehub:invite'
+    | 'gamehub:draw_stroke'
+    | 'gamehub:draw_clear'
+    | 'gamehub:draw_sync'
+    | 'gamehub:reaction'
+    | 'gamehub:webrtc_signal'
+    | 'voice:state'
+    | 'voice:chat'
+    | 'voice:left'
+    | 'voice:error'
+    | 'voice:invite'
+    | 'voice:webrtc_signal';
   [key: string]: any;
 }
 

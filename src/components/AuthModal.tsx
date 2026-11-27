@@ -23,6 +23,7 @@ import {
 import { api } from '../api';
 import { useBackHandler } from '../hooks/useBackNavigation';
 import { MotherlandLogo } from './layout/MotherlandLogo';
+import { useFirebase } from '../contexts/FirebaseContext';
 import type { UserProfile, RegisterPayload } from '../types';
 
 interface AuthModalProps {
@@ -69,6 +70,8 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   const [showLoginPassword, setShowLoginPassword] = useState(false);
   const [loginError, setLoginError] = useState('');
   const [isLoggingIn, setIsLoggingIn] = useState(false);
+  const { signInWithFirebaseGoogle } = useFirebase();
+  const [isFirebaseLoading, setIsFirebaseLoading] = useState(false);
 
   React.useEffect(() => {
     if (isOpen && expiredSessionHint?.username) {
@@ -156,6 +159,20 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       setLoginError(err.message || 'Failed to authenticate');
     } finally {
       setIsLoggingIn(false);
+    }
+  };
+
+  const handleFirebaseGoogleSignIn = async () => {
+    setLoginError('');
+    setIsFirebaseLoading(true);
+    try {
+      const user = await signInWithFirebaseGoogle();
+      onAuthSuccess(user);
+      onClose();
+    } catch (err: any) {
+      setLoginError(err?.message || 'Google (Firebase) sign-in failed');
+    } finally {
+      setIsFirebaseLoading(false);
     }
   };
 
@@ -436,11 +453,32 @@ export const AuthModal: React.FC<AuthModalProps> = ({
 
             <button
               type="submit"
-              disabled={isLoggingIn}
+              disabled={isLoggingIn || isFirebaseLoading}
               className="w-full min-h-[44px] py-3 bg-[var(--accent-primary)] hover:bg-[var(--accent-primary-hover)] text-[var(--accent-primary-contrast)] font-bold rounded-xl text-sm transition-all shadow-md flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
             >
               {isLoggingIn ? 'Authenticating...' : 'Sign In to MOTHERLAND'}
               <ArrowRight className="w-4 h-4" />
+            </button>
+
+            <div className="relative flex items-center py-1">
+              <div className="flex-grow border-t border-[var(--border-subtle)]" />
+              <span className="px-2.5 text-[10px] uppercase tracking-wider text-[var(--text-muted)]">
+                or Firebase Console
+              </span>
+              <div className="flex-grow border-t border-[var(--border-subtle)]" />
+            </div>
+
+            <button
+              type="button"
+              onClick={handleFirebaseGoogleSignIn}
+              disabled={isLoggingIn || isFirebaseLoading}
+              data-testid="firebase-google-signin-btn"
+              className="w-full min-h-[44px] py-2.5 px-4 bg-[var(--bg-surface-alt)] hover:border-amber-500/45 border border-[var(--border-subtle)] text-[var(--text-primary)] font-bold rounded-xl text-xs transition-all flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
+            >
+              <Globe className="w-4 h-4 text-amber-400" />
+              <span>
+                {isFirebaseLoading ? 'Connecting Google (Firebase)...' : 'Continue with Google (Firebase)'}
+              </span>
             </button>
 
             {/* Saved sessions previously authenticated on this device */}

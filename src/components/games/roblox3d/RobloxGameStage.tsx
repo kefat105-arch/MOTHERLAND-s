@@ -1,7 +1,9 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import * as THREE from 'three';
 import {
+  ArrowUp,
   ChevronRight,
+  Clock,
   Eye,
   Heart,
   Layers,
@@ -9,11 +11,14 @@ import {
   MessageSquare,
   Mic,
   MicOff,
+  Radar,
+  RefreshCw,
   RotateCcw,
   Send,
   Settings,
   Smile,
   Trophy,
+  User,
   UserCog,
   Users,
   Volume2,
@@ -42,6 +47,12 @@ import {
   type RobloxCharacterRig,
 } from './robloxCharacter';
 import { createRobloxRendererBundle } from './robloxRenderer';
+import type { HospitalPropKind } from '../../../shared/hospitalPropHuntLayout';
+import {
+  buildHospitalPropMesh,
+  createHospitalMaterialSet,
+  type HospitalMaterialSet,
+} from './worlds/hospitalPropsFactory';
 import {
   SQUID_STAGES,
   type CustomGameDefinition,
@@ -81,6 +92,8 @@ interface RemoteAvatarEntry {
   actionActive: boolean;
   inCar: boolean;
   speaking: boolean;
+  morphKind?: HospitalPropKind | null;
+  morphGroup?: THREE.Group | null;
 }
 
 interface WorldChatEntry {
@@ -199,9 +212,11 @@ export const RobloxGameStage: React.FC<RobloxGameStageProps> = ({
   const [showAvatarModal, setShowAvatarModal] = useState(false);
   const [contextLost, setContextLost] = useState(false);
 
-  // Unified Roblox CoreGui States: Core Menu, In-Game Messages, Voice Chat, Emotes
+  // Unified Roblox CoreGui States: Core Menu, Leaderboard, Chat, Voice, Camera Sensitivity, Emotes
   const [coreMenuOpen, setCoreMenuOpen] = useState(false);
   const [coreMenuTab, setCoreMenuTab] = useState<'players' | 'settings'>('players');
+  const [leaderboardOpen, setLeaderboardOpen] = useState(false);
+  const [cameraSens, setCameraSens] = useState(1.0);
   const [chatOpen, setChatOpen] = useState(false);
   const [chatInput, setChatInput] = useState('');
   const [chatMessages, setChatMessages] = useState<WorldChatEntry[]>([]);
@@ -427,19 +442,23 @@ export const RobloxGameStage: React.FC<RobloxGameStageProps> = ({
       }
       const selfId = selfUserIdRef.current;
 
+      const roster = state.players || [];
+      const selfSnap = roster.find((p) => p.userId === selfId);
+
       serverCtxRef.current = {
         phase: state.phase,
         phaseTimer: state.phaseTimer,
         phaseData: state.phaseData || {},
         playerCount: state.playerCount,
         selfUserId: selfId,
+        selfScore: selfSnap?.score ?? 0,
       };
-
-      const roster = state.players || [];
+      const hospState = state.worldId === 'horror_hospital' ? state.phaseData?.hospital : null;
+      const totalParticipants = hospState ? Number(hospState.totalParticipants || 8) : (state.playerCount || Math.max(1, roster.length));
       setServerHud({
         serverNumber: state.serverNumber || 1,
-        playerCount: state.playerCount || Math.max(1, roster.length),
-        maxPlayers: state.maxPlayers || 25,
+        playerCount: totalParticipants,
+        maxPlayers: state.maxPlayers || (state.worldId === 'horror_hospital' ? 8 : 25),
         players: roster,
       });
 
@@ -772,6 +791,10 @@ export const RobloxGameStage: React.FC<RobloxGameStageProps> = ({
         camCtrl.stepZoom(-1.8);
       } else if (code === 'Minus' || code === 'NumpadSubtract') {
         camCtrl.stepZoom(1.8);
+      } else if (code === 'Digit0') {
+        world.selectHospitalProp?.(null);
+      } else if (code === 'KeyR') {
+        world.cycleNextHospitalProp?.();
       } else if (code === 'Escape') {
         setCoreMenuOpen((prev) => !prev);
       }
@@ -826,7 +849,7 @@ export const RobloxGameStage: React.FC<RobloxGameStageProps> = ({
         jumpPressed: jumpQueuedRef.current,
         actionPressed: actionQueuedRef.current,
         secondaryPressed: secondaryQueuedRef.current,
-        sprint: keys.has('ShiftLeft') || keys.has('ShiftRight') || mag > 0.88,
+        sprint: keys.has('ShiftLeft') || keys.has('ShiftRight') || mag > 0.72,
       };
       jumpQueuedRef.current = false;
       actionQueuedRef.current = false;
@@ -851,12 +874,18 @@ export const RobloxGameStage: React.FC<RobloxGameStageProps> = ({
       }
 
       world.getPlayerPosition(_playerPos);
+      const hospCeilY =
+        worldId === 'horror_hospital'
+          ? Math.floor((_playerPos.y + 0.5) / 7.2) * 7.2 + 6.3
+          : undefined;
       const isFpNow = camCtrl.updateCamera(
         bundle.camera,
         _playerPos,
         2.5,
         world.groundHeightAt,
-        dt
+        dt,
+        undefined,
+        hospCeilY
       );
 
       // Sync outbound local movement to 25-player room (~13Hz when active, ~1Hz heartbeat)
@@ -898,13 +927,34 @@ export const RobloxGameStage: React.FC<RobloxGameStageProps> = ({
         });
       }
 
-      // Sync Remote 25-Player Avatars inside Three.js scene
+      // Sync Remote Multiplayer Avatars inside Three.js scene
+      const remotePropMats: HospitalMaterialSet | null =
+        worldId === 'horror_hospital'
+          ? ((bundle.scene.userData.__hospRemoteMats as HospitalMaterialSet | undefined) ??
+            (() => {
+              const created = createHospitalMaterialSet(bundle.maxAnisotropy);
+              bundle.scene.userData.__hospRemoteMats = created;
+              return created;
+            })())
+          : null;
+
+      const hospCtx = serverCtxRef.current?.phaseData?.hospital as
+        | {
+            morphedProps?: Record<string, HospitalPropKind | null>;
+            caughtIds?: Record<string, boolean>;
+          }
+        | undefined;
+
       const liveTargets = remoteTargetsRef.current;
       for (const [uid, entry] of remoteMap.entries()) {
         if (!liveTargets.has(uid)) {
           if (entry.rig) {
             bundle.scene.remove(entry.rig.root);
             disposeThreeObject(entry.rig.root);
+          }
+          if (entry.morphGroup) {
+            bundle.scene.remove(entry.morphGroup);
+            disposeThreeObject(entry.morphGroup);
           }
           remoteMap.delete(uid);
         }
@@ -977,12 +1027,36 @@ export const RobloxGameStage: React.FC<RobloxGameStageProps> = ({
           entry.speaking = Boolean(snap.speaking);
         }
 
-        if (entry.rig) {
-          const blend = 1 - Math.exp(-12 * dt);
-          entry.curX += (entry.targetX - entry.curX) * blend;
-          entry.curY += (entry.targetY - entry.curY) * blend;
-          entry.curZ += (entry.targetZ - entry.curZ) * blend;
-          entry.curYaw = smoothRotateYaw(entry.curYaw, entry.targetYaw, dt, 14);
+        const blend = 1 - Math.exp(-12 * dt);
+        entry.curX += (entry.targetX - entry.curX) * blend;
+        entry.curY += (entry.targetY - entry.curY) * blend;
+        entry.curZ += (entry.targetZ - entry.curZ) * blend;
+        entry.curYaw = smoothRotateYaw(entry.curYaw, entry.targetYaw, dt, 14);
+
+        const remoteCaught = Boolean(hospCtx?.caughtIds?.[uid]);
+        const remoteMorph: HospitalPropKind | null =
+          !remoteCaught && hospCtx?.morphedProps ? (hospCtx.morphedProps[uid] ?? null) : null;
+
+        if (remoteCaught) {
+          if (entry.rig) entry.rig.root.visible = false;
+          if (entry.morphGroup) entry.morphGroup.visible = false;
+        } else if (remoteMorph && remotePropMats) {
+          if (entry.rig) entry.rig.root.visible = false;
+          if (entry.morphKind !== remoteMorph || !entry.morphGroup) {
+            if (entry.morphGroup) {
+              bundle.scene.remove(entry.morphGroup);
+              disposeThreeObject(entry.morphGroup);
+            }
+            entry.morphGroup = buildHospitalPropMesh(remoteMorph, remotePropMats, !bundle.isSoftwareGl);
+            bundle.scene.add(entry.morphGroup);
+            entry.morphKind = remoteMorph;
+          }
+          entry.morphGroup.visible = true;
+          entry.morphGroup.position.set(entry.curX, entry.curY, entry.curZ);
+          entry.morphGroup.rotation.y = entry.curYaw;
+        } else if (entry.rig) {
+          if (entry.morphGroup) entry.morphGroup.visible = false;
+          entry.rig.root.visible = true;
           entry.rig.root.position.set(entry.curX, entry.curY, entry.curZ);
           entry.rig.root.rotation.y = entry.curYaw;
           entry.rig.setCarMode(entry.inCar);
@@ -1024,8 +1098,16 @@ export const RobloxGameStage: React.FC<RobloxGameStageProps> = ({
           bundle.scene.remove(entry.rig.root);
           disposeThreeObject(entry.rig.root);
         }
+        if (entry.morphGroup) {
+          bundle.scene.remove(entry.morphGroup);
+          disposeThreeObject(entry.morphGroup);
+        }
       }
       remoteMap.clear();
+      if (bundle.scene.userData.__hospRemoteMats) {
+        (bundle.scene.userData.__hospRemoteMats as HospitalMaterialSet).dispose();
+        delete bundle.scene.userData.__hospRemoteMats;
+      }
 
       world.dispose();
       bundle.dispose();
@@ -1128,85 +1210,83 @@ export const RobloxGameStage: React.FC<RobloxGameStageProps> = ({
         </div>
       )}
 
-      {/* UNIFIED ROBLOX CORE TOPBAR (Same across ALL games!) */}
-      <header className="pointer-events-none fixed top-0 inset-x-0 z-20 p-2.5 flex flex-col gap-2">
+      {/* ROBLOX COREGUI TOPBAR */}
+      <header className="pointer-events-none fixed top-0 inset-x-0 z-20 p-2.5 sm:p-3 flex flex-col gap-2">
         <div className="flex items-start justify-between gap-2">
-          {/* TOP-LEFT COREGui STRIP: Tilted Roblox Menu + Chat/Messages + Voice Mic + Stage */}
+          {/* TOP-LEFT ROBLOX COREGUI PILL BAR */}
           <div className="pointer-events-auto flex flex-col gap-2 min-w-0">
             <div className="flex items-center gap-1.5">
-              {/* 1. Authentic Tilted Square Roblox Core Menu Button */}
-              <button
-                type="button"
-                data-testid="roblox-core-menu-btn"
-                onClick={() => {
-                  robloxAudio.unlock();
-                  robloxAudio.playClick();
-                  setCoreMenuOpen((o) => !o);
-                }}
-                className="w-10 h-10 rounded-xl bg-[#111722]/90 border border-white/20 hover:border-white/45 flex items-center justify-center shadow-lg transition-all active:scale-95"
-                title="Roblox Core Menu (Esc)"
-                aria-label="Open Game Menu"
-              >
-                <div className="w-4 h-4 rounded-[3px] border-[3px] border-white rotate-[-14deg] flex items-center justify-center">
-                  <div className="w-1 h-1 bg-[#111722]" />
-                </div>
-              </button>
+              {/* Classic Roblox Core Pill Cluster */}
+              <div className="h-10 px-1 rounded-full bg-[#12141a]/90 border border-white/15 flex items-center gap-1 shadow-xl">
+                {/* 1. Authentic Tilted Square Roblox Menu Button */}
+                <button
+                  type="button"
+                  data-testid="roblox-core-menu-btn"
+                  onClick={() => {
+                    robloxAudio.unlock();
+                    robloxAudio.playClick();
+                    setCoreMenuOpen((o) => !o);
+                  }}
+                  className="w-8 h-8 rounded-full hover:bg-white/15 flex items-center justify-center transition-colors active:scale-95"
+                  title="Roblox Core Menu (Esc)"
+                  aria-label="Open Game Menu"
+                >
+                  <div className="w-4 h-4 rounded-[3px] border-[2.5px] border-white rotate-[-14deg] flex items-center justify-center">
+                    <div className="w-1 h-1 bg-[#12141a]" />
+                  </div>
+                </button>
 
-              {/* 2. In-Game Messages / Chat Toggle */}
-              <button
-                type="button"
-                data-testid="roblox-chat-toggle-btn"
-                onClick={() => {
-                  robloxAudio.unlock();
-                  robloxAudio.playClick();
-                  setChatOpen((o) => {
-                    if (!o) setUnreadChatCount(0);
-                    return !o;
-                  });
-                }}
-                className={`relative w-10 h-10 rounded-xl border flex items-center justify-center shadow-lg transition-all ${
-                  chatOpen
-                    ? 'bg-sky-600/95 border-sky-300 text-white'
-                    : 'bg-[#111722]/90 border-white/15 hover:border-white/35 text-slate-100'
-                }`}
-                title="মেসেজ / Room Chat"
-                aria-label="In-Game Chat"
-              >
-                <MessageSquare className="w-4 h-4" />
-                {unreadChatCount > 0 && !chatOpen && (
-                  <span className="absolute -top-1 -right-1 min-w-[16px] h-4 px-1 rounded-full bg-rose-500 text-[9px] font-black text-white flex items-center justify-center">
-                    {unreadChatCount > 9 ? '9+' : unreadChatCount}
-                  </span>
-                )}
-              </button>
+                {/* 2. Chat Bubble Toggle */}
+                <button
+                  type="button"
+                  data-testid="roblox-chat-toggle-btn"
+                  onClick={() => {
+                    robloxAudio.unlock();
+                    robloxAudio.playClick();
+                    setChatOpen((o) => {
+                      if (!o) setUnreadChatCount(0);
+                      return !o;
+                    });
+                  }}
+                  className={`relative w-8 h-8 rounded-full flex items-center justify-center transition-colors ${
+                    chatOpen
+                      ? 'bg-white text-[#12141a]'
+                      : 'hover:bg-white/15 text-slate-100'
+                  }`}
+                  title="মেসেজ / Chat"
+                  aria-label="In-Game Chat"
+                >
+                  <MessageSquare className="w-4 h-4" />
+                  {unreadChatCount > 0 && !chatOpen && (
+                    <span className="absolute -top-0.5 -right-0.5 min-w-[15px] h-[15px] px-1 rounded-full bg-rose-500 text-[9px] font-black text-white flex items-center justify-center tabular-nums">
+                      {unreadChatCount > 9 ? '9+' : unreadChatCount}
+                    </span>
+                  )}
+                </button>
 
-              {/* 3. Voice Talk Section (WebRTC Room Voice Mic) */}
-              <button
-                type="button"
-                data-testid="roblox-voice-toggle-btn"
-                onClick={toggleVoiceChat}
-                className={`h-10 px-2.5 rounded-xl border flex items-center gap-1.5 shadow-lg transition-all text-[11px] font-black ${
-                  voiceActive
-                    ? 'bg-emerald-600/95 border-emerald-300 text-white'
-                    : 'bg-[#111722]/90 border-white/15 hover:border-white/35 text-slate-100'
-                }`}
-                title="কথা বলা সেকশন (Voice Chat)"
-                aria-label="Toggle Voice Microphone"
-              >
-                {voiceActive ? <Mic className="w-4 h-4 animate-pulse" /> : <MicOff className="w-4 h-4 text-slate-300" />}
-                <span className="hidden sm:inline">{voiceActive ? 'কথা চালু' : 'ভয়েস'}</span>
-              </button>
+                {/* 3. Spatial Voice Mic Toggle */}
+                <button
+                  type="button"
+                  data-testid="roblox-voice-toggle-btn"
+                  onClick={toggleVoiceChat}
+                  className={`h-8 px-2.5 rounded-full flex items-center gap-1.5 transition-colors text-[11px] font-bold ${
+                    voiceActive
+                      ? 'bg-[#00b06f] text-white'
+                      : 'hover:bg-white/15 text-slate-200'
+                  }`}
+                  title="কথা বলা (Voice Chat)"
+                  aria-label="Toggle Voice Microphone"
+                >
+                  {voiceActive ? <Mic className="w-3.5 h-3.5" /> : <MicOff className="w-3.5 h-3.5 text-slate-300" />}
+                  <span className="hidden sm:inline">{voiceActive ? 'On' : 'Mic'}</span>
+                </button>
+              </div>
 
-              {/* Current World Stage / Progress Pill */}
-              {hud.stageLabel && (
-                <div className="hidden md:flex px-3 h-10 rounded-xl bg-[#111722]/85 border border-white/12 items-center gap-2 max-w-[240px]">
-                  <span className="text-[11px] font-bold text-slate-100 truncate">{hud.stageLabel}</span>
-                </div>
-              )}
+              {/* Clean minimal top-left: no stage text pill cluttering the viewport */}
             </div>
 
             {voiceError && (
-              <div className="px-2.5 py-1 rounded-lg bg-rose-950/90 border border-rose-500/40 text-[10px] font-bold text-rose-200 max-w-xs">
+              <div className="px-3 py-1 rounded-lg bg-rose-950/95 border border-rose-500/40 text-[10px] font-bold text-rose-200 max-w-xs">
                 {voiceError}
               </div>
             )}
@@ -1217,7 +1297,7 @@ export const RobloxGameStage: React.FC<RobloxGameStageProps> = ({
                 {recentToastChat.map((m) => (
                   <div
                     key={m.id}
-                    className="px-2.5 py-1 rounded-lg bg-black/55 backdrop-blur-sm text-[11px] text-slate-100 truncate"
+                    className="px-2.5 py-1 rounded-lg bg-[#12141a]/80 text-[11px] text-slate-100 truncate"
                   >
                     <span className="font-black text-amber-300">{m.displayName}: </span>
                     <span>{m.text}</span>
@@ -1226,14 +1306,14 @@ export const RobloxGameStage: React.FC<RobloxGameStageProps> = ({
               </div>
             )}
 
-            {/* Roblox-Style Corner Chat Drawer (Transparent Glass) */}
+            {/* Roblox-Style Corner Chat Window */}
             {chatOpen && (
               <div
                 data-testid="roblox-chat-drawer"
-                className="w-[270px] sm:w-[320px] rounded-2xl bg-[#0d131f]/88 backdrop-blur-md border border-white/15 shadow-2xl overflow-hidden flex flex-col"
+                className="w-[270px] sm:w-[320px] rounded-xl bg-[#12141a]/92 border border-white/15 shadow-2xl overflow-hidden flex flex-col"
               >
-                <div className="px-3 py-2 border-b border-white/10 flex items-center justify-between text-[11px] font-black text-slate-200">
-                  <span>সার্ভার #{serverHud.serverNumber} মেসেজ ({serverHud.playerCount}/25)</span>
+                <div className="px-3 py-2 border-b border-white/10 flex items-center justify-between text-[11px] font-bold text-slate-200 tabular-nums">
+                  <span>Server #{serverHud.serverNumber} · Chat ({serverHud.playerCount}/{serverHud.maxPlayers})</span>
                   <button
                     type="button"
                     onClick={() => setChatOpen(false)}
@@ -1255,7 +1335,7 @@ export const RobloxGameStage: React.FC<RobloxGameStageProps> = ({
                   ) : (
                     chatMessages.map((m) => (
                       <div key={m.id} className="leading-snug break-words">
-                        <span className="font-black text-sky-300">{m.displayName}: </span>
+                        <span className="font-bold text-sky-300">{m.displayName}: </span>
                         <span className="text-slate-100">{m.text}</span>
                       </div>
                     ))
@@ -1269,11 +1349,11 @@ export const RobloxGameStage: React.FC<RobloxGameStageProps> = ({
                     onChange={(e) => setChatInput(e.target.value)}
                     placeholder="মেসেজ লিখুন..."
                     maxLength={140}
-                    className="flex-1 bg-white/10 rounded-lg px-2.5 py-1.5 text-xs text-white placeholder-slate-400 focus:outline-none focus:ring-1 focus:ring-sky-400"
+                    className="flex-1 bg-white/10 rounded-lg px-2.5 py-1.5 text-xs text-white placeholder-slate-400 focus:outline-none focus:ring-1 focus:ring-white/40"
                   />
                   <button
                     type="submit"
-                    className="w-8 h-8 rounded-lg bg-sky-600 hover:bg-sky-500 text-white flex items-center justify-center shrink-0"
+                    className="w-8 h-8 rounded-lg bg-[#00b06f] hover:bg-[#00c47c] text-white flex items-center justify-center shrink-0"
                     aria-label="Send Message"
                   >
                     <Send className="w-3.5 h-3.5" />
@@ -1283,113 +1363,213 @@ export const RobloxGameStage: React.FC<RobloxGameStageProps> = ({
             )}
           </div>
 
-          {/* TOP-RIGHT COREGui STRIP: Server Players Pill + Score + 1P/3P + Emotes */}
-          <div className="pointer-events-auto flex items-center gap-1.5 shrink-0">
-            {hud.maxLives > 1 && (
-              <div className="hidden sm:flex items-center gap-1 px-2.5 h-10 rounded-xl bg-[#111722]/88 border border-white/15">
-                <Heart className="w-3.5 h-3.5 text-rose-400 fill-rose-400" />
-                <span className="text-[11px] font-black tabular-nums">{hud.lives}</span>
+          {/* TOP-RIGHT MINIMAL NUMERIC HUD & LEADERBOARD */}
+          <div className="pointer-events-auto flex flex-col items-end gap-1.5 shrink-0">
+            <div className="flex items-center gap-1.5">
+              {hud.hospitalHud ? (
+                <>
+                  {hud.hospitalHud.role === 'hider' && (
+                    <div className="flex items-center gap-0.5 px-2.5 h-8 rounded-full bg-[#12141a]/88 border border-white/15 tabular-nums">
+                      {Array.from({ length: hud.hospitalHud.maxLives }).map((_, i) => (
+                        <Heart
+                          key={i}
+                          className={`w-3.5 h-3.5 ${
+                            i < hud.hospitalHud!.lives
+                              ? 'text-rose-400 fill-rose-400'
+                              : 'text-slate-600'
+                          }`}
+                        />
+                      ))}
+                    </div>
+                  )}
+
+                  {hud.timerSec !== null && (
+                    <div className="px-2.5 h-8 rounded-full bg-[#12141a]/88 border border-white/15 flex items-center gap-1 tabular-nums">
+                      <Clock className="w-3 h-3 text-sky-300" />
+                      <span className="text-[11px] font-black text-white">{hud.timerSec}s</span>
+                    </div>
+                  )}
+
+                  <button
+                    type="button"
+                    data-testid="roblox-server-players-btn"
+                    onClick={() => setLeaderboardOpen((o) => !o)}
+                    className={`h-8 px-2.5 rounded-full border flex items-center gap-1 text-[11px] font-black tabular-nums transition-colors ${
+                      leaderboardOpen
+                        ? 'bg-white text-[#12141a] border-white'
+                        : 'bg-[#12141a]/88 border-white/15 hover:border-white/35 text-slate-100'
+                    }`}
+                    title="Players"
+                  >
+                    <Users className="w-3 h-3" />
+                    <span>
+                      {hud.hospitalHud.matchPhase === 'seeking'
+                        ? `${hud.hospitalHud.aliveHiders}/${hud.hospitalHud.totalHiders}`
+                        : `${serverHud.playerCount}/${serverHud.maxPlayers}`}
+                    </span>
+                  </button>
+                </>
+              ) : (
+                <>
+                  {hud.maxLives > 1 && (
+                    <div className="hidden sm:flex items-center gap-1 px-2.5 h-8 rounded-full bg-[#12141a]/88 border border-white/15 tabular-nums">
+                      <Heart className="w-3.5 h-3.5 text-rose-400 fill-rose-400" />
+                      <span className="text-[11px] font-black">{hud.lives}</span>
+                    </div>
+                  )}
+
+                  {hud.timerSec !== null && (
+                    <div className="px-2.5 h-8 rounded-full bg-[#12141a]/88 border border-white/15 flex items-center gap-1 tabular-nums">
+                      <Clock className="w-3 h-3 text-sky-300" />
+                      <span className="text-[11px] font-black text-white">{hud.timerSec}s</span>
+                    </div>
+                  )}
+
+                  <div className="px-2.5 h-8 rounded-full bg-[#12141a]/88 border border-white/15 flex items-center gap-1 tabular-nums">
+                    <Trophy className="w-3 h-3 text-amber-400" />
+                    <span className="text-[11px] font-black">{hud.score}</span>
+                  </div>
+
+                  <button
+                    type="button"
+                    data-testid="roblox-server-players-btn"
+                    onClick={() => setLeaderboardOpen((o) => !o)}
+                    className={`h-8 px-2.5 rounded-full border flex items-center gap-1 text-[11px] font-bold tabular-nums transition-colors ${
+                      leaderboardOpen
+                        ? 'bg-white text-[#12141a] border-white'
+                        : 'bg-[#12141a]/88 border-white/15 hover:border-white/35 text-slate-100'
+                    }`}
+                    title="Player List / Leaderboard"
+                  >
+                    <Users className="w-3 h-3" />
+                    <span>
+                      {serverHud.playerCount}/{serverHud.maxPlayers}
+                    </span>
+                  </button>
+                </>
+              )}
+
+              <div className="relative">
+                <button
+                  type="button"
+                  onClick={() => setEmoteMenuOpen((o) => !o)}
+                  className="w-9 h-9 rounded-full bg-[#12141a]/90 border border-white/15 hover:border-white/35 text-slate-100 flex items-center justify-center"
+                  title="Emotes"
+                  aria-label="Emotes"
+                >
+                  <Smile className="w-4 h-4" />
+                </button>
+
+                {emoteMenuOpen && (
+                  <div className="absolute right-0 top-10 w-36 rounded-xl bg-[#12141a]/95 border border-white/15 p-1.5 space-y-1 shadow-xl z-30">
+                    {['Wave 👋', 'Dance 💃', 'Cheer 🎉'].map((em) => (
+                      <button
+                        key={em}
+                        type="button"
+                        onClick={() => triggerEmote(em)}
+                        className="w-full text-left px-2.5 py-1.5 rounded-lg hover:bg-white/10 text-xs font-bold text-white"
+                      >
+                        {em}
+                      </button>
+                    ))}
+                  </div>
+                )}
               </div>
-            )}
 
-            {hud.timerSec !== null && (
-              <div className="px-2.5 h-10 rounded-xl bg-[#111722]/88 border border-white/15 flex items-center">
-                <span className="text-[11px] font-black tabular-nums text-sky-300">{hud.timerSec}s</span>
-              </div>
-            )}
-
-            <div className="px-2.5 h-10 rounded-xl bg-[#111722]/88 border border-white/15 flex items-center gap-1">
-              <Trophy className="w-3.5 h-3.5 text-amber-400" />
-              <span className="text-[11px] font-black tabular-nums">{hud.score}</span>
-            </div>
-
-            <button
-              type="button"
-              data-testid="roblox-server-players-btn"
-              onClick={() => {
-                setCoreMenuTab('players');
-                setCoreMenuOpen(true);
-              }}
-              className="h-10 px-2.5 rounded-xl bg-[#111722]/88 border border-teal-400/40 hover:border-teal-300 flex items-center gap-1.5 text-[11px] font-black text-teal-200 tabular-nums"
-              title="Server Players (25 Max)"
-            >
-              <Users className="w-3.5 h-3.5 text-teal-400" />
-              <span>
-                S#{serverHud.serverNumber} · {serverHud.playerCount}/{serverHud.maxPlayers}
-              </span>
-            </button>
-
-            <div className="relative">
               <button
                 type="button"
-                onClick={() => setEmoteMenuOpen((o) => !o)}
-                className="w-10 h-10 rounded-xl bg-[#111722]/88 border border-white/15 hover:border-amber-400/50 text-amber-300 flex items-center justify-center"
-                title="Emotes"
-                aria-label="Emotes"
+                data-testid="roblox-camera-toggle"
+                onClick={handleToggleCamera}
+                className="h-9 px-2.5 rounded-full bg-[#12141a]/90 border border-white/15 hover:border-white/35 text-[11px] font-black text-slate-100 flex items-center gap-1"
+                title="1P / 3P Camera (V)"
               >
-                <Smile className="w-4 h-4" />
+                <Eye className="w-3.5 h-3.5" />
+                <span>{isFirstPerson ? '1P' : '3P'}</span>
               </button>
 
-              {emoteMenuOpen && (
-                <div className="absolute right-0 top-11 w-36 rounded-xl bg-[#111722]/95 border border-white/15 p-1.5 space-y-1 shadow-xl z-30">
-                  {['Wave 👋', 'Dance 💃', 'Cheer 🎉'].map((em) => (
-                    <button
-                      key={em}
-                      type="button"
-                      onClick={() => triggerEmote(em)}
-                      className="w-full text-left px-2.5 py-1.5 rounded-lg hover:bg-white/10 text-xs font-bold text-white"
-                    >
-                      {em}
-                    </button>
-                  ))}
-                </div>
+              {hud.canSwitchStage && (
+                <button
+                  type="button"
+                  data-testid="squid-stages-btn"
+                  onClick={() => setShowStagePicker((prev) => !prev)}
+                  className="h-9 px-2.5 rounded-full bg-rose-600/95 hover:bg-rose-500 text-[11px] font-black text-white flex items-center gap-1"
+                >
+                  <Layers className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">S1</span>
+                </button>
               )}
             </div>
 
-            <button
-              type="button"
-              data-testid="roblox-camera-toggle"
-              onClick={handleToggleCamera}
-              className="h-10 px-2.5 rounded-xl bg-[#111722]/88 border border-teal-400/40 text-[11px] font-black text-teal-300 flex items-center gap-1"
-              title="1P / 3P"
-            >
-              <Eye className="w-3.5 h-3.5" />
-              <span>{isFirstPerson ? '1P' : '3P'}</span>
-            </button>
-
-            {hud.canSwitchStage && (
-              <button
-                type="button"
-                data-testid="squid-stages-btn"
-                onClick={() => setShowStagePicker((prev) => !prev)}
-                className="h-10 px-2.5 rounded-xl bg-rose-600/95 hover:bg-rose-500 text-[11px] font-black text-white flex items-center gap-1"
-              >
-                <Layers className="w-3.5 h-3.5" />
-                <span className="hidden sm:inline">S1</span>
-              </button>
+            {/* Collapsible Authentic Top-Right Roblox Leaderboard */}
+            {leaderboardOpen && (
+              <div className="w-56 rounded-xl bg-[#12141a]/90 border border-white/15 shadow-2xl overflow-hidden text-[11px]">
+                <div className="px-3 py-1.5 border-b border-white/10 flex items-center justify-between text-slate-400 font-bold">
+                  <span>Players · S#{serverHud.serverNumber}</span>
+                  <span>{hud.scoreLabel}</span>
+                </div>
+                <div className="max-h-52 overflow-y-auto divide-y divide-white/5">
+                  <div className="px-3 py-1.5 bg-white/10 flex items-center justify-between gap-2 text-white font-bold">
+                    <span className="truncate">{selfName} (You)</span>
+                    <span className="tabular-nums text-amber-300">{hud.score}</span>
+                  </div>
+                  {serverHud.players
+                    .filter((pl) => pl.userId !== selfUserIdRef.current)
+                    .map((pl) => (
+                      <div key={pl.userId} className="px-3 py-1.5 flex items-center justify-between gap-2 text-slate-200">
+                        <span className="truncate flex items-center gap-1">
+                          {pl.speaking && <Mic className="w-3 h-3 text-[#00b06f] shrink-0" />}
+                          <span className="truncate">{pl.displayName}</span>
+                        </span>
+                        <span className="tabular-nums text-slate-300">{pl.score || 0}</span>
+                      </div>
+                    ))}
+                  {worldId === 'horror_hospital' &&
+                    ((serverCtxRef.current?.phaseData?.hospital?.npcs as Array<any> | undefined) || []).map((npc) => (
+                      <div key={npc.id} className="px-3 py-1.5 flex items-center justify-between gap-2 text-slate-300">
+                        <span className="truncate">
+                          {npc.displayName} · {npc.role === 'seeker' ? 'Seeker' : npc.caught ? 'Caught' : 'Hider'}
+                        </span>
+                        <span className="tabular-nums text-slate-400">{npc.score || 0}</span>
+                      </div>
+                    ))}
+                </div>
+              </div>
             )}
           </div>
         </div>
 
-        {/* Transient Signal Pill */}
+        {/* Brief Compact Event Toast Only */}
         {hud.signalText && (
           <div className="flex justify-center">
-            <div className={`px-3.5 py-1 rounded-xl border text-xs font-black tracking-wide ${signalColorClass}`}>
+            <div className={`px-3 py-1 rounded-full border text-[11px] font-black tracking-wide ${signalColorClass}`}>
               {hud.signalText}
             </div>
           </div>
         )}
 
+        {/* Next Round Button ONLY when Horror Hospital round has ended */}
+        {hud.hospitalHud?.matchPhase === 'ended' && (
+          <div className="flex justify-center">
+            <button
+              type="button"
+              onClick={() => emitWorldWs('world:action', { actionType: 'ready_next_round', data: {} })}
+              className="pointer-events-auto px-4 py-1.5 rounded-full bg-[#00b06f] hover:bg-[#00c47c] text-white text-xs font-black shadow-lg"
+            >
+              পরের রাউন্ড
+            </button>
+          </div>
+        )}
+
         {/* Tug of War / Boss Meter */}
         {hud.minigamePrompt && hud.phase === 'playing' && (
-          <div className="mx-auto w-full max-w-xs rounded-2xl bg-[#0d1322]/90 border border-amber-400/50 p-2 space-y-1">
+          <div className="mx-auto w-full max-w-xs rounded-xl bg-[#12141a]/90 border border-amber-400/50 p-2 space-y-1">
             <div className="flex items-center justify-between text-[11px] font-black text-amber-300">
               <span>{hud.minigamePrompt.title}</span>
               <span>{hud.minigamePrompt.targetLabel}</span>
             </div>
             <div className="h-2 w-full rounded-full bg-slate-800 overflow-hidden">
               <div
-                className="h-full bg-emerald-400 transition-all duration-75"
+                className="h-full bg-[#00b06f] transition-all duration-75"
                 style={{ width: `${hud.minigamePrompt.meter}%` }}
               />
             </div>
@@ -1397,57 +1577,57 @@ export const RobloxGameStage: React.FC<RobloxGameStageProps> = ({
         )}
       </header>
 
-      {/* UNIFIED ROBLOX CORE PAUSE / SETTINGS / 25-PLAYER LIST DRAWER */}
+      {/* AUTHENTIC ROBLOX CORE PAUSE / SETTINGS MENU (Esc) */}
       {coreMenuOpen && (
         <div
           data-testid="roblox-core-menu-modal"
-          className="fixed inset-0 z-40 bg-black/75 backdrop-blur-sm flex items-center justify-center p-3"
+          className="fixed inset-0 z-40 bg-black/75 flex items-center justify-center p-3"
         >
-          <div className="w-full max-w-lg max-h-[85dvh] rounded-3xl bg-[#101622] border border-white/15 shadow-2xl overflow-hidden flex flex-col">
-            <div className="px-4 py-3 border-b border-white/10 flex items-center justify-between gap-2 bg-[#0b1019]">
+          <div className="w-full max-w-lg max-h-[85dvh] rounded-2xl bg-[#191b1f] border border-white/15 shadow-2xl overflow-hidden flex flex-col">
+            <div className="px-4 py-3 border-b border-white/10 flex items-center justify-between gap-2 bg-[#12141a]">
               <div className="min-w-0">
                 <h2 className="text-sm font-black text-white truncate">
                   {customGameDef?.title || worldMeta?.entry.name || hud.worldTitle}
                 </h2>
-                <p className="text-[11px] font-bold text-teal-300">
-                  Server #{serverHud.serverNumber} · {serverHud.playerCount}/{serverHud.maxPlayers} Players Connected
+                <p className="text-[11px] font-bold text-slate-400 tabular-nums">
+                  Server #{serverHud.serverNumber} · {serverHud.playerCount}/{serverHud.maxPlayers} Players
                 </p>
               </div>
               <button
                 type="button"
                 onClick={() => setCoreMenuOpen(false)}
-                className="w-9 h-9 rounded-xl bg-white/10 hover:bg-white/20 text-white flex items-center justify-center"
+                className="w-8 h-8 rounded-lg bg-white/10 hover:bg-white/20 text-white flex items-center justify-center"
                 aria-label="Resume Game"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
-            {/* Core Menu Sub-Tabs */}
-            <div className="px-4 pt-3 flex items-center gap-2 border-b border-white/10 pb-2.5">
+            {/* Core Menu Tabs */}
+            <div className="px-4 pt-3 flex items-center gap-2 border-b border-white/10 pb-2.5 bg-[#191b1f]">
               <button
                 type="button"
                 onClick={() => setCoreMenuTab('players')}
-                className={`px-3.5 py-1.5 rounded-xl text-xs font-black flex items-center gap-1.5 ${
+                className={`px-3.5 py-1.5 rounded-lg text-xs font-black flex items-center gap-1.5 transition-colors ${
                   coreMenuTab === 'players'
-                    ? 'bg-white text-slate-950'
+                    ? 'bg-white text-[#12141a]'
                     : 'bg-white/5 text-slate-300 hover:bg-white/10'
                 }`}
               >
                 <Users className="w-3.5 h-3.5" />
-                <span>Players ({serverHud.playerCount}/25)</span>
+                <span>People ({serverHud.playerCount}/{serverHud.maxPlayers})</span>
               </button>
               <button
                 type="button"
                 onClick={() => setCoreMenuTab('settings')}
-                className={`px-3.5 py-1.5 rounded-xl text-xs font-black flex items-center gap-1.5 ${
+                className={`px-3.5 py-1.5 rounded-lg text-xs font-black flex items-center gap-1.5 transition-colors ${
                   coreMenuTab === 'settings'
-                    ? 'bg-white text-slate-950'
+                    ? 'bg-white text-[#12141a]'
                     : 'bg-white/5 text-slate-300 hover:bg-white/10'
                 }`}
               >
                 <Settings className="w-3.5 h-3.5" />
-                <span>Settings &amp; Controls</span>
+                <span>Settings</span>
               </button>
               <button
                 type="button"
@@ -1455,7 +1635,7 @@ export const RobloxGameStage: React.FC<RobloxGameStageProps> = ({
                   setCoreMenuOpen(false);
                   setShowAvatarModal(true);
                 }}
-                className="ml-auto px-3 py-1.5 rounded-xl bg-amber-500/20 border border-amber-400/40 text-amber-300 text-xs font-black flex items-center gap-1.5"
+                className="ml-auto px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/15 border border-white/15 text-amber-300 text-xs font-black flex items-center gap-1.5"
               >
                 <UserCog className="w-3.5 h-3.5" />
                 <span>Avatar</span>
@@ -1467,7 +1647,7 @@ export const RobloxGameStage: React.FC<RobloxGameStageProps> = ({
               {coreMenuTab === 'players' ? (
                 <>
                   {/* Self Player Row */}
-                  <div className="p-2.5 rounded-xl bg-teal-500/15 border border-teal-400/35 flex items-center justify-between gap-2">
+                  <div className="p-2.5 rounded-xl bg-white/10 border border-white/15 flex items-center justify-between gap-2">
                     <div className="flex items-center gap-2.5 min-w-0">
                       <span
                         className="w-7 h-7 rounded-lg border border-white/20 shrink-0"
@@ -1475,15 +1655,15 @@ export const RobloxGameStage: React.FC<RobloxGameStageProps> = ({
                       />
                       <div className="min-w-0">
                         <p className="text-xs font-black text-white truncate">{selfName} (You)</p>
-                        <p className="text-[10px] text-teal-300">
-                          {voiceActive ? 'Mic Active · Speaking Enabled' : 'In Server #' + serverHud.serverNumber}
+                        <p className="text-[10px] text-slate-300">
+                          {voiceActive ? 'Voice Active' : 'Server #' + serverHud.serverNumber}
                         </p>
                       </div>
                     </div>
                     <span className="text-xs font-black text-amber-300 tabular-nums">{hud.score}</span>
                   </div>
 
-                  {/* Remote Players inside this 25-Player Server */}
+                  {/* Remote Players */}
                   {serverHud.players
                     .filter((pl) => pl.userId !== selfUserIdRef.current)
                     .map((pl) => (
@@ -1503,55 +1683,104 @@ export const RobloxGameStage: React.FC<RobloxGameStageProps> = ({
                           <div className="min-w-0">
                             <p className="text-xs font-bold text-slate-100 truncate flex items-center gap-1.5">
                               <span>{pl.displayName}</span>
-                              {pl.speaking && <Mic className="w-3 h-3 text-emerald-400 animate-pulse" />}
+                              {pl.speaking && <Mic className="w-3 h-3 text-[#00b06f]" />}
                             </p>
                           </div>
                         </div>
                         <span className="text-xs font-bold text-amber-300 tabular-nums">{pl.score || 0}</span>
                       </div>
                     ))}
+
+                  {/* Smart AI Bots inside Horror Hospital */}
+                  {worldId === 'horror_hospital' &&
+                    ((serverCtxRef.current?.phaseData?.hospital?.npcs as Array<any> | undefined) || []).map((npc) => (
+                      <div
+                        key={npc.id}
+                        className="p-2.5 rounded-xl bg-white/5 border border-white/10 flex items-center justify-between gap-2"
+                      >
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <span
+                            className="w-7 h-7 rounded-lg border border-white/15 shrink-0"
+                            style={{
+                              backgroundColor: `#${(npc.avatarConfig?.shirtHex ?? 0x475569)
+                                .toString(16)
+                                .padStart(6, '0')}`,
+                            }}
+                          />
+                          <div className="min-w-0">
+                            <p className="text-xs font-bold text-slate-200 truncate">
+                              {npc.displayName} · {npc.role === 'seeker' ? 'Seeker' : npc.caught ? 'Caught' : 'Hider'}
+                            </p>
+                          </div>
+                        </div>
+                        <span className="text-xs font-bold text-amber-300 tabular-nums">{npc.score || 0}</span>
+                      </div>
+                    ))}
                 </>
               ) : (
                 <div className="space-y-3 text-xs">
+                  <div className="p-3 rounded-xl bg-white/5 border border-white/10 space-y-2">
+                    <div className="flex items-center justify-between">
+                      <div>
+                        <p className="font-black text-white">Camera Sensitivity</p>
+                        <p className="text-[11px] text-slate-400">Adjust look drag speed</p>
+                      </div>
+                      <span className="font-black text-white tabular-nums">{cameraSens.toFixed(1)}x</span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0.4}
+                      max={2.2}
+                      step={0.1}
+                      value={cameraSens}
+                      onChange={(e) => {
+                        const val = Number(e.target.value);
+                        setCameraSens(val);
+                        cameraCtrlRef.current?.setSensitivity(val);
+                      }}
+                      className="w-full accent-[#00b06f]"
+                    />
+                  </div>
+
                   <div className="p-3 rounded-xl bg-white/5 border border-white/10 flex items-center justify-between">
                     <div>
                       <p className="font-black text-white">Camera Mode (1P / 3P)</p>
-                      <p className="text-[11px] text-slate-400">Pinch with 2 fingers or tap to toggle</p>
+                      <p className="text-[11px] text-slate-400">Pinch 2 fingers or press V</p>
                     </div>
                     <button
                       type="button"
                       onClick={handleToggleCamera}
-                      className="px-3.5 py-1.5 rounded-xl bg-teal-500 text-slate-950 font-black"
+                      className="px-3.5 py-1.5 rounded-lg bg-[#00b06f] hover:bg-[#00c47c] text-white font-black"
                     >
-                      {isFirstPerson ? '1st Person' : '3rd Person'}
+                      {isFirstPerson ? 'First Person' : 'Third Person'}
                     </button>
                   </div>
 
                   <div className="p-3 rounded-xl bg-white/5 border border-white/10 flex items-center justify-between">
                     <div>
-                      <p className="font-black text-white">Game Sound Effects</p>
-                      <p className="text-[11px] text-slate-400">Footsteps, jumps, coins &amp; alerts</p>
+                      <p className="font-black text-white">Sound Volume</p>
+                      <p className="text-[11px] text-slate-400">Footsteps, jumps &amp; alerts</p>
                     </div>
                     <button
                       type="button"
                       onClick={handleToggleMute}
-                      className="px-3.5 py-1.5 rounded-xl bg-white/10 text-white font-black flex items-center gap-1.5"
+                      className="px-3.5 py-1.5 rounded-lg bg-white/10 hover:bg-white/15 text-white font-black flex items-center gap-1.5"
                     >
-                      {muted ? <VolumeX className="w-3.5 h-3.5 text-rose-400" /> : <Volume2 className="w-3.5 h-3.5 text-emerald-400" />}
+                      {muted ? <VolumeX className="w-3.5 h-3.5 text-rose-400" /> : <Volume2 className="w-3.5 h-3.5 text-[#00b06f]" />}
                       <span>{muted ? 'Muted' : 'On'}</span>
                     </button>
                   </div>
 
                   <div className="p-3 rounded-xl bg-white/5 border border-white/10 flex items-center justify-between">
                     <div>
-                      <p className="font-black text-white">Voice Chat (কথা বলা)</p>
-                      <p className="text-[11px] text-slate-400">Live WebRTC audio inside this 25-player room</p>
+                      <p className="font-black text-white">Voice Chat (Microphone)</p>
+                      <p className="text-[11px] text-slate-400">Spatial room audio</p>
                     </div>
                     <button
                       type="button"
                       onClick={toggleVoiceChat}
-                      className={`px-3.5 py-1.5 rounded-xl font-black ${
-                        voiceActive ? 'bg-emerald-500 text-slate-950' : 'bg-white/10 text-white'
+                      className={`px-3.5 py-1.5 rounded-lg font-black ${
+                        voiceActive ? 'bg-[#00b06f] text-white' : 'bg-white/10 text-white'
                       }`}
                     >
                       {voiceActive ? 'Mic ON' : 'Mic OFF'}
@@ -1561,23 +1790,8 @@ export const RobloxGameStage: React.FC<RobloxGameStageProps> = ({
               )}
             </div>
 
-            {/* Bottom Roblox Core Actions */}
-            <div className="p-3.5 border-t border-white/10 bg-[#0b1019] grid grid-cols-3 gap-2">
-              <button
-                type="button"
-                onClick={handleRestart}
-                className="h-10 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/40 text-amber-200 text-xs font-black flex items-center justify-center gap-1.5"
-              >
-                <RotateCcw className="w-3.5 h-3.5" />
-                <span>Reset</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setCoreMenuOpen(false)}
-                className="h-10 rounded-xl bg-white/10 hover:bg-white/20 text-white text-xs font-black"
-              >
-                Resume
-              </button>
+            {/* Bottom Classic Roblox Actions */}
+            <div className="p-3.5 border-t border-white/10 bg-[#12141a] grid grid-cols-3 gap-2">
               <button
                 type="button"
                 data-testid="roblox-exit-btn"
@@ -1585,10 +1799,25 @@ export const RobloxGameStage: React.FC<RobloxGameStageProps> = ({
                   stopVoiceChat();
                   onExit();
                 }}
-                className="h-10 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-black flex items-center justify-center gap-1.5"
+                className="h-10 rounded-lg bg-white/10 hover:bg-rose-600 text-white text-xs font-black flex items-center justify-center gap-1.5 transition-colors"
               >
                 <LogOut className="w-3.5 h-3.5" />
                 <span>Leave</span>
+              </button>
+              <button
+                type="button"
+                onClick={handleRestart}
+                className="h-10 rounded-lg bg-white/10 hover:bg-white/20 text-white text-xs font-black flex items-center justify-center gap-1.5 transition-colors"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                <span>Reset Character</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setCoreMenuOpen(false)}
+                className="h-10 rounded-lg bg-white hover:bg-slate-200 text-[#12141a] text-xs font-black transition-colors"
+              >
+                Resume
               </button>
             </div>
           </div>
@@ -1749,27 +1978,131 @@ export const RobloxGameStage: React.FC<RobloxGameStageProps> = ({
         </div>
       )}
 
-      {/* Clean Bottom Touch Controls */}
+      {/* Authentic Roblox Dynamic Touch Controls */}
       {hud.phase === 'playing' && !hud.dalgona?.active && (
         <div className="pointer-events-none fixed bottom-0 inset-x-0 z-20 p-3 sm:p-5 flex items-end justify-between">
+          {/* Roblox Dynamic Frosted Thumbstick */}
           <div
             onPointerDown={handleJoyDown}
             onPointerMove={handleJoyMove}
             onPointerUp={handleJoyUp}
             onPointerCancel={handleJoyUp}
-            className="pointer-events-auto relative w-28 h-28 sm:w-32 sm:h-32 rounded-full bg-[#0d1322]/70 border-2 border-white/20 flex items-center justify-center touch-none"
+            className="pointer-events-auto relative w-28 h-28 sm:w-32 sm:h-32 rounded-full bg-black/35 border border-white/25 flex items-center justify-center touch-none shadow-lg"
           >
-            <div className="w-10 h-10 rounded-full border border-white/15" />
+            <div className="w-11 h-11 rounded-full border border-white/20" />
             <div
-              className="absolute w-12 h-12 rounded-full bg-teal-400/85 border-2 border-white shadow-lg"
+              className="absolute w-12 h-12 rounded-full bg-white/75 border-2 border-white shadow-xl"
               style={{
                 transform: `translate(${joyKnob.x}px, ${joyKnob.y}px)`,
               }}
             />
           </div>
 
+          {/* Right Action Cluster + Authentic Circular Up-Arrow Roblox Jump Button */}
           <div className="pointer-events-auto flex items-end gap-2.5">
-            {hud.secondaryActionLabel && (
+            {/* HORROR HOSPITAL: 2-BUTTON HIDER CONTROLS (MORPH CYCLE + HUMAN) */}
+            {hud.hospitalHud &&
+              hud.hospitalHud.role === 'hider' &&
+              !hud.hospitalHud.caught &&
+              (hud.hospitalHud.matchPhase === 'hiding' || hud.hospitalHud.matchPhase === 'seeking') && (
+                <>
+                  <button
+                    type="button"
+                    data-testid="hosp-human-btn"
+                    onPointerDown={(e) => {
+                      e.stopPropagation();
+                      robloxAudio.unlock();
+                      controllerRef.current?.selectHospitalProp?.(null);
+                    }}
+                    className={`h-12 px-3.5 rounded-full border text-xs font-black flex items-center gap-1.5 shadow-xl active:scale-95 transition-transform ${
+                      !hud.hospitalHud.morphedProp
+                        ? 'bg-white text-[#12141a] border-white'
+                        : 'bg-[#12141a]/88 text-slate-100 border-white/25 hover:border-white/50'
+                    }`}
+                    title="মানুষ রূপ (0)"
+                  >
+                    <User className="w-4 h-4" />
+                    <span>মানুষ</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    data-testid="hosp-morph-cycle-btn"
+                    onPointerDown={(e) => {
+                      e.stopPropagation();
+                      robloxAudio.unlock();
+                      controllerRef.current?.cycleNextHospitalProp?.();
+                    }}
+                    className="h-12 px-4 rounded-full bg-[#00b06f] hover:bg-[#00c47c] active:scale-95 border border-white/30 text-xs font-black text-white flex items-center gap-1.5 shadow-xl transition-transform"
+                    title="রূপ বদলাও (R)"
+                  >
+                    <RefreshCw className="w-4 h-4" />
+                    <span>
+                      {hud.hospitalHud.nearestProp &&
+                      hud.hospitalHud.nearestProp.kind !== hud.hospitalHud.morphedProp
+                        ? hud.hospitalHud.nearestProp.bnLabel
+                        : 'রূপ বদলাও'}
+                    </span>
+                  </button>
+                </>
+              )}
+
+            {/* HORROR HOSPITAL: SEEKER PUNCH + 30S BUILDING RADAR SCAN */}
+            {hud.hospitalHud &&
+              hud.hospitalHud.role === 'seeker' &&
+              hud.hospitalHud.matchPhase === 'seeking' && (
+                <div className="flex flex-col items-end gap-1.5">
+                  {hud.hospitalHud.scanTarget && (
+                    <div className="px-2.5 py-0.5 rounded-full bg-sky-950/90 border border-sky-400/50 text-[10px] font-black text-sky-200 tabular-nums">
+                      {hud.hospitalHud.scanTarget.floorNum}F · {hud.hospitalHud.scanTarget.dist}m
+                    </div>
+                  )}
+                  <div className="flex items-end gap-2">
+                    <button
+                      type="button"
+                      data-testid="hosp-scan-btn"
+                      disabled={hud.hospitalHud.scanCooldownSec > 0}
+                      onPointerDown={(e) => {
+                        e.stopPropagation();
+                        if (hud.hospitalHud && hud.hospitalHud.scanCooldownSec <= 0) {
+                          robloxAudio.unlock();
+                          secondaryQueuedRef.current = true;
+                        }
+                      }}
+                      className={`h-12 px-3.5 rounded-full border text-xs font-black flex items-center gap-1.5 shadow-xl tabular-nums transition-all ${
+                        hud.hospitalHud.scanCooldownSec > 0
+                          ? 'bg-[#12141a]/80 border-white/15 text-slate-400 cursor-not-allowed'
+                          : 'bg-sky-600 hover:bg-sky-500 active:scale-95 border-sky-300/60 text-white'
+                      }`}
+                      title="৩০ সেকেন্ড পরপর বিল্ডিং স্ক্যান (Q)"
+                    >
+                      <Radar className="w-4 h-4" />
+                      <span>
+                        {hud.hospitalHud.scanCooldownSec > 0
+                          ? `${hud.hospitalHud.scanCooldownSec}s`
+                          : 'স্ক্যান'}
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      data-testid="hosp-punch-btn"
+                      onPointerDown={(e) => {
+                        e.stopPropagation();
+                        robloxAudio.unlock();
+                        actionQueuedRef.current = true;
+                      }}
+                      className="h-12 px-4 rounded-full bg-rose-600 hover:bg-rose-500 active:scale-95 border border-white/30 text-xs font-black text-white shadow-xl transition-transform"
+                      title="ঘুসি মারুন (E)"
+                    >
+                      👊 ঘুসি
+                    </button>
+                  </div>
+                </div>
+              )}
+
+            {/* GENERIC NON-HOSPITAL ACTION BUTTONS */}
+            {!hud.hospitalHud && hud.secondaryActionLabel && (
               <button
                 type="button"
                 onPointerDown={(e) => {
@@ -1777,13 +2110,13 @@ export const RobloxGameStage: React.FC<RobloxGameStageProps> = ({
                   robloxAudio.unlock();
                   secondaryQueuedRef.current = true;
                 }}
-                className="h-12 px-4 rounded-2xl bg-indigo-600/95 active:scale-95 border border-indigo-300/50 text-xs font-black text-white shadow-lg"
+                className="h-11 px-4 rounded-xl bg-[#12141a]/90 active:scale-95 border border-white/25 text-xs font-black text-white shadow-lg"
               >
                 {hud.secondaryActionLabel}
               </button>
             )}
 
-            {hud.actionLabel && (
+            {!hud.hospitalHud && hud.actionLabel && (
               <button
                 type="button"
                 data-testid="roblox-action-btn"
@@ -1792,7 +2125,7 @@ export const RobloxGameStage: React.FC<RobloxGameStageProps> = ({
                   robloxAudio.unlock();
                   actionQueuedRef.current = true;
                 }}
-                className="h-14 px-5 rounded-2xl bg-amber-500/95 active:scale-95 border-2 border-amber-200/70 text-xs sm:text-sm font-black text-slate-950 shadow-xl"
+                className="h-12 px-5 rounded-xl bg-[#00b06f] hover:bg-[#00c47c] active:scale-95 border border-white/25 text-xs sm:text-sm font-black text-white shadow-xl"
               >
                 {hud.actionLabel}
               </button>
@@ -1806,9 +2139,10 @@ export const RobloxGameStage: React.FC<RobloxGameStageProps> = ({
                 robloxAudio.unlock();
                 jumpQueuedRef.current = true;
               }}
-              className="w-16 h-16 sm:w-18 sm:h-18 rounded-full bg-emerald-500/95 active:scale-95 border-2 border-emerald-200/80 text-xs font-black text-slate-950 shadow-xl flex items-center justify-center"
+              aria-label="Jump"
+              className="w-16 h-16 sm:w-18 sm:h-18 rounded-full bg-black/45 hover:bg-black/60 active:scale-90 border-2 border-white/45 text-white shadow-xl flex items-center justify-center transition-transform"
             >
-              JUMP
+              <ArrowUp className="w-8 h-8 stroke-[2.75]" />
             </button>
           </div>
         </div>

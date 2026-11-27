@@ -17,11 +17,14 @@ import {
   PROVIDED_YOUTUBE_API_KEY,
   VERIFIED_YOUTUBE_VIDEOS,
 } from './youtubeService';
+import { BD_YOUTUBE_LIVE_CHANNELS } from './serverlessLiveTvService';
+import { getSessionSeed } from './watchSuppression';
 
 const YT_API_BASE = 'https://www.googleapis.com/youtube/v3';
 const GOOGLE_AUTH_STORAGE_KEY = 'motherland_google_youtube_auth_v3';
 const YT_DIRECT_POST_CACHE_KEY = 'motherland_yt_direct_posts_cache_v1';
 const YT_DIRECT_SHORTS_CACHE_KEY = 'motherland_yt_direct_shorts_cache_v1';
+const YT_DIRECT_LIVE_CACHE_KEY = 'motherland_yt_direct_live_cache_v1';
 
 interface CachedChannelMeta {
   avatar: string;
@@ -33,42 +36,189 @@ interface CachedChannelMeta {
 const channelMetaCache = new Map<string, CachedChannelMeta>();
 const CHANNEL_CACHE_TTL_MS = 30 * 60 * 1000;
 
-const POPULAR_REGION_CODES = ['BD', 'US', 'GB', 'IN', 'CA', 'SG', 'AU', 'MY'];
-const YOUTUBE_CHART_CATEGORY_IDS = ['0', '10', '20', '24', '28', '17', '22', '25', '1', '23'];
+const POPULAR_REGION_CODES = ['BD', 'US', 'GB', 'IN', 'CA', 'SG', 'AU', 'MY', 'JP', 'KR'];
+const YOUTUBE_CHART_CATEGORY_IDS = ['10', '24', '17', '20', '28', '23', '22', '25', '1', '0'];
 
 const CATEGORY_QUERIES: Record<string, string[]> = {
   all: [
-    'Bangladesh travel documentary 4K',
-    'trending music video 4K',
-    'science technology documentary',
-    'cricket highlights world',
-    'world street food tour',
-    'nature wildlife 4K documentary',
-    'gaming showcase gameplay 4K',
+    'Coke Studio Bangla song official',
+    'Bangla natok comedy drama Bangladesh',
+    'cricket highlights world cup match',
+    'AI technology gadget review 4K',
+    'wildlife ocean nature 4K documentary',
+    'Bangladesh travel Sundarbans Sajek 4K',
+    'Dhaka street food cooking recipe',
+    'space universe science documentary 4K',
+    'esports gaming highlights 4K',
+    'football champions goals highlights',
+    'history ancient civilization documentary',
+    'creative art architecture design',
+    'Nagar Baul James Warfaze Bangla song',
+    'standup comedy funny stage show',
+    'Switzerland Alps Japan 4K walking tour',
+    'modern farming robotics engineering',
   ],
-  trending: ['trending viral video 4K', 'top music hits global', 'Bangladesh trending video'],
-  bangla: ['Bangla natok official', 'Coke Studio Bangla', 'Bangladesh travel vlog 4K', 'Dhaka street food'],
-  music: ['official music video 4K', 'Coke Studio Bangla', 'lofi acoustic live session', 'world music concert'],
-  gaming: ['4K open world gameplay', 'esports championship highlights', 'minecraft roblox adventure showcase'],
-  sports: ['cricket match highlights', 'football champions highlights', 'badminton olympic rally'],
-  tech: ['AI technology breakthrough explained', 'smartphone review 4K', 'space rocket launch 4K'],
+  trending: [
+    'Bangla trending song Bangladesh',
+    'trending viral comedy entertainment',
+    'trending technology science breakthrough',
+    'cricket football viral moments',
+    'Coke Studio Bangla hit song',
+    'world travel documentary 4K',
+    'top music hits global',
+    'street food viral chef cooking',
+  ],
+  bangla: [
+    'Coke Studio Bangla song',
+    'Bangla hit song Bangladesh official video',
+    'Bangla natok comedy official',
+    'Bangladesh cricket Tigers highlights',
+    'Sundarbans Sylhet Dhaka travel Bangladesh 4K',
+    'Bangladeshi street food biryani vlog',
+    'Nagar Baul James Warfaze Artcell Bangla song',
+    'Habib Wahid Tahsan Minar Bangla song',
+  ],
+  music: [
+    'Bangla song official music video Bangladesh',
+    'Coke Studio Bangla song',
+    'Warfaze Artcell Shironamhin James Bangla song',
+    'official music video 4K',
+    'lofi acoustic live session',
+    'world instrumental orchestra live',
+  ],
+  gaming: ['4K open world gameplay', 'esports championship highlights', 'minecraft roblox adventure showcase', 'chess grandmaster highlights'],
+  sports: ['cricket match highlights', 'football champions highlights', 'badminton olympic rally', 'Bangladesh cricket highlights'],
+  tech: ['AI technology breakthrough explained', 'smartphone review 4K', 'space rocket launch 4K', 'robotics engineering documentary'],
+  science: ['cosmos universe documentary 4K', 'physics science experiment amazing', 'ocean deep sea marine documentary'],
   news: ['world news documentary', 'Bangladesh news report', 'economy global documentary'],
-  entertainment: ['comedy show highlights', 'cinema behind the scenes', 'magic illusion stage'],
+  entertainment: ['comedy show highlights', 'cinema behind the scenes', 'magic illusion stage', 'Bangla comedy natok'],
+  comedy: ['stand up comedy highlights', 'Bangla funny comedy natok', 'funny animal moments compilation'],
   education: ['cosmos universe documentary 4K', 'history civilization documentary', 'how things are made factory'],
   travel: ['Switzerland Alps 4K scenic', 'Sundarbans Coxs Bazar Bangladesh 4K', 'Tokyo Kyoto walking tour 4K'],
+  nature: ['4K wildlife nature documentary', 'Amazon rainforest ocean 4K HDR', 'Sundarbans mangrove nature 4K'],
   food: ['Old Dhaka biryani street food', 'master chef cooking 4K', 'Asian street food night market'],
 };
 
 const SHORTS_QUERIES = [
-  '#shorts satisfying art creative',
-  '#shorts cricket amazing catch',
-  '#shorts nature waterfall 4K',
-  '#shorts Dhaka Bangladesh travel',
+  '#shorts funny comedy viral moment',
+  '#shorts AI technology gadgets review',
+  '#shorts cricket amazing catch highlights',
+  '#shorts Coke Studio Bangla song',
+  '#shorts wildlife animals nature 4K',
+  '#shorts street food quick recipe cooking',
+  '#shorts science experiment amazing facts',
+  '#shorts Dhaka Bangladesh travel scenic',
+  '#shorts football insane skills goal',
+  '#shorts gaming esports clutch clip',
+  '#shorts space universe astronomy facts',
+  '#shorts satisfying art drawing painting',
+  '#shorts Bangla song status Bangladesh',
   '#shorts cute pets funny animals',
-  '#shorts science experiment cool',
-  '#shorts street food quick recipe',
-  '#shorts tech gadget trick',
+  '#shorts 3d animation blender creative',
+  '#shorts supercars bikes automotive',
+  '#shorts history ancient mystery facts',
+  '#shorts diy craft engineering hack',
+  '#shorts fitness workout motivation',
+  '#shorts architecture interior design',
 ];
+
+function hashSeedStr(input: string): number {
+  let h = 2166136261;
+  for (let i = 0; i < input.length; i++) {
+    h ^= input.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return h >>> 0;
+}
+
+function seededShuffle<T>(arr: T[], seedStr: string): T[] {
+  const copy = [...arr];
+  let state = hashSeedStr(seedStr || 'motherland') || 1337;
+  for (let i = copy.length - 1; i > 0; i--) {
+    state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+    const j = state % (i + 1);
+    const tmp = copy[i];
+    copy[i] = copy[j];
+    copy[j] = tmp;
+  }
+  return copy;
+}
+
+function normalizeCategoryKey(raw?: string): string {
+  const cat = String(raw || 'all').trim().toLowerCase();
+  if (!cat || cat === 'home' || cat === 'explore' || cat === 'for_you' || cat === 'mixed') {
+    return 'all';
+  }
+  if (cat === 'bangladesh') return 'bangla';
+  return cat;
+}
+
+function mixDiverseCategories<
+  T extends { id?: string; categoryId?: string; channel?: { id?: string; title?: string } }
+>(
+  items: T[],
+  options: { limit?: number; minCreatorGap?: number; seed?: string } = {}
+): T[] {
+  if (!Array.isArray(items) || items.length <= 1) return items || [];
+  const limit = options.limit ?? items.length;
+  const minCreatorGap = options.minCreatorGap ?? 2;
+  const seed = options.seed || `${getSessionSeed()}_${Date.now()}`;
+
+  const buckets = new Map<string, T[]>();
+  for (const item of items) {
+    const cat = String(item.categoryId || 'general').toLowerCase();
+    const list = buckets.get(cat) || [];
+    list.push(item);
+    buckets.set(cat, list);
+  }
+
+  const catKeys = seededShuffle(Array.from(buckets.keys()), `${seed}_cats`);
+  for (const key of catKeys) {
+    buckets.set(key, seededShuffle(buckets.get(key) || [], `${seed}_bucket_${key}`));
+  }
+
+  const result: T[] = [];
+  const usedIds = new Set<string>();
+  const recentCreators: string[] = [];
+  let cursorCat = 0;
+
+  while (result.length < limit && catKeys.some((k) => (buckets.get(k)?.length || 0) > 0)) {
+    let picked: T | undefined;
+
+    for (let pass = 0; pass < 2 && !picked; pass++) {
+      for (let offset = 0; offset < catKeys.length; offset++) {
+        const key = catKeys[(cursorCat + offset) % catKeys.length];
+        const bucket = buckets.get(key);
+        if (!bucket || bucket.length === 0) continue;
+
+        const candidateIdx =
+          pass === 0
+            ? bucket.findIndex((it) => {
+                const cid = String(it.channel?.id || it.channel?.title || '').trim();
+                return !cid || !recentCreators.slice(-minCreatorGap).includes(cid);
+              })
+            : 0;
+
+        if (candidateIdx >= 0) {
+          picked = bucket.splice(candidateIdx, 1)[0];
+          cursorCat = (cursorCat + offset + 1) % catKeys.length;
+          break;
+        }
+      }
+    }
+
+    if (!picked) break;
+    const itemId = String(picked.id || '');
+    if (itemId && usedIds.has(itemId)) continue;
+    if (itemId) usedIds.add(itemId);
+
+    const creatorKey = String(picked.channel?.id || picked.channel?.title || '').trim();
+    if (creatorKey) recentCreators.push(creatorKey);
+    result.push(picked);
+  }
+
+  return result;
+}
 
 function b64UrlEncode(str: string): string {
   try {
@@ -174,29 +324,38 @@ export function formatSubscriberLabel(rawCount?: string | number | null): string
 
 function classifyCategory(title: string, description: string, ytCatId?: string): { categoryId: string; categoryLabel: string } {
   const text = `${title} ${description}`.toLowerCase();
-  if (ytCatId === '10' || /song|music|coke studio|audio|official video|concert/.test(text)) {
-    return { categoryId: 'music', categoryLabel: 'Music' };
+  if (ytCatId === '23' || /comedy|standup|stand-up|funny|prank|sketch|natok/.test(text)) {
+    return { categoryId: 'comedy', categoryLabel: 'Comedy' };
   }
-  if (ytCatId === '20' || /gameplay|gaming|minecraft|roblox|esports|pubg|valorant/.test(text)) {
+  if (ytCatId === '20' || /gameplay|gaming|minecraft|roblox|esports|pubg|valorant|blender/.test(text)) {
     return { categoryId: 'gaming', categoryLabel: 'Gaming' };
   }
-  if (ytCatId === '17' || /cricket|football|goal|match|ipl|bpl|world cup/.test(text)) {
+  if (ytCatId === '17' || /cricket|football|goal|match|ipl|bpl|world cup|fitness|workout/.test(text)) {
     return { categoryId: 'sports', categoryLabel: 'Sports' };
   }
-  if (ytCatId === '28' || /\bai\b|tech|iphone|samsung|coding|space|rocket/.test(text)) {
+  if (ytCatId === '28' || /\bai\b|tech|iphone|samsung|coding|python|react|javascript|space|rocket|robotics/.test(text)) {
     return { categoryId: 'tech', categoryLabel: 'Science & Tech' };
   }
-  if (ytCatId === '25' || /news|breaking|report|documentary/.test(text)) {
-    return { categoryId: 'news', categoryLabel: 'News & Doc' };
+  if (ytCatId === '27' || /course|tutorial|explained|history|civilization|science|experiment|documentary/.test(text)) {
+    return { categoryId: 'education', categoryLabel: 'Education & Docs' };
   }
-  if (/bangla|dhaka|bangladesh|natok|sylhet|coxs/.test(text)) {
+  if (/wildlife|ocean|rainforest|nature|glacier|safari|animals|pet/.test(text)) {
+    return { categoryId: 'nature', categoryLabel: 'Nature & Wildlife' };
+  }
+  if (/food|recipe|biryani|cooking|kitchen|street food/.test(text)) {
+    return { categoryId: 'food', categoryLabel: 'Food & Cooking' };
+  }
+  if (/travel|tour|mountains|scenic|sajek|sundarbans|alps|tokyo/.test(text)) {
+    return { categoryId: 'travel', categoryLabel: 'Travel' };
+  }
+  if (ytCatId === '25' || /news|breaking|report|economy/.test(text)) {
+    return { categoryId: 'news', categoryLabel: 'News & Report' };
+  }
+  if (/bangla|dhaka|bangladesh|sylhet|coxs/.test(text)) {
     return { categoryId: 'bangla', categoryLabel: 'Bangla' };
   }
-  if (/food|recipe|biryani|cooking|kitchen/.test(text)) {
-    return { categoryId: 'food', categoryLabel: 'Food' };
-  }
-  if (/travel|tour|mountains|4k|scenic/.test(text)) {
-    return { categoryId: 'travel', categoryLabel: 'Travel' };
+  if (ytCatId === '10' || /song|music|coke studio|audio|official video|concert|lofi|acoustic/.test(text)) {
+    return { categoryId: 'music', categoryLabel: 'Music' };
   }
   return { categoryId: 'entertainment', categoryLabel: 'Entertainment' };
 }
@@ -409,8 +568,14 @@ function writeLocalCache<T extends { id: string }>(key: string, items: T[]): voi
   }
 }
 
-function getFallbackLongPool(category = 'all') {
-  const cached = readLocalCache<ReturnType<typeof mapVideoItem>>(YT_DIRECT_POST_CACHE_KEY);
+function getFallbackLongPool(
+  category = 'all',
+  options?: { seed?: string; excludeIds?: Set<string>; isShorts?: boolean }
+) {
+  const cachedLong = readLocalCache<ReturnType<typeof mapVideoItem>>(YT_DIRECT_POST_CACHE_KEY);
+  const cachedShorts = options?.isShorts
+    ? readLocalCache<ReturnType<typeof mapVideoItem>>(YT_DIRECT_SHORTS_CACHE_KEY)
+    : [];
   const fromCatalog = VERIFIED_YOUTUBE_VIDEOS.map((v) => ({
     id: v.videoId,
     source: 'youtube' as const,
@@ -441,18 +606,105 @@ function getFallbackLongPool(category = 'all') {
     stats: { views: 120000, likes: 4800, comments: 210 },
     categoryId: v.category || 'entertainment',
     categoryLabel: v.category || 'Entertainment',
+    tags: v.tags || [],
   }));
-  const mergedMap = new Map<string, ReturnType<typeof mapVideoItem>>();
-  for (const c of cached) mergedMap.set(c.id, c);
+
+  const mergedMap = new Map<string, ReturnType<typeof mapVideoItem> & { tags?: string[] }>();
+  for (const c of cachedShorts) mergedMap.set(c.id, c);
+  for (const c of cachedLong) if (!mergedMap.has(c.id)) mergedMap.set(c.id, c);
   for (const v of fromCatalog) if (!mergedMap.has(v.id)) mergedMap.set(v.id, v);
+
   let pool = Array.from(mergedMap.values());
-  if (category && category !== 'all' && category !== 'trending') {
-    const filtered = pool.filter(
-      (it) => it.categoryId === category || it.title.toLowerCase().includes(category.toLowerCase())
-    );
-    if (filtered.length >= 4) pool = filtered;
+  const normCat = normalizeCategoryKey(category);
+  const isMixed = Boolean(options?.isShorts) || normCat === 'all' || normCat === 'trending' || normCat === 'shorts';
+
+  if (!isMixed) {
+    const filtered = pool.filter((it) => {
+      const titleLower = it.title.toLowerCase();
+      const descLower = (it.description || '').toLowerCase();
+      const tagsLower = Array.isArray((it as any).tags)
+        ? (it as any).tags.map((t: string) => String(t).toLowerCase())
+        : [];
+      if (normCat === 'bangla') {
+        return (
+          it.categoryId === 'bangladesh' ||
+          it.categoryId === 'bangla' ||
+          titleLower.includes('bangla') ||
+          titleLower.includes('bangladesh') ||
+          tagsLower.some((t: string) => t.includes('bangla') || t.includes('bangladesh'))
+        );
+      }
+      if (normCat === 'music') {
+        return (
+          it.categoryId === 'music' ||
+          tagsLower.some((t: string) => t.includes('music') || t.includes('song')) ||
+          titleLower.includes('song') ||
+          descLower.includes('song')
+        );
+      }
+      return (
+        it.categoryId === normCat ||
+        titleLower.includes(normCat) ||
+        tagsLower.some((t: string) => t.includes(normCat))
+      );
+    });
+    if (filtered.length >= 2) pool = filtered;
   }
-  return pool;
+
+  const seed = options?.seed || `${getSessionSeed()}_${normCat}_fb`;
+  const excludeIds = options?.excludeIds;
+  const freshPool = excludeIds && excludeIds.size > 0
+    ? pool.filter((it) => !excludeIds.has(it.id) && !excludeIds.has(it.youtubeId))
+    : pool;
+  const seenPool = excludeIds && excludeIds.size > 0
+    ? pool.filter((it) => excludeIds.has(it.id) || excludeIds.has(it.youtubeId))
+    : [];
+
+  const mixedFresh = mixDiverseCategories(freshPool, { seed: `${seed}_fresh` });
+  const mixedSeen = mixDiverseCategories(seenPool, { seed: `${seed}_seen` });
+  return [...mixedFresh, ...mixedSeen];
+}
+
+function getFallbackLiveStreams(q = ''): LongVideo[] {
+  const cached = readLocalCache<LongVideo>(YT_DIRECT_LIVE_CACHE_KEY);
+  const curatedFallback: LongVideo[] = BD_YOUTUBE_LIVE_CHANNELS.filter((c) => Boolean(c.fallbackLiveVideoId)).map(
+    (c) => ({
+      id: c.fallbackLiveVideoId!,
+      source: 'youtube',
+      youtubeId: c.fallbackLiveVideoId!,
+      title: `${c.name} Live — ${c.categories.includes('music') ? 'Bangla Music & Songs' : 'Bangladesh 24/7 Live'}`,
+      description: `${c.name} live stream and featured broadcast from Bangladesh.`,
+      duration: 'LIVE',
+      thumbnailUrl: `https://i.ytimg.com/vi/${c.fallbackLiveVideoId}/hqdefault.jpg`,
+      videoUrl: `https://www.youtube.com/watch?v=${c.fallbackLiveVideoId}`,
+      channel: {
+        id: c.youtubeChannelId || c.id,
+        title: c.name,
+        avatar: c.logo || '',
+        isVerified: true,
+      },
+      stats: { views: 25000, likes: 1200, comments: 85 },
+      publishedAt: new Date().toISOString(),
+      tags: ['LIVE', 'Bangladesh', ...c.categories],
+    })
+  );
+  const merged = new Map<string, LongVideo>();
+  for (const c of cached) merged.set(c.youtubeId || c.id, c);
+  for (const item of curatedFallback) {
+    if (!merged.has(item.youtubeId || item.id)) {
+      merged.set(item.youtubeId || item.id, item);
+    }
+  }
+  const all = Array.from(merged.values());
+  const cleanQ = q.trim().toLowerCase();
+  if (!cleanQ) return all;
+  const matched = all.filter(
+    (v) =>
+      v.title.toLowerCase().includes(cleanQ) ||
+      v.channel.title.toLowerCase().includes(cleanQ) ||
+      (v.tags || []).some((t) => t.toLowerCase().includes(cleanQ))
+  );
+  return matched.length > 0 ? matched : all;
 }
 
 export const directYouTubeService = {
@@ -655,31 +907,178 @@ export const directYouTubeService = {
     exhaustedReason?: string;
   }> {
     const type = options.type === 'shorts' ? 'shorts' : 'long';
-    const category = options.category || 'all';
+    const rawCategory = options.category || 'all';
+    const category = normalizeCategoryKey(rawCategory);
     const page = Math.max(1, options.page || 1);
     const pageSize = Math.min(25, Math.max(4, options.pageSize || 12));
-    const queryList =
+    const sessionSeed = getSessionSeed();
+    const isMixedFeed = type === 'shorts' || category === 'all' || category === 'trending';
+
+    const rawQueryList =
       type === 'shorts'
         ? SHORTS_QUERIES
         : CATEGORY_QUERIES[category] || [`${category} 4K video`, `${category} Bangladesh`];
+    const queryList = seededShuffle(rawQueryList, `${sessionSeed}_${category}_${type}_queries`);
+    const seedNum = hashSeedStr(`${sessionSeed}_${category}_${type}`);
 
     let cursor: DirectCursor = decodeCursor(options.pageToken || '') || {
-      mode: type !== 'shorts' && (category === 'all' || category === 'trending') ? 'api_chart' : 'api_search',
-      qIdx: 0,
-      rIdx: Math.floor(Math.random() * 4),
-      chartIdx: 0,
+      mode: type !== 'shorts' && isMixedFeed ? 'api_chart' : 'api_search',
+      qIdx: seedNum % queryList.length,
+      rIdx: seedNum % POPULAR_REGION_CODES.length,
+      chartIdx: seedNum % YOUTUBE_CHART_CATEGORY_IDS.length,
       pageToken: '',
       offset: 0,
     };
 
     const seen = new Set<string>();
     const items: any[] = [];
+    const distinctCats = () => new Set(items.map((it) => String(it.categoryId || 'general'))).size;
     let quotaExceeded = false;
     let attempts = 0;
-    const maxAttempts = type === 'shorts' ? 4 : 3;
+    const maxAttempts = isMixedFeed ? 4 : 3;
 
     try {
-      while (items.length < pageSize && attempts < maxAttempts) {
+      if (isMixedFeed && type === 'long' && cursor.mode === 'api_chart') {
+        // Fetch 4 distinct YouTube categories across varied regions in parallel (1 quota unit each)
+        // plus 1 rotated niche search query so every batch contains 5-8+ mixed categories immediately.
+        const chartOffsets = [0, 1, 2, 3];
+        const chartPromises = chartOffsets.map((offset) => {
+          const cIdx = (cursor.chartIdx + offset) % YOUTUBE_CHART_CATEGORY_IDS.length;
+          const rIdx = (cursor.rIdx + offset) % POPULAR_REGION_CODES.length;
+          return callYouTubeDirectApi(
+            'videos',
+            {
+              part: 'snippet,contentDetails,statistics',
+              chart: 'mostPopular',
+              regionCode: POPULAR_REGION_CODES[rIdx] || 'BD',
+              videoCategoryId: YOUTUBE_CHART_CATEGORY_IDS[cIdx] || '0',
+              maxResults: '10',
+            },
+            options.signal
+          );
+        });
+
+        const searchQuery = queryList[cursor.qIdx % queryList.length] || 'Bangladesh documentary travel 4K';
+        const searchPromise = callYouTubeDirectApi(
+          'search',
+          {
+            part: 'snippet',
+            q: searchQuery,
+            type: 'video',
+            maxResults: '10',
+            safeSearch: 'moderate',
+          },
+          options.signal
+        )
+          .then(async (sData) => {
+            const ids = (sData.items || [])
+              .map((it: any) => it?.id?.videoId)
+              .filter((id: string | undefined): id is string => Boolean(id));
+            if (!ids.length) return { items: [] };
+            return callYouTubeDirectApi(
+              'videos',
+              { part: 'snippet,contentDetails,statistics', id: ids.slice(0, 12).join(',') },
+              options.signal
+            );
+          })
+          .catch(() => ({ items: [] }));
+
+        const settled = await Promise.allSettled([...chartPromises, searchPromise]);
+        const allRaw: any[] = [];
+        for (const res of settled) {
+          if (res.status === 'fulfilled') {
+            for (const raw of res.value?.items || []) {
+              allRaw.push(raw);
+            }
+          } else {
+            const err: any = res.reason;
+            if (err?.name === 'AbortError') throw err;
+            if (err?.status === 403 || /quota/i.test(String(err?.message || err?.reason || ''))) {
+              quotaExceeded = true;
+            }
+          }
+        }
+        const chIds = allRaw.map((v: any) => v.snippet?.channelId).filter(Boolean);
+        const chMap = chIds.length > 0 ? await fetchChannelMetaMapDirect(chIds, options.signal) : undefined;
+        for (const raw of allRaw) {
+          if (!raw?.id || seen.has(raw.id) || options.excludeIds?.has(raw.id)) continue;
+          const mapped = mapVideoItem(raw, chMap);
+          seen.add(raw.id);
+          items.push(mapped);
+        }
+        cursor = {
+          mode: 'api_chart',
+          qIdx: (cursor.qIdx + 1) % queryList.length,
+          rIdx: (cursor.rIdx + 3) % POPULAR_REGION_CODES.length,
+          chartIdx: (cursor.chartIdx + 4) % YOUTUBE_CHART_CATEGORY_IDS.length,
+          pageToken: '',
+          offset: 0,
+        };
+      } else if (type === 'shorts') {
+        // Pull 3 distinct Shorts categories per page in parallel so Shorts never repeat a single genre
+        const batchQueries = [0, 1, 2].map(
+          (offset) => queryList[(cursor.qIdx + offset) % queryList.length]
+        );
+        const searchSettled = await Promise.allSettled(
+          batchQueries.map((q) =>
+            callYouTubeDirectApi(
+              'search',
+              {
+                part: 'snippet',
+                q,
+                type: 'video',
+                maxResults: '10',
+                videoDuration: 'short',
+                safeSearch: 'moderate',
+              },
+              options.signal
+            )
+          )
+        );
+        const candidateIds: string[] = [];
+        for (const res of searchSettled) {
+          if (res.status === 'fulfilled') {
+            for (const it of res.value?.items || []) {
+              const id = it?.id?.videoId;
+              if (id && !seen.has(id) && !options.excludeIds?.has(id) && !candidateIds.includes(id)) {
+                candidateIds.push(id);
+              }
+            }
+          } else {
+            const err: any = res.reason;
+            if (err?.name === 'AbortError') throw err;
+            if (err?.status === 403 || /quota/i.test(String(err?.message || err?.reason || ''))) {
+              quotaExceeded = true;
+            }
+          }
+        }
+        if (candidateIds.length > 0) {
+          const vidData = await callYouTubeDirectApi(
+            'videos',
+            { part: 'snippet,contentDetails,statistics', id: candidateIds.slice(0, 30).join(',') },
+            options.signal
+          );
+          const chIds = (vidData.items || []).map((v: any) => v.snippet?.channelId).filter(Boolean);
+          const chMap = chIds.length > 0 ? await fetchChannelMetaMapDirect(chIds, options.signal) : undefined;
+          for (const raw of vidData.items || []) {
+            if (!raw?.id || seen.has(raw.id)) continue;
+            const mapped = mapVideoItem(raw, chMap);
+            if (mapped.durationSeconds <= 0 || mapped.durationSeconds > 180) continue;
+            seen.add(raw.id);
+            items.push(mapped);
+          }
+        }
+        cursor = {
+          mode: 'api_search',
+          qIdx: (cursor.qIdx + batchQueries.length) % queryList.length,
+          rIdx: (cursor.rIdx + 1) % POPULAR_REGION_CODES.length,
+          chartIdx: (cursor.chartIdx + 1) % YOUTUBE_CHART_CATEGORY_IDS.length,
+          pageToken: '',
+          offset: 0,
+        };
+      }
+
+      while (!quotaExceeded && (items.length < pageSize || (isMixedFeed && distinctCats() < 3)) && attempts < maxAttempts) {
         attempts++;
         if (cursor.mode === 'api_chart') {
           const region = POPULAR_REGION_CODES[cursor.rIdx % POPULAR_REGION_CODES.length] || 'BD';
@@ -691,7 +1090,7 @@ export const directYouTubeService = {
               chart: 'mostPopular',
               regionCode: region,
               videoCategoryId: catId,
-              maxResults: String(Math.min(25, pageSize + 6)),
+              maxResults: String(Math.min(18, pageSize + 4)),
               pageToken: cursor.pageToken,
             },
             options.signal
@@ -705,18 +1104,14 @@ export const directYouTubeService = {
             seen.add(raw.id);
             items.push(mapped);
           }
-          if (data.nextPageToken) {
-            cursor = { ...cursor, pageToken: data.nextPageToken };
-          } else {
-            cursor = {
-              mode: attempts % 2 === 1 ? 'api_search' : 'api_chart',
-              qIdx: (cursor.qIdx + 1) % queryList.length,
-              rIdx: (cursor.rIdx + 1) % POPULAR_REGION_CODES.length,
-              chartIdx: (cursor.chartIdx + 1) % YOUTUBE_CHART_CATEGORY_IDS.length,
-              pageToken: '',
-              offset: 0,
-            };
-          }
+          cursor = {
+            mode: attempts % 2 === 1 ? 'api_search' : 'api_chart',
+            qIdx: (cursor.qIdx + 1) % queryList.length,
+            rIdx: (cursor.rIdx + 1) % POPULAR_REGION_CODES.length,
+            chartIdx: (cursor.chartIdx + 1) % YOUTUBE_CHART_CATEGORY_IDS.length,
+            pageToken: '',
+            offset: 0,
+          };
         } else {
           const q = queryList[cursor.qIdx % queryList.length] || 'Bangladesh trending 4K';
           const searchData = await callYouTubeDirectApi(
@@ -725,7 +1120,7 @@ export const directYouTubeService = {
               part: 'snippet',
               q,
               type: 'video',
-              maxResults: String(Math.min(20, pageSize + 6)),
+              maxResults: String(Math.min(18, pageSize + 4)),
               videoDuration: type === 'shorts' ? 'short' : '',
               pageToken: cursor.pageToken,
               safeSearch: 'moderate',
@@ -757,11 +1152,11 @@ export const directYouTubeService = {
           }
 
           cursor = {
-            mode: searchData.nextPageToken ? 'api_search' : (category === 'all' && type !== 'shorts' ? 'api_chart' : 'api_search'),
-            qIdx: searchData.nextPageToken ? cursor.qIdx : (cursor.qIdx + 1) % queryList.length,
+            mode: isMixedFeed && type !== 'shorts' ? 'api_chart' : 'api_search',
+            qIdx: (cursor.qIdx + 1) % queryList.length,
             rIdx: (cursor.rIdx + 1) % POPULAR_REGION_CODES.length,
             chartIdx: (cursor.chartIdx + 1) % YOUTUBE_CHART_CATEGORY_IDS.length,
-            pageToken: searchData.nextPageToken || '',
+            pageToken: searchData.nextPageToken && !isMixedFeed ? searchData.nextPageToken : '',
             offset: 0,
           };
         }
@@ -775,14 +1170,26 @@ export const directYouTubeService = {
     }
 
     if (items.length === 0) {
-      const pool = getFallbackLongPool(category).filter((it) =>
-        type === 'shorts' ? it.durationSeconds <= 180 : true
-      );
+      const pool = getFallbackLongPool(category, {
+        seed: `${sessionSeed}_${category}_${type}_${page}`,
+        excludeIds: options.excludeIds,
+        isShorts: type === 'shorts',
+      }).filter((it) => (type === 'shorts' ? it.durationSeconds <= 180 : true));
       const start = ((page - 1) * pageSize) % Math.max(1, pool.length);
       const slice = pool.slice(start, start + pageSize);
       return {
         items: slice,
-        nextPageToken: pool.length > pageSize ? encodeCursor({ mode: 'catalog', qIdx: 0, rIdx: 0, chartIdx: 0, pageToken: '', offset: start + pageSize }) : null,
+        nextPageToken:
+          pool.length > pageSize
+            ? encodeCursor({
+                mode: 'catalog',
+                qIdx: 0,
+                rIdx: 0,
+                chartIdx: 0,
+                pageToken: '',
+                offset: start + pageSize,
+              })
+            : null,
         page,
         hasMore: pool.length > pageSize,
         category,
@@ -791,9 +1198,17 @@ export const directYouTubeService = {
       };
     }
 
+    const diversified = isMixedFeed
+      ? mixDiverseCategories(items, {
+          limit: pageSize,
+          minCreatorGap: 2,
+          seed: `${sessionSeed}_${category}_${type}_${page}`,
+        })
+      : items.slice(0, pageSize);
+
     const nextTok = encodeCursor(cursor);
     return {
-      items: items.slice(0, pageSize),
+      items: diversified,
       nextPageToken: nextTok,
       page,
       hasMore: true,
@@ -920,6 +1335,53 @@ export const directYouTubeService = {
     }
   },
 
+  async searchLiveBroadcastDirect(query: string, youtubeChannelId?: string): Promise<{
+    videoId: string;
+    title: string;
+    channelAvatar?: string;
+  } | null> {
+    try {
+      const params: Record<string, string> = {
+        part: 'snippet',
+        eventType: 'live',
+        type: 'video',
+        maxResults: '4',
+      };
+      if (youtubeChannelId && youtubeChannelId.startsWith('UC')) {
+        params.channelId = youtubeChannelId;
+      } else {
+        params.q = query;
+      }
+      const res = await callYouTubeDirectApi('search', params);
+      const first = (res.items || []).find((it: any) => Boolean(it?.id?.videoId));
+      if (first?.id?.videoId) {
+        return {
+          videoId: first.id.videoId,
+          title: first.snippet?.title || query,
+          channelAvatar: first.snippet?.thumbnails?.medium?.url || '',
+        };
+      }
+    } catch {
+      // Fallback to channel uploads if live search quota limited
+    }
+    if (youtubeChannelId && youtubeChannelId.startsWith('UC')) {
+      try {
+        const profile = await this.getChannelProfile(youtubeChannelId);
+        const latest = profile.videos?.[0];
+        if (latest) {
+          return {
+            videoId: latest.youtubeId || latest.id,
+            title: latest.title,
+            channelAvatar: profile.channel.avatar,
+          };
+        }
+      } catch {
+        // Ignore and let caller use verified fallback ID
+      }
+    }
+    return null;
+  },
+
   async getLiveStreams(pageToken = '', q = ''): Promise<{
     items: LongVideo[];
     nextPageToken?: string | null;
@@ -933,12 +1395,12 @@ export const directYouTubeService = {
         eventType: 'live',
         type: 'video',
         maxResults: '18',
-        q: q.trim() || 'Bangladesh live news music nature cam',
+        q: q.trim() || 'Bangladesh live news bangla song live',
         pageToken,
       });
       const ids = (searchData.items || []).map((it: any) => it?.id?.videoId).filter(Boolean);
       if (!ids.length) {
-        return { items: [], nextPageToken: null };
+        return { items: getFallbackLiveStreams(q), nextPageToken: null };
       }
       const vidData = await callYouTubeDirectApi('videos', {
         part: 'snippet,contentDetails,statistics,liveStreamingDetails',
@@ -963,16 +1425,17 @@ export const directYouTubeService = {
           tags: ['LIVE'],
         };
       });
+      if (items.length > 0) {
+        writeLocalCache(YT_DIRECT_LIVE_CACHE_KEY, items);
+      }
       return {
-        items,
+        items: items.length > 0 ? items : getFallbackLiveStreams(q),
         nextPageToken: searchData.nextPageToken || null,
       };
-    } catch (err: any) {
+    } catch {
       return {
-        items: [],
+        items: getFallbackLiveStreams(q),
         nextPageToken: null,
-        error: 'LIVE_FETCH_NOTICE',
-        message: err?.message || 'Unable to load live streams right now.',
       };
     }
   },

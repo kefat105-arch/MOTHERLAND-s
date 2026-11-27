@@ -94,16 +94,16 @@ export const Header: React.FC<HeaderProps> = ({
             <Search className="w-3.5 h-3.5 min-[375px]:w-4 min-[375px]:h-4 sm:w-4.5 sm:h-4.5" />
           </button>
 
-          {/* MOTHERLAND WAVE */}
+          {/* MOTHERLAND Messenger */}
           <button
             type="button"
             onClick={currentUser ? onOpenMessages : onOpenAuth}
             className="relative w-7 h-7 min-[375px]:w-8 min-[375px]:h-8 sm:w-10 sm:h-10 rounded-xl bg-[var(--bg-surface)] hover:bg-[var(--bg-surface-alt)] border border-[var(--border-subtle)] flex items-center justify-center text-[var(--text-primary)] transition-colors shrink-0"
-            title="MOTHERLAND WAVE"
-            aria-label="MOTHERLAND WAVE"
+            title="MOTHERLAND Messenger & Friends"
+            aria-label="MOTHERLAND Messenger"
             data-testid="header-wave-btn"
           >
-            <WaveLogo size={17} />
+            <WaveLogo size={18} />
             {currentUser && unreadMessages > 0 && (
               <span
                 data-testid="unread-messages-badge"

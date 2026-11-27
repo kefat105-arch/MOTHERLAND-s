@@ -118,6 +118,7 @@ import {
 import {
   filterUnsuppressed,
   recordWatchedSuppression,
+  rotateSessionSeed,
   WATCH_SUPPRESSED_EVENT,
 } from '../../services/watchSuppression';
 import { api } from '../../api';
@@ -173,7 +174,7 @@ function mapApiItemToUnifiedVideo(item: any): UnifiedVideo {
       : 'YouTube',
     playbackAvailability: 'playable_embed',
     aspectRatio: '16:9',
-    category: 'bangladesh',
+    category: String(item?.categoryLabel || item?.categoryId || 'Trending'),
     description: String(item?.description || ''),
     sourceMetadata: {
       isOfficialEmbed: true,
@@ -208,11 +209,11 @@ export const YouTubeFullExperience: React.FC<YouTubeFullExperienceProps> = ({
   const [feedError, setFeedError] = useState<string | null>(null);
   const [exhaustedReason, setExhaustedReason] = useState<string | null>(null);
   const [feedMode, setFeedMode] = useState<'category' | 'search'>('category');
-  const [activeCategory, setActiveCategory] = useState<string>('home');
+  const [activeCategory, setActiveCategory] = useState<string>('all');
   const [isLoadingInitial, setIsLoadingInitial] = useState(true);
   const [isFetchingMore, setIsFetchingMore] = useState(false);
   const [isRefreshing, setIsRefreshing] = useState(false);
-  const [selectedChip, setSelectedChip] = useState('🔥 ট্রেন্ডিং বাংলাদেশ');
+  const [selectedChip, setSelectedChip] = useState('✨ সব ক্যাটাগরি মিক্স');
   const [activeQuery, setActiveQuery] = useState('');
   const [copiedNotice, setCopiedNotice] = useState<string | null>(null);
   const [actionNotice, setActionNotice] = useState<string | null>(null);
@@ -279,17 +280,19 @@ export const YouTubeFullExperience: React.FC<YouTubeFullExperienceProps> = ({
   const activeVideoRef = useRef<UnifiedVideo | null>(activeVideo);
   activeVideoRef.current = activeVideo;
 
-  // 9 Discovery Chips
-  const discoveryChips = [
-    { label: '🔥 ট্রেন্ডিং বাংলাদেশ', q: 'Bangladesh trending music news' },
-    { label: '⚡ জনপ্রিয় ভিডিও', q: 'Most viewed viral videos 2026' },
-    { label: '🎵 কোক স্টুডিও বাংলা', q: 'Coke Studio Bangla' },
-    { label: '🎭 বাংলা নাটক', q: 'Bangla Natok' },
-    { label: '🏏 বাংলাদেশ ক্রিকেট', q: 'Bangladesh Cricket Tigers match highlights' },
-    { label: '🎓 শিক্ষা ও প্রযুক্তি', q: 'Bangla educational documentary science' },
-    { label: '📰 সংবাদ ও খবর', q: 'Bangladesh breaking news updates' },
-    { label: '🏛️ সুন্দরবন ও ভ্রমণ', q: 'Sundarbans Bangladesh travel documentary' },
-    { label: '🎮 গেমিং ও লাইভ', q: 'Top gaming highlights stream' },
+  // Discovery Chips (All mixed genres + focused categories)
+  const discoveryChips: Array<{ label: string; cat?: string; q?: string }> = [
+    { label: '✨ সব ক্যাটাগরি মিক্স', cat: 'all' },
+    { label: '🔥 ট্রেন্ডিং বাংলাদেশ', cat: 'trending' },
+    { label: '🎵 কোক স্টুডিও ও গান', cat: 'music' },
+    { label: '😂 বাংলা নাটক ও কমেডি', cat: 'comedy' },
+    { label: '🏏 ক্রিকেট ও খেলাধুলা', cat: 'sports' },
+    { label: '🔬 বিজ্ঞান ও প্রযুক্তি', cat: 'tech' },
+    { label: '🌍 ভ্রমণ ও প্রকৃতি', cat: 'nature' },
+    { label: '🍔 খাবার ও রান্না', cat: 'food' },
+    { label: '🎮 গেমিং ও লাইভ', cat: 'gaming' },
+    { label: '📰 সংবাদ ও তথ্যচিত্র', cat: 'news' },
+    { label: '🇧🇩 বাংলাদেশ স্পেশাল', cat: 'bangla' },
   ];
 
   // Refresh studio videos, search history & real notifications
@@ -597,8 +600,8 @@ export const YouTubeFullExperience: React.FC<YouTubeFullExperienceProps> = ({
   // Initial feed load on clean Browse Grid (activeVideo remains null!)
   useEffect(() => {
     setFeedMode('category');
-    setActiveCategory('home');
-    void loadCategoryOrSearchFeed({ mode: 'category', category: 'home', refresh: true });
+    setActiveCategory('all');
+    void loadCategoryOrSearchFeed({ mode: 'category', category: 'all', refresh: true });
     return () => {
       feedAbortRef.current?.abort();
     };
@@ -745,6 +748,7 @@ export const YouTubeFullExperience: React.FC<YouTubeFullExperienceProps> = ({
   const handleRefreshFeed = useCallback(async () => {
     if (isRefreshing) return;
     setIsRefreshing(true);
+    rotateSessionSeed();
     if (!activeVideoRef.current) {
       window.scrollTo({ top: 0, behavior: 'smooth' });
     }
@@ -753,10 +757,9 @@ export const YouTubeFullExperience: React.FC<YouTubeFullExperienceProps> = ({
       activeNav === 'trending' ||
       activeNav === 'music' ||
       activeNav === 'gaming' ||
-      activeNav === 'sports' ||
-      activeNav === 'explore'
+      activeNav === 'sports'
         ? activeNav
-        : 'home';
+        : 'all';
     setFeedMode('category');
     setActiveCategory(cat);
 
@@ -767,7 +770,7 @@ export const YouTubeFullExperience: React.FC<YouTubeFullExperienceProps> = ({
         refresh: true,
         silent: Boolean(activeVideoRef.current),
       });
-      setStudioNotice('YouTube feed refreshed with fresh videos!');
+      setStudioNotice('YouTube feed refreshed with fresh mixed videos!');
       setTimeout(() => setStudioNotice(null), 2600);
     } finally {
       setIsRefreshing(false);
@@ -824,20 +827,19 @@ export const YouTubeFullExperience: React.FC<YouTubeFullExperienceProps> = ({
 
       if (section === 'home') {
         setFeedMode('category');
-        setActiveCategory('home');
-        void loadCategoryOrSearchFeed({ mode: 'category', category: 'home', refresh: true });
+        setActiveCategory('all');
+        setSelectedChip('✨ সব ক্যাটাগরি মিক্স');
+        void loadCategoryOrSearchFeed({ mode: 'category', category: 'all', refresh: true });
       } else if (section === 'shorts') {
         setYtSubRefreshSignal((s) => s + 1);
       } else if (section === 'studio' || section === 'my_uploads' || section === 'my_channel') {
         setStudioVideos(getStudioUploadedVideos());
         void loadChannelVideos();
       } else if (section === 'saved_videos') {
-        if (api.getToken()) {
-          api
-            .getSavedCollection()
-            .then((res) => setSavedVideosList(res.videos || []))
-            .catch(() => {});
-        }
+        api
+          .getSavedCollection()
+          .then((res) => setSavedVideosList(res.videos || []))
+          .catch(() => {});
       } else if (
         section === 'trending' ||
         section === 'music' ||
@@ -1181,11 +1183,14 @@ export const YouTubeFullExperience: React.FC<YouTubeFullExperienceProps> = ({
                     onClick={() => {
                       setSelectedChip(chip.label);
                       setActiveVideo(null);
-                      if (idx === 0) {
+                      if (chip.cat) {
+                        if (chip.cat === 'all') {
+                          rotateSessionSeed();
+                        }
                         setFeedMode('category');
-                        setActiveCategory('home');
-                        void loadCategoryOrSearchFeed({ mode: 'category', category: 'home', refresh: true });
-                      } else {
+                        setActiveCategory(chip.cat);
+                        void loadCategoryOrSearchFeed({ mode: 'category', category: chip.cat, refresh: true });
+                      } else if (chip.q) {
                         setFeedMode('search');
                         setActiveQuery(chip.q);
                         void loadCategoryOrSearchFeed({ mode: 'search', query: chip.q, refresh: true });
@@ -1348,8 +1353,8 @@ export const YouTubeFullExperience: React.FC<YouTubeFullExperienceProps> = ({
                             setActionNotice('Channel ID unavailable for this video.');
                             return;
                           }
-                          if (!api.getToken()) {
-                            setActionNotice('Sign in to MOTHERLAND & connect Google account to subscribe.');
+                          if (!api.getToken() && !authUser?.accessToken) {
+                            setActionNotice('Connect your Google account to subscribe.');
                             return;
                           }
                           const prev = Boolean(subscribedChannels[activeVideo.creatorName]);
@@ -1379,8 +1384,8 @@ export const YouTubeFullExperience: React.FC<YouTubeFullExperienceProps> = ({
                       <button
                         type="button"
                         onClick={async () => {
-                          if (!api.getToken()) {
-                            setActionNotice('Sign in & connect Google account to like YouTube videos.');
+                          if (!api.getToken() && !authUser?.accessToken) {
+                            setActionNotice('Connect your Google account to like YouTube videos.');
                             return;
                           }
                           const next = !likedVideos[activeVideo.videoId];
@@ -1514,8 +1519,8 @@ export const YouTubeFullExperience: React.FC<YouTubeFullExperienceProps> = ({
                         e.preventDefault();
                         const text = newCommentText.trim();
                         if (!text || isPostingComment) return;
-                        if (!api.getToken()) {
-                          setActionNotice('Sign in & connect Google account to post comments on YouTube.');
+                        if (!api.getToken() && !authUser?.accessToken) {
+                          setActionNotice('Connect your Google account to post comments on YouTube.');
                           return;
                         }
                         setIsPostingComment(true);
