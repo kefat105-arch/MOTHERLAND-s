@@ -22,7 +22,10 @@ export function rotateSessionSeed(): string {
   return sessionSeed;
 }
 
-// In-memory session-only tracker of recently displayed items (clears on app reload)
+export const SEEN_IMPRESSIONS_BASE_KEY = 'motherland_seen_impressions_v1';
+export const SEEN_IMPRESSIONS_TTL_MS = 72 * 60 * 60 * 1000; // Remember seen items for 72 hours across app restarts
+
+// In-memory session-only tracker of recently displayed items (synced with persistent impression registry)
 const sessionShownFeedIds: Record<string, string[]> = {
   home: [],
   video: [],
@@ -38,6 +41,12 @@ function getStorageKey(): string {
   return activeWatchUserId
     ? `${WATCH_SUPPRESSION_BASE_KEY}_${activeWatchUserId}`
     : `${WATCH_SUPPRESSION_BASE_KEY}_guest`;
+}
+
+function getImpressionsStorageKey(): string {
+  return activeWatchUserId
+    ? `${SEEN_IMPRESSIONS_BASE_KEY}_${activeWatchUserId}`
+    : `${SEEN_IMPRESSIONS_BASE_KEY}_guest`;
 }
 
 interface SuppressedMap {
@@ -154,6 +163,52 @@ export function getSuppressedIdsHeaderValue(limit = 500): string {
     .join(',');
 }
 
+interface ImpressionEntry {
+  t: number; // seenAt epoch ms
+  b: string; // bucket
+}
+
+function readPersistentImpressions(): Record<string, ImpressionEntry> {
+  if (typeof window === 'undefined') return {};
+  try {
+    const raw = localStorage.getItem(getImpressionsStorageKey());
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return {};
+    const cutoff = Date.now() - SEEN_IMPRESSIONS_TTL_MS;
+    const cleaned: Record<string, ImpressionEntry> = {};
+    let changed = false;
+    for (const [id, entry] of Object.entries(parsed)) {
+      const e = entry as Partial<ImpressionEntry> | null;
+      if (id && e && typeof e.t === 'number' && e.t > cutoff) {
+        cleaned[id] = { t: e.t, b: typeof e.b === 'string' ? e.b : 'home' };
+      } else {
+        changed = true;
+      }
+    }
+    if (changed) {
+      localStorage.setItem(getImpressionsStorageKey(), JSON.stringify(cleaned));
+    }
+    return cleaned;
+  } catch {
+    return {};
+  }
+}
+
+function writePersistentImpressions(map: Record<string, ImpressionEntry>): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const entries = Object.entries(map)
+      .sort((a, b) => b[1].t - a[1].t)
+      .slice(0, 1500);
+    const trimmed: Record<string, ImpressionEntry> = {};
+    for (const [k, v] of entries) trimmed[k] = v;
+    localStorage.setItem(getImpressionsStorageKey(), JSON.stringify(trimmed));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
 export function recordShownFeedIds(
   bucket: 'home' | 'video' | 'shorts' | 'youtube',
   ids: Array<string | undefined | null>
@@ -162,24 +217,63 @@ export function recordShownFeedIds(
     .map((id) => normalizeSuppressId(id))
     .filter((v): v is string => Boolean(v));
   if (clean.length === 0) return;
+
   const existing = sessionShownFeedIds[bucket] || [];
-  const merged = [...clean, ...existing.filter((x) => !clean.includes(x))].slice(0, 400);
+  const merged = [...clean, ...existing.filter((x) => !clean.includes(x))].slice(0, 500);
   sessionShownFeedIds[bucket] = merged;
+
+  const persistent = readPersistentImpressions();
+  const now = Date.now();
+  for (const id of clean) {
+    persistent[id] = { t: now, b: bucket };
+  }
+  writePersistentImpressions(persistent);
 }
 
-export function getRecentlyShownIds(bucket: 'home' | 'video' | 'shorts' | 'youtube'): string[] {
-  return [...(sessionShownFeedIds[bucket] || [])];
+export function getRecentlyShownIds(
+  bucket: 'home' | 'video' | 'shorts' | 'youtube',
+  includeCrossBucket = true
+): string[] {
+  const mem = sessionShownFeedIds[bucket] || [];
+  const persistent = readPersistentImpressions();
+  const ordered = new Set<string>(mem);
+
+  const sortedPersistent = Object.entries(persistent)
+    .filter(([, entry]) => {
+      if (!includeCrossBucket) return entry.b === bucket;
+      if (bucket === 'shorts') return entry.b === 'shorts';
+      return entry.b !== 'shorts';
+    })
+    .sort((a, b) => b[1].t - a[1].t);
+
+  for (const [id] of sortedPersistent) {
+    ordered.add(id);
+  }
+
+  return Array.from(ordered).slice(0, 800);
 }
 
 export function clearRecentlyShownIds(bucket?: 'home' | 'video' | 'shorts' | 'youtube'): void {
   if (bucket) {
     sessionShownFeedIds[bucket] = [];
+    const persistent = readPersistentImpressions();
+    for (const [id, entry] of Object.entries(persistent)) {
+      if (entry.b === bucket) delete persistent[id];
+    }
+    writePersistentImpressions(persistent);
     return;
   }
   sessionShownFeedIds.home = [];
   sessionShownFeedIds.video = [];
   sessionShownFeedIds.shorts = [];
   sessionShownFeedIds.youtube = [];
+  if (typeof window !== 'undefined') {
+    try {
+      localStorage.removeItem(getImpressionsStorageKey());
+    } catch {
+      // ignore
+    }
+  }
 }
 
 export function isVideoSuppressed(

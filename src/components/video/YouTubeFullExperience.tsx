@@ -117,10 +117,12 @@ import {
 } from '../../services/youtubeAuthService';
 import {
   filterUnsuppressed,
+  recordShownFeedIds,
   recordWatchedSuppression,
   rotateSessionSeed,
   WATCH_SUPPRESSED_EVENT,
 } from '../../services/watchSuppression';
+import { recordFeedSignal } from '../../services/feedIntelligence';
 import { api } from '../../api';
 import type { SavedVideoItem } from '../../types';
 import { YouTubeShortsFeed } from './YouTubeShortsFeed';
@@ -280,10 +282,12 @@ export const YouTubeFullExperience: React.FC<YouTubeFullExperienceProps> = ({
   const activeVideoRef = useRef<UnifiedVideo | null>(activeVideo);
   activeVideoRef.current = activeVideo;
 
-  // Discovery Chips (All mixed genres + focused categories)
+  // Discovery Chips (All mixed genres + South Asia BD/Kolkata/India/Nepal + Global categories)
   const discoveryChips: Array<{ label: string; cat?: string; q?: string }> = [
     { label: '✨ সব ক্যাটাগরি মিক্স', cat: 'all' },
-    { label: '🔥 ট্রেন্ডিং বাংলাদেশ', cat: 'trending' },
+    { label: '🇧🇩 বাংলা ও কলকাতা', cat: 'bangla' },
+    { label: '🇮🇳 হিন্দি ও বলিউড', q: 'Hindi song Bollywood India Nepal trending' },
+    { label: '🔥 ট্রেন্ডিং', cat: 'trending' },
     { label: '🎵 কোক স্টুডিও ও গান', cat: 'music' },
     { label: '😂 বাংলা নাটক ও কমেডি', cat: 'comedy' },
     { label: '🏏 ক্রিকেট ও খেলাধুলা', cat: 'sports' },
@@ -292,7 +296,6 @@ export const YouTubeFullExperience: React.FC<YouTubeFullExperienceProps> = ({
     { label: '🍔 খাবার ও রান্না', cat: 'food' },
     { label: '🎮 গেমিং ও লাইভ', cat: 'gaming' },
     { label: '📰 সংবাদ ও তথ্যচিত্র', cat: 'news' },
-    { label: '🇧🇩 বাংলাদেশ স্পেশাল', cat: 'bangla' },
   ];
 
   // Refresh studio videos, search history & real notifications
@@ -457,6 +460,16 @@ export const YouTubeFullExperience: React.FC<YouTubeFullExperienceProps> = ({
     const watchedTarget = activeVideo;
     const timer = window.setTimeout(() => {
       recordWatchedSuppression(watchedTarget.id, watchedTarget.videoId);
+      recordFeedSignal({
+        signalType: 'watch_progress',
+        videoId: watchedTarget.videoId,
+        creatorId: String(watchedTarget.sourceMetadata?.channelId || watchedTarget.creatorName || ''),
+        creatorName: watchedTarget.creatorName,
+        title: watchedTarget.title,
+        categoryId: watchedTarget.category,
+        watchSeconds: 10,
+        durationSeconds: 60,
+      });
       if (api.getToken()) {
         api
           .recordWatchProgress({
@@ -569,6 +582,10 @@ export const YouTubeFullExperience: React.FC<YouTubeFullExperienceProps> = ({
           }
         }
 
+        if (uniqueVideos.length > 0) {
+          recordShownFeedIds('youtube', uniqueVideos.map((v) => v.videoId));
+        }
+
         if (uniqueVideos.length > 0 || !opts.silent) {
           setVideos((prev) => {
             const currentActive = activeVideoRef.current;
@@ -663,6 +680,7 @@ export const YouTubeFullExperience: React.FC<YouTubeFullExperienceProps> = ({
       }
 
       if (newItems.length > 0) {
+        recordShownFeedIds('youtube', newItems.map((v) => v.videoId));
         setVideos((prev) => [...prev, ...newItems]);
       }
       setFeedPage(nextPageNum);
@@ -720,6 +738,7 @@ export const YouTubeFullExperience: React.FC<YouTubeFullExperienceProps> = ({
     if (!term) return;
 
     addYouTubeSearchHistory(term);
+    recordFeedSignal({ signalType: 'search', searchQuery: term });
     setSearchHistory(getYouTubeSearchHistory());
     setActiveQuery(term);
     setActiveVideo(null);

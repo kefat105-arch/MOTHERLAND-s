@@ -169,7 +169,7 @@ export interface Post {
   categoryId?: string;
   categoryLabel?: string;
   subcategory?: string;
-  language?: 'bn' | 'en' | 'global';
+  language?: 'bn' | 'hi' | 'en' | 'global';
   audience: 'public' | 'friends' | 'only_me';
   createdAt: string;
   isEdited?: boolean;
@@ -922,7 +922,7 @@ export interface RecommendationSignalPayload {
   subcategory?: string;
   title?: string;
   tags?: string[];
-  language?: 'bn' | 'en' | 'global';
+  language?: 'bn' | 'hi' | 'en' | 'global';
   watchSeconds?: number;
   durationSeconds?: number;
   searchQuery?: string;

@@ -126,10 +126,12 @@ import {
 } from './fire/MotherlandIcons';
 import {
   filterUnsuppressed,
+  getRecentlyShownIds,
   recordShownFeedIds,
   rotateSessionSeed,
   WATCH_SUPPRESSED_EVENT,
 } from '../services/watchSuppression';
+import { recordFeedSignal } from '../services/feedIntelligence';
 import type { CreatorProfileTarget } from './CreatorProfileModal';
 import {
   CollapsibleDescription,
@@ -159,11 +161,19 @@ interface VideoSectionProps {
 }
 
 function interleaveMixedVideos(ytItems: LongVideo[], localItems: LongVideo[]): LongVideo[] {
+  const recentSet = new Set(getRecentlyShownIds('video'));
+  const orderedLocal =
+    recentSet.size > 0 && localItems.length > 1
+      ? [
+          ...localItems.filter((v) => !recentSet.has(v.youtubeId || v.id) && !recentSet.has(v.id)),
+          ...localItems.filter((v) => recentSet.has(v.youtubeId || v.id) || recentSet.has(v.id)),
+        ]
+      : localItems;
   const result: LongVideo[] = [];
   const seen = new Set<string>();
   let yi = 0;
   let li = 0;
-  while (yi < ytItems.length || li < localItems.length) {
+  while (yi < ytItems.length || li < orderedLocal.length) {
     for (let k = 0; k < 2 && yi < ytItems.length; k++) {
       const item = ytItems[yi++];
       const key = item.youtubeId || item.id;
@@ -172,8 +182,8 @@ function interleaveMixedVideos(ytItems: LongVideo[], localItems: LongVideo[]): L
         result.push(item);
       }
     }
-    if (li < localItems.length) {
-      const item = localItems[li++];
+    if (li < orderedLocal.length) {
+      const item = orderedLocal[li++];
       const key = item.youtubeId || item.id;
       if (key && !seen.has(key)) {
         seen.add(key);
@@ -187,7 +197,8 @@ function interleaveMixedVideos(ytItems: LongVideo[], localItems: LongVideo[]): L
 const CATEGORIES = [
   { id: 'all', label: 'All Mix' },
   { id: 'trending', label: 'Trending' },
-  { id: 'bangla', label: 'Bangla' },
+  { id: 'bangla', label: 'Bangla / BD' },
+  { id: 'hindi', label: 'Hindi / IN' },
   { id: 'music', label: 'Music' },
   { id: 'comedy', label: 'Comedy' },
   { id: 'sports', label: 'Sports' },
@@ -197,6 +208,8 @@ const CATEGORIES = [
   { id: 'food', label: 'Food' },
   { id: 'travel', label: 'Travel' },
   { id: 'gaming', label: 'Gaming' },
+  { id: 'education', label: 'Education' },
+  { id: 'entertainment', label: 'Entertainment' },
   { id: 'news', label: 'News' },
 ];
 
@@ -551,6 +564,7 @@ export const VideoSection: React.FC<VideoSectionProps> = ({
     setShowHistory(false);
     setIsLiveViewOpen(false);
     if (isWatchPageOpen) onMinimizeWatch();
+    recordFeedSignal({ signalType: 'search', searchQuery: clean });
 
     if (!searchHistory.includes(clean)) {
       setSearchHistory((prev) => [clean, ...prev.slice(0, 5)]);
@@ -801,6 +815,15 @@ export const VideoSection: React.FC<VideoSectionProps> = ({
 
   const handleToggleWatchLike = async (video: LongVideo, currentlyLiked: boolean, currentlyDisliked: boolean) => {
     setWatchActionNotice(null);
+    if (!currentlyLiked) {
+      recordFeedSignal({
+        signalType: 'like',
+        videoId: video.youtubeId || video.id,
+        creatorId: video.channel?.id,
+        creatorName: video.channel?.title,
+        title: video.title,
+      });
+    }
     if (video.source === 'youtube') {
       if (!api.getToken()) {
         setWatchActionNotice({

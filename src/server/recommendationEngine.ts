@@ -436,9 +436,21 @@ export function scoreAndDistributeFeedPosts(
     score += Math.max(-12, Math.min(18, subAffinity * 0.55 * stageMult));
     score += Math.max(-20, Math.min(28, creatorAffinity * 0.7 * stageMult));
 
-    // 3. Language preference
+    // 3. Language preference (Bangla & Hindi/South Asia primary baseline + dynamic user adaptation)
     const langAffinity = profile?.languageScores?.[classification.language] || 0;
-    score += Math.max(-4, Math.min(8, langAffinity * 0.5));
+    const totalLangSignals = Object.values(profile?.languageScores || {}).reduce(
+      (sum, val) => sum + Math.max(0, Number(val) || 0),
+      0
+    );
+    if (totalLangSignals < 10) {
+      if (classification.language === 'bn') score += 14;
+      else if (classification.language === 'hi') score += 9;
+      else if (classification.language === 'en') score += 1;
+    } else {
+      if (classification.language === 'bn') score += 5;
+      else if (classification.language === 'hi') score += 3;
+    }
+    score += Math.max(-6, Math.min(18, langAffinity * 0.75));
 
     // 4. Keyword / Search interest match
     const lowerText = `${enrichedPost.content || ''} ${(enrichedPost.hashtags || []).join(' ')}`.toLowerCase();

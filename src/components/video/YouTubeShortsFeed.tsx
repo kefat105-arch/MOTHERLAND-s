@@ -34,6 +34,7 @@ import {
   rotateSessionSeed,
   WATCH_SUPPRESSED_EVENT,
 } from '../../services/watchSuppression';
+import { recordFeedSignal } from '../../services/feedIntelligence';
 import { FireLikeIcon, FireDislikeIcon, TalkIcon, BoostIcon } from '../fire/MotherlandIcons';
 import { FireEmojiPicker } from '../fire/FireEmojiPicker';
 import { FireRichText } from '../fire/FireRichText';
@@ -109,6 +110,8 @@ export const YouTubeShortsFeed: React.FC<YouTubeShortsFeedProps> = ({
   const ytSlotReadyIdRef = useRef<[string, string]>(['', '']);
   const switchStartMsRef = useRef<number>(performance.now());
   const metricLoggedIdRef = useRef<string>('');
+  const shortStartedAtRef = useRef<number>(Date.now());
+  const shortSignalSentRef = useRef<string>('');
 
   const mapFeedItemToShort = (item: any): UnifiedVideo | null => {
     if (typeof item.durationSeconds !== 'number' || item.durationSeconds <= 0 || item.durationSeconds > 180) {
@@ -247,12 +250,23 @@ export const YouTubeShortsFeed: React.FC<YouTubeShortsFeedProps> = ({
 
   useEffect(() => {
     if (!activeShortForTrack) return;
+    shortStartedAtRef.current = Date.now();
+    shortSignalSentRef.current = '';
     [shorts[currentIndex + 1], shorts[currentIndex + 2], shorts[currentIndex + 3]].forEach((upcoming) => {
       if (upcoming?.thumbnailUrl) warmVideoThumbnail(upcoming.thumbnailUrl);
     });
     const timer = window.setTimeout(() => {
       if (isPlaying) {
         recordWatchedSuppression(activeShortForTrack.id, activeShortForTrack.videoId);
+        shortSignalSentRef.current = activeShortForTrack.videoId;
+        recordFeedSignal({
+          signalType: 'watch_progress',
+          videoId: activeShortForTrack.videoId,
+          creatorName: activeShortForTrack.creatorName,
+          title: activeShortForTrack.title,
+          watchSeconds: 5,
+          durationSeconds: 30,
+        });
       }
     }, 4000);
     return () => window.clearTimeout(timer);
@@ -456,6 +470,19 @@ export const YouTubeShortsFeed: React.FC<YouTubeShortsFeedProps> = ({
 
   // Navigate to next short
   const goToNextShort = useCallback(() => {
+    const current = shorts[currentIndex];
+    const elapsedSec = (Date.now() - shortStartedAtRef.current) / 1000;
+    if (current && elapsedSec > 0.25 && elapsedSec < 3 && shortSignalSentRef.current !== current.videoId) {
+      shortSignalSentRef.current = current.videoId;
+      recordFeedSignal({
+        signalType: 'skip',
+        videoId: current.videoId,
+        creatorName: current.creatorName,
+        title: current.title,
+        watchSeconds: Math.round(elapsedSec),
+        durationSeconds: 30,
+      });
+    }
     if (currentIndex < shorts.length - 1) {
       setCurrentIndex((prev) => prev + 1);
       setIsPlaying(true);
@@ -464,7 +491,7 @@ export const YouTubeShortsFeed: React.FC<YouTubeShortsFeedProps> = ({
         fetchMoreShorts();
       }
     }
-  }, [currentIndex, shorts.length, fetchMoreShorts]);
+  }, [currentIndex, shorts, fetchMoreShorts]);
 
   // Navigate to previous short
   const goToPreviousShort = useCallback(() => {

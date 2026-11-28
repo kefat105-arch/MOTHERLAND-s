@@ -948,10 +948,14 @@ function decodeFeedCursor(raw: string): FeedCursor | null {
   }
 }
 
-const POPULAR_REGION_CODES = ['BD', 'IN', 'US', 'GB', 'JP', 'KR', 'DE', 'FR', 'BR', 'CA', 'SG', 'MY', 'AU', 'ID'];
+const POPULAR_REGION_CODES = ['BD', 'IN', 'NP', 'US', 'GB', 'PK', 'AE', 'SA', 'MY', 'SG', 'KR', 'JP', 'ID', 'BR', 'CA', 'AU', 'DE', 'FR'];
 
 const SHORTS_DISCOVERY_QUERIES = [
   'Bangladesh travel nature #shorts',
+  'Bangla song status Bangladesh #shorts',
+  'Kolkata Bengali vlog comedy #shorts',
+  'Hindi trending Bollywood song India #shorts',
+  'Nepal Himalayas Kathmandu scenic #shorts',
   'science experiment amazing #shorts',
   'technology AI gadgets #shorts',
   'space universe astronomy #shorts',
@@ -979,15 +983,24 @@ const SHORTS_DISCOVERY_QUERIES = [
   'Dhaka village Bangladesh #shorts',
   'gaming esports clips #shorts',
   'robotics engineering #shorts',
+  'kids science magic craft #shorts',
+  'ASMR relaxing kinetic sand #shorts',
+  'river fishing village life Bangladesh #shorts',
+  'classical dance stage performance India #shorts',
 ];
 
 const CATEGORY_DISCOVERY_QUERIES: Record<string, string[]> = {
   all: [
     'Bangladesh documentary travel 4K',
+    'Coke Studio Bangla live song',
+    'Kolkata Bengali music travel vlog',
+    'Hindi trending song Bollywood acoustic India',
+    'Nepal Himalayas Kathmandu travel documentary 4K',
     '4K nature documentary',
     'Dhaka city life street food vlog',
     'technology engineering explained',
     'Bangladesh cricket highlights',
+    'India ISRO space science technology',
     'live acoustic concert session',
     'Sajek Valley Bangladesh travel',
     'science space documentary 4K',
@@ -1005,6 +1018,7 @@ const CATEGORY_DISCOVERY_QUERIES: Record<string, string[]> = {
     'Sajek Valley Bangladesh travel',
     'Bangla folk acoustic session',
     'Dhaka Bangladesh travel vlog',
+    'Kolkata Bengali vlog music cinema',
     'Cox Bazar Sundarbans 4K nature',
     'Sylhet tea garden Bangladesh',
     'Bangladesh cricket highlights',
@@ -1014,11 +1028,22 @@ const CATEGORY_DISCOVERY_QUERIES: Record<string, string[]> = {
     'Padma Bridge Bangladesh',
     'Bangladesh village life 4K',
   ],
+  hindi: [
+    'Hindi trending song official India',
+    'Bollywood acoustic unplugged session India',
+    'India travel documentary Himalayas Kerala 4K',
+    'Indian street food tour Mumbai Delhi 4K',
+    'Hindi comedy standup family show India',
+    'India cricket highlights match moments',
+    'Nepal Kathmandu Pokhara Hindi travel vlog 4K',
+    'Indian science technology ISRO documentary',
+  ],
   nature: [
     'wildlife 4K HDR nature',
     'mountain aerial 4K documentary',
     'ocean marine life 4K',
     'Sundarbans forest Bangladesh nature',
+    'Himalayas Nepal mountain nature 4K',
     'Amazon rainforest 4K documentary',
     'arctic glaciers wildlife 4K',
     'relaxing river forest sounds 4K',
@@ -1031,6 +1056,7 @@ const CATEGORY_DISCOVERY_QUERIES: Record<string, string[]> = {
     'AI robotics documentary',
     'web engineering conference',
     'Bangladesh tech startup innovation',
+    'India science space engineering 4K',
     'smartphone hardware tear down review',
     'computer science algorithms visual',
     'spaceflight rocket engineering',
@@ -1041,6 +1067,8 @@ const CATEGORY_DISCOVERY_QUERIES: Record<string, string[]> = {
   music: [
     'acoustic session live performance',
     'Coke Studio Bangla acoustic',
+    'Kolkata Bangla band song live',
+    'Hindi acoustic unplugged India',
     'ambient chill instrumental',
     'classical piano concert',
     'Bangla classic song live',
@@ -1062,6 +1090,9 @@ const CATEGORY_DISCOVERY_QUERIES: Record<string, string[]> = {
   ],
   trending: [
     'Bangladesh viral trending video',
+    'Kolkata Bengali viral trending video',
+    'India Hindi trending entertainment music',
+    'Nepal trending travel Himalayas',
     'viral science documentary',
     'world travel cinema 4K',
     'breaking technology innovation',

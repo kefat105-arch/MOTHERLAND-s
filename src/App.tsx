@@ -85,6 +85,7 @@ import {
   setWatchSuppressionUserId,
   WATCH_SUPPRESSED_EVENT,
 } from './services/watchSuppression';
+import { setFeedIntelUserId, recordFeedSignal } from './services/feedIntelligence';
 import { parseGoogleOAuthHashRedirect } from './services/youtubeAuthService';
 import { setTranslationPrefs } from './services/translationService';
 import { TranslatableText } from './components/common/ExpandableTranslatableText';
@@ -528,6 +529,7 @@ export default function App() {
 
   useEffect(() => {
     setWatchSuppressionUserId(currentUser?.id || null);
+    setFeedIntelUserId(currentUser?.id || null);
   }, [currentUser?.id]);
 
   // Live permanent watched suppression pruning across feeds while protecting any currently playing video
@@ -1375,6 +1377,20 @@ export default function App() {
   // Reactions & Post Actions
   const handleReact = async (postId: string, reaction: ReactionType) => {
     if (!requireSignedIn()) return;
+    const targetPost = postsRef.current.find((p) => p.id === postId);
+    if (targetPost) {
+      recordFeedSignal({
+        signalType: 'like',
+        postId: targetPost.externalId || targetPost.id,
+        creatorId: targetPost.author?.id,
+        creatorName: targetPost.author?.displayName,
+        categoryId: targetPost.categoryId,
+        subcategory: targetPost.subcategory,
+        title: targetPost.content,
+        tags: targetPost.hashtags,
+        language: targetPost.language,
+      });
+    }
     try {
       const res = await api.reactToPost(postId, reaction);
       setPosts((prev) =>
@@ -1391,8 +1407,22 @@ export default function App() {
 
   const handleToggleSave = async (postId: string) => {
     if (!requireSignedIn()) return;
+    const targetPost = postsRef.current.find((p) => p.id === postId);
     try {
       const res = await api.toggleSavePost(postId);
+      if (res.isSaved && targetPost) {
+        recordFeedSignal({
+          signalType: 'save',
+          postId: targetPost.externalId || targetPost.id,
+          creatorId: targetPost.author?.id,
+          creatorName: targetPost.author?.displayName,
+          categoryId: targetPost.categoryId,
+          subcategory: targetPost.subcategory,
+          title: targetPost.content,
+          tags: targetPost.hashtags,
+          language: targetPost.language,
+        });
+      }
       setPosts((prev) =>
         prev.map((p) =>
           p.id === postId
@@ -1407,6 +1437,20 @@ export default function App() {
 
   const handleSharePost = async (postId: string) => {
     if (!requireSignedIn()) return;
+    const targetPost = postsRef.current.find((p) => p.id === postId);
+    if (targetPost) {
+      recordFeedSignal({
+        signalType: 'share',
+        postId: targetPost.externalId || targetPost.id,
+        creatorId: targetPost.author?.id,
+        creatorName: targetPost.author?.displayName,
+        categoryId: targetPost.categoryId,
+        subcategory: targetPost.subcategory,
+        title: targetPost.content,
+        tags: targetPost.hashtags,
+        language: targetPost.language,
+      });
+    }
     try {
       const res = await api.sharePost(postId);
       if (res.success && res.post) {

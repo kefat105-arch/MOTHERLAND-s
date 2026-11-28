@@ -41,7 +41,8 @@ import {
 } from '../utils/youtubePlayerBridge';
 import { buildMotherlandVideoShareUrl, warmVideoThumbnail } from '../utils/videoShareLinks';
 import { useBackHandler } from '../hooks/useBackNavigation';
-import { recordWatchedSuppression } from '../services/watchSuppression';
+import { recordShownFeedIds, recordWatchedSuppression } from '../services/watchSuppression';
+import { recordFeedSignal } from '../services/feedIntelligence';
 import { FireLikeIcon, FireDislikeIcon, TalkIcon, VaultIcon, BoostIcon } from './fire/MotherlandIcons';
 import { FireRichText } from './fire/FireRichText';
 import type { CreatorProfileTarget } from './CreatorProfileModal';
@@ -216,9 +217,26 @@ export const ShortsPlayerModal: React.FC<ShortsPlayerModalProps> = ({
   useEffect(() => {
     const activeShort = items[currentIndex];
     if (!isOpen || !activeShort) return;
-    const flushShort = () => {
+    recordShownFeedIds('shorts', [activeShort.youtubeId || activeShort.id]);
+    const flushShort = (isUnmounting = false) => {
       const w = watchedSecondsRef.current;
-      if (reportedShortRef.current || w < 4) return;
+      if (reportedShortRef.current) return;
+      if (w < 4) {
+        if (isUnmounting && w > 0 && w < 3) {
+          reportedShortRef.current = true;
+          recordFeedSignal({
+            signalType: 'skip',
+            videoId: activeShort.youtubeId || activeShort.id,
+            creatorId: activeShort.creator.id,
+            creatorName: activeShort.creator.name,
+            title: activeShort.title,
+            tags: activeShort.hashtags,
+            watchSeconds: w,
+            durationSeconds: Math.round(duration || 30),
+          });
+        }
+        return;
+      }
       reportedShortRef.current = true;
       recordWatchedSuppression(activeShort.id, activeShort.youtubeId);
       api
@@ -239,12 +257,12 @@ export const ShortsPlayerModal: React.FC<ShortsPlayerModalProps> = ({
     const tick = window.setInterval(() => {
       if (isPlaying) {
         watchedSecondsRef.current += 1;
-        if (watchedSecondsRef.current >= 4) flushShort();
+        if (watchedSecondsRef.current >= 4) flushShort(false);
       }
     }, 1000);
     return () => {
       window.clearInterval(tick);
-      flushShort();
+      flushShort(true);
     };
   }, [isOpen, currentIndex, isPlaying, items, duration, currentTime]);
 

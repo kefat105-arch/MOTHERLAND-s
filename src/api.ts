@@ -37,6 +37,7 @@ import type {
   LiveSpyCapacity,
   LiveSpyPublicState,
   LiveSpySecretAssignment,
+  RecommendationSignalPayload,
 } from './types';
 import type {
   CoinTransaction,
@@ -55,7 +56,10 @@ import {
   getSuppressedIdsHeaderValue,
   getRecentlyShownIds,
   getSessionSeed,
+  recordShownFeedIds,
 } from './services/watchSuppression';
+import { recordFeedSignal } from './services/feedIntelligence';
+import { detectContentLanguage } from './shared/videoCategories';
 import {
   isAppOnline,
   isMotherlandServerAvailable,
@@ -473,6 +477,9 @@ export const api = {
     videoDuration = '',
     options?: { continuous?: boolean; signal?: AbortSignal }
   ) {
+    if (query?.trim()) {
+      recordFeedSignal({ signalType: 'search', searchQuery: query.trim() });
+    }
     return directYouTubeService.searchVideos(query, pageToken, maxResults, videoDuration, options);
   },
 
@@ -606,6 +613,9 @@ export const api = {
     error?: string;
     message?: string;
   }> {
+    if (action === 'subscribe' && channelId) {
+      this.recordRecommendationSignal({ signalType: 'follow', creatorId: channelId });
+    }
     return directYouTubeService.subscribeChannel(channelId, action);
   },
 
@@ -614,6 +624,11 @@ export const api = {
     videoId: string;
     rating: string;
   }> {
+    if (rating === 'like' && videoId) {
+      this.recordRecommendationSignal({ signalType: 'like', videoId });
+    } else if (rating === 'dislike' && videoId) {
+      this.recordRecommendationSignal({ signalType: 'not_interested', videoId });
+    }
     return directYouTubeService.rateVideo(videoId, rating);
   },
 
@@ -621,7 +636,21 @@ export const api = {
     success: boolean;
     comment: YouTubeCommentThread;
   }> {
+    if (videoId && text.trim()) {
+      this.recordRecommendationSignal({ signalType: 'comment', videoId, title: text.trim() });
+    }
     return directYouTubeService.postComment(videoId, text);
+  },
+
+  recordRecommendationSignal(payload: RecommendationSignalPayload): void {
+    recordFeedSignal(payload);
+    if (getStoredAuthToken() && isMotherlandServerAvailable()) {
+      void authFetch(`${API_BASE}/recommendation/signal`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      }).catch(() => {});
+    }
   },
 
   // Official YouTube OAuth 2.0 + Direct Upload
@@ -1291,6 +1320,17 @@ export const api = {
       quotaExceeded = Boolean(ytSettled.value.quotaExceeded);
     }
 
+    // Prioritise unseen native MOTHERLAND posts over previously seen ones across refreshes & sessions
+    if (mlPosts.length > 1 && excludeSet.size > 0) {
+      const unseenMl = mlPosts.filter(
+        (p) => !excludeSet.has(p.id) && !(p.externalId && excludeSet.has(p.externalId))
+      );
+      const seenMl = mlPosts.filter(
+        (p) => excludeSet.has(p.id) || Boolean(p.externalId && excludeSet.has(p.externalId))
+      );
+      mlPosts = [...unseenMl, ...seenMl];
+    }
+
     // Balanced interleave: 1 Motherland post + 2 YouTube posts
     const merged: Post[] = [];
     const seen = new Set<string>();
@@ -1315,6 +1355,10 @@ export const api = {
 
     if (merged.length > 0) {
       void mirrorOnlinePosts(merged);
+      recordShownFeedIds(
+        'home',
+        merged.map((p) => p.externalId || p.id)
+      );
     }
 
     return {
@@ -1382,6 +1426,7 @@ export const api = {
   },
 
   async sharePost(postId: string, caption?: string): Promise<{ success: boolean; shares: number; post?: Post }> {
+    this.recordRecommendationSignal({ signalType: 'share', postId, title: caption });
     const res = await authFetch(`${API_BASE}/posts/${postId}/share`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -1391,6 +1436,7 @@ export const api = {
   },
 
   async reactToPost(postId: string, reaction: string): Promise<{ likes: number; userInteractions: any }> {
+    this.recordRecommendationSignal({ signalType: 'like', postId });
     try {
       const res = await authFetch(`${API_BASE}/posts/${postId}/react`, {
         method: 'POST',
@@ -1425,6 +1471,7 @@ export const api = {
   },
 
   async addPostComment(postId: string, text: string, parentId?: string) {
+    this.recordRecommendationSignal({ signalType: 'comment', postId, title: text });
     try {
       const res = await authFetch(`${API_BASE}/posts/${postId}/comments`, {
         method: 'POST',
@@ -1473,6 +1520,9 @@ export const api = {
 
   async toggleSavePost(postId: string): Promise<{ isSaved: boolean }> {
     const localResult = toggleLocalSavePost(postId);
+    if (localResult.isSaved) {
+      this.recordRecommendationSignal({ signalType: 'save', postId });
+    }
     if (!getStoredAuthToken() || !isMotherlandServerAvailable()) {
       return localResult;
     }
@@ -1684,6 +1734,17 @@ export const api = {
       quotaExceeded = Boolean(ytSettled.value.quotaExceeded);
     }
 
+    // Prioritize unseen native Shorts over recently shown items
+    if (!includeWatched && nativeShorts.length > 1 && excludeIds.size > 0) {
+      const unseenNative = nativeShorts.filter(
+        (s) => !excludeIds.has(s.youtubeId || s.id) && !excludeIds.has(s.id)
+      );
+      const seenNative = nativeShorts.filter(
+        (s) => excludeIds.has(s.youtubeId || s.id) || excludeIds.has(s.id)
+      );
+      nativeShorts = [...unseenNative, ...seenNative];
+    }
+
     const combined: ShortVideo[] = [];
     const seen = new Set<string>();
     let ni = 0;
@@ -1707,6 +1768,12 @@ export const api = {
 
     if (combined.length > 0) {
       void mirrorOnlineShorts(combined);
+      if (!includeWatched) {
+        recordShownFeedIds(
+          'shorts',
+          combined.map((s) => s.youtubeId || s.id)
+        );
+      }
     }
     return {
       shorts: combined,
@@ -1739,11 +1806,27 @@ export const api = {
       return { videos: await getOfflineLongVideos() };
     }
     const qs = includeWatched ? '?includeWatched=1' : '';
+    const recentVideoSet = includeWatched ? new Set<string>() : new Set<string>(getRecentlyShownIds('video'));
     try {
       const res = await authFetch(`${API_BASE}/videos/long${qs}`, { signal });
       const data = await parseJsonOrThrow<{ videos: LongVideo[] }>(res);
       markMotherlandServerOnline();
       if (Array.isArray(data?.videos) && data.videos.length > 0) {
+        if (!includeWatched && recentVideoSet.size > 0) {
+          const unseen = data.videos.filter(
+            (v) => !recentVideoSet.has(v.youtubeId || v.id) && !recentVideoSet.has(v.id)
+          );
+          const seenBefore = data.videos.filter(
+            (v) => recentVideoSet.has(v.youtubeId || v.id) || recentVideoSet.has(v.id)
+          );
+          data.videos = [...unseen, ...seenBefore];
+        }
+        if (!includeWatched) {
+          recordShownFeedIds(
+            'video',
+            data.videos.map((v) => v.youtubeId || v.id)
+          );
+        }
         void mirrorOnlineLongVideos(data.videos);
       }
       return data;
@@ -1752,7 +1835,14 @@ export const api = {
       markMotherlandServerOffline();
       if (typeof navigator !== 'undefined' && navigator.onLine === false) markConnectivityOffline();
 
-      const offlineVideos = await getOfflineLongVideos();
+      const rawOffline = await getOfflineLongVideos();
+      const offlineVideos =
+        recentVideoSet.size > 0
+          ? [
+              ...rawOffline.filter((v) => !recentVideoSet.has(v.youtubeId || v.id) && !recentVideoSet.has(v.id)),
+              ...rawOffline.filter((v) => recentVideoSet.has(v.youtubeId || v.id) || recentVideoSet.has(v.id)),
+            ]
+          : rawOffline;
       try {
         const excludeIds = new Set<string>(getRecentlyShownIds('video'));
         const feedRes = await directYouTubeService.getFeed({
@@ -1787,6 +1877,10 @@ export const api = {
         }
         if (combined.length > 0) {
           void mirrorOnlineLongVideos(combined.slice(0, 20));
+          recordShownFeedIds(
+            'video',
+            combined.map((v) => v.youtubeId || v.id)
+          );
         }
         return { videos: combined };
       } catch {
@@ -1817,6 +1911,15 @@ export const api = {
     durationSeconds?: number;
     completed?: boolean;
   }): Promise<{ success: boolean; record?: WatchHistoryRecord; suppressionDays?: number }> {
+    recordFeedSignal({
+      signalType: payload.completed ? 'complete' : 'watch_progress',
+      videoId: payload.youtubeId || payload.videoId,
+      creatorName: payload.channelTitle,
+      title: payload.title,
+      watchSeconds: payload.watchSeconds,
+      durationSeconds: payload.durationSeconds,
+      language: detectContentLanguage(`${payload.title} ${payload.channelTitle || ''}`),
+    });
     const localRecord = recordLocalWatchProgress(payload);
     if (!getStoredAuthToken() || !isMotherlandServerAvailable()) {
       return { success: true, record: localRecord, suppressionDays: 7 };
@@ -1890,6 +1993,14 @@ export const api = {
     videoUrl?: string;
   }): Promise<{ isSaved: boolean; savedVideos?: SavedVideoItem[] }> {
     const localRes = toggleLocalSaveVideo(payload);
+    if (localRes.isSaved) {
+      this.recordRecommendationSignal({
+        signalType: 'save',
+        videoId: payload.youtubeId || payload.videoId,
+        creatorName: payload.channelTitle,
+        title: payload.title,
+      });
+    }
     if (!getStoredAuthToken() || !isMotherlandServerAvailable()) {
       return localRes;
     }
@@ -2042,6 +2153,7 @@ export const api = {
     targetFollowersCount: number;
     targetFollowingCount: number;
   }> {
+    this.recordRecommendationSignal({ signalType: 'follow', creatorId: userId });
     const res = await authFetch(`${API_BASE}/users/${encodeURIComponent(userId)}/follow`, {
       method: 'POST',
     });

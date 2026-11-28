@@ -392,6 +392,201 @@ export const GLOBAL_VIDEO_CATEGORIES: GlobalVideoCategoryDef[] = [
     ],
   },
   {
+    id: 'kids_family',
+    label: 'Kids and Family',
+    subcategories: ['Learning Cartoons', 'Science for Kids', 'Storytelling & Rhymes', 'Family Fun', 'Crafts for Kids'],
+    youtubeCategoryIds: ['1', '24', '27'],
+    keywords: ['kids', 'children', 'cartoon', 'rhyme', 'story', 'family', 'toy', 'learning for kids', 'শিশু', 'ছোটদের', 'কার্টুন'],
+    discoveryQueries: [
+      'kids science fun experiment learning',
+      'Bangla moral story animation for kids',
+      'family origami creative craft kids',
+      'educational world facts for children',
+    ],
+  },
+  {
+    id: 'dance_performing_arts',
+    label: 'Dance and Performing Arts',
+    subcategories: ['Classical & Folk Dance', 'Hip Hop & Choreography', 'Theater & Stage', 'Kathak & Bharatanatyam', 'Flash Mob'],
+    youtubeCategoryIds: ['10', '24'],
+    keywords: ['dance', 'choreography', 'dancer', 'classical dance', 'hip hop', 'theater', 'stage', 'kathak', 'folk dance', 'নাচ', 'নৃত্য'],
+    discoveryQueries: [
+      'Bengali traditional folk dance performance',
+      'Indian classical kathak dance stage 4K',
+      'world street dance choreography showcase',
+      'contemporary theater stage performance',
+    ],
+  },
+  {
+    id: 'magic_mystery',
+    label: 'Magic and Mystery',
+    subcategories: ['Illusions & Magic', 'Optical Tricks', 'Unsolved Mysteries', 'Science Illusions', 'Card Sleight of Hand'],
+    youtubeCategoryIds: ['24', '27'],
+    keywords: ['magic', 'magician', 'illusion', 'mystery', 'trick', 'card trick', 'unsolved', 'secret', 'জাদু', 'রহস্য'],
+    discoveryQueries: [
+      'incredible stage magic illusion performance',
+      'unsolved historical mysteries documentary',
+      'mind bending optical illusions explained',
+      'sleight of hand card magic close up',
+    ],
+  },
+  {
+    id: 'martial_arts_adventure',
+    label: 'Martial Arts and Adventure',
+    subcategories: ['Boxing & MMA', 'Kung Fu & Karate', 'Mountain Climbing', 'Surfing & Extreme Sports', 'Survival Skills'],
+    youtubeCategoryIds: ['17', '19'],
+    keywords: ['martial arts', 'boxing', 'karate', 'kung fu', 'mma', 'trekking', 'everest', 'climbing', 'surfing', 'adventure', 'survival', 'অ্যাডভেঞ্চার'],
+    discoveryQueries: [
+      'Mount Everest Nepal Himalayas climbing documentary 4K',
+      'martial arts discipline training documentary',
+      'extreme mountain biking Alps adventure 4K',
+      'wilderness bushcraft survival skills',
+    ],
+  },
+  {
+    id: 'aviation_transport',
+    label: 'Aviation, Ships and Trains',
+    subcategories: ['Airliners & Cockpits', 'High Speed Trains', 'Mega Cargo Ships', 'Bangladesh Railways', 'Spacecraft & Rockets'],
+    youtubeCategoryIds: ['2', '28'],
+    keywords: ['airplane', 'aviation', 'flight', 'pilot', 'cockpit', 'train', 'railway', 'ship', 'cruise', 'metro', 'metro rail', 'বিমান', 'ট্রেন', 'মেট্রোরেল'],
+    discoveryQueries: [
+      'Dhaka Metro Rail & Bangladesh scenic train journey',
+      'Airbus A380 cockpit takeoff landing 4K',
+      'Japanese Shinkansen bullet train tour 4K',
+      'giant container ship ocean engineering',
+    ],
+  },
+  {
+    id: 'books_literature',
+    label: 'Books, Literature and Poetry',
+    subcategories: ['Bengali Literature', 'Poetry Recitation', 'Book Summaries', 'Rabindranath & Nazrul', 'Creative Writing'],
+    youtubeCategoryIds: ['27', '22'],
+    keywords: ['book', 'literature', 'poetry', 'poem', 'novel', 'rabindranath', 'nazrul', 'humayun', 'reading', 'writer', 'বই', 'কবিতা', 'সাহিত্য'],
+    discoveryQueries: [
+      'Bangla kobita recitation Rabindranath Nazrul',
+      'greatest world literature book summary',
+      'Kolkata book fair Bengali literature culture',
+      'how great stories are written analysis',
+    ],
+  },
+  {
+    id: 'real_estate_luxury',
+    label: 'Real Estate and Luxury Tours',
+    subcategories: ['Modern Homes', 'Skyscrapers & Penthouses', 'Tiny Homes', 'Interior Makeovers', 'Luxury Design'],
+    youtubeCategoryIds: ['26', '22'],
+    keywords: ['real estate', 'mansion', 'penthouse', 'apartment', 'house tour', 'luxury', 'villa', 'interior', 'বাড়ি', 'ফ্ল্যাট'],
+    discoveryQueries: [
+      'modern luxury tropical house tour 4K',
+      'creative tiny apartment design makeover',
+      'Dhaka modern residential architecture tour',
+      'amazing eco villa design architecture',
+    ],
+  },
+  {
+    id: 'medical_biology',
+    label: 'Medical, Biology and Human Body',
+    subcategories: ['Human Anatomy', 'Neuroscience & Brain', 'Medical Breakthroughs', 'Marine Biology', 'Microscopic World'],
+    youtubeCategoryIds: ['28', '27'],
+    keywords: ['medical', 'biology', 'doctor', 'brain', 'neuroscience', 'anatomy', 'cell', 'microscope', 'medicine', 'চিকিৎসা', 'বিজ্ঞান'],
+    discoveryQueries: [
+      'how human brain immune system works 3D',
+      'hidden microscopic world under microscope 4K',
+      'medical science breakthrough documentary',
+      'amazing deep sea biology creatures',
+    ],
+  },
+  {
+    id: 'fishing_river_life',
+    label: 'Fishing and River Life',
+    subcategories: ['Bengal River Boats', 'Traditional Fishing', 'Sea Expeditions', 'Village Ponds', 'Aquaculture'],
+    youtubeCategoryIds: ['19', '17'],
+    keywords: ['fishing', 'fish', 'river', 'boat', 'padma', 'ilish', 'fisherman', 'catch', 'নদী', 'মাছ', 'নৌকা'],
+    discoveryQueries: [
+      'Bangladesh Padma river boat traditional fishing',
+      'Sundarbans river life fishermen documentary',
+      'deep ocean fishing expedition 4K',
+      'rural Bengal monsoon river village life',
+    ],
+  },
+  {
+    id: 'asmr_satisfying',
+    label: 'ASMR and Satisfying Crafts',
+    subcategories: ['Artisan Craftsmanship', 'Rain & Nature Sounds', 'Kinetic & Precision Tools', 'Cooking Sounds', 'Restoration'],
+    youtubeCategoryIds: ['26', '24'],
+    keywords: ['asmr', 'satisfying', 'relaxing', 'restoration', 'timelapse', 'satisfying video', 'craftsmanship'],
+    discoveryQueries: [
+      'oddly satisfying precision metalworking factory',
+      'rusty vintage tool restoration satisfying ASMR',
+      'glassblowing pottery artisan studio ASMR',
+      'rain on tin roof village relaxing ambience',
+    ],
+  },
+  {
+    id: 'psychology_mind',
+    label: 'Psychology and Human Behavior',
+    subcategories: ['Cognitive Biases', 'Body Language', 'Social Psychology', 'Memory & Focus', 'Emotional Intelligence'],
+    youtubeCategoryIds: ['27', '22'],
+    keywords: ['psychology', 'behavior', 'mind', 'brain', 'habit', 'emotion', 'mental', 'cognitive', 'মনোবিজ্ঞান'],
+    discoveryQueries: [
+      'fascinating human psychology experiments explained',
+      'how memory and attention work neuroscience',
+      'emotional intelligence communication psychology',
+      'behavioral economics everyday decisions',
+    ],
+  },
+  {
+    id: 'gadgets_audio_gear',
+    label: 'Cameras, Audio and Gear',
+    subcategories: ['Camera & Lenses', 'Audio & Headphones', 'Creator Studio Setup', 'Microphones', 'Tech Accessories'],
+    youtubeCategoryIds: ['28', '26'],
+    keywords: ['camera', 'lens', 'microphone', 'headphone', 'audio', 'desk setup', 'studio gear', 'drone', 'ক্যামেরা', 'ড্রোন'],
+    discoveryQueries: [
+      'cinema camera lens filmmaking comparison 4K',
+      'minimalist creator desk setup tech tour',
+      'FPV cinematic drone footage mountains 4K',
+      'studio microphone audio engineering test',
+    ],
+  },
+  {
+    id: 'law_geopolitics',
+    label: 'Law, Society and Geopolitics',
+    subcategories: ['Global Geopolitics', 'Civic Rights & Law', 'South Asia Trade', 'Urban Planning', 'Global Institutions'],
+    youtubeCategoryIds: ['25', '27'],
+    keywords: ['geopolitics', 'law', 'constitution', 'rights', 'trade', 'policy', 'urban', 'diplomacy', 'আন্তর্জাতিক', 'আইন'],
+    discoveryQueries: [
+      'South Asia economic corridors geopolitics explained',
+      'smart city urban planning public transit documentary',
+      'international maritime trade routes explained',
+      'how modern constitutional courts work',
+    ],
+  },
+  {
+    id: 'languages_cultures',
+    label: 'Languages and World Cultures',
+    subcategories: ['Bangla & South Asian Heritage', 'Japanese & Korean Culture', 'World Traditions', 'Language History', 'Indigenous Crafts'],
+    youtubeCategoryIds: ['27', '19'],
+    keywords: ['language', 'linguistics', 'tradition', 'kolkata', 'nepal', 'bengali', 'hindi', 'japanese', 'korean', 'সংস্কৃতি', 'ভাষা'],
+    discoveryQueries: [
+      'Kolkata old city heritage culture documentary',
+      'Nepal Kathmandu Valley temples culture 4K',
+      'history of Bengali language and script',
+      'Japanese traditional craft masters documentary',
+    ],
+  },
+  {
+    id: 'festivals_celebrations',
+    label: 'Festivals and Celebrations',
+    subcategories: ['Pohela Boishakh & Eid', 'Durga Puja & Diwali', 'World Carnivals', 'Cultural Parades', 'Traditional Music'],
+    youtubeCategoryIds: ['19', '22'],
+    keywords: ['festival', 'pohela boishakh', 'eid', 'puja', 'diwali', 'holi', 'carnival', 'celebration', 'উৎসব', 'বৈশাখ', 'ঈদ'],
+    discoveryQueries: [
+      'Pohela Boishakh Dhaka Bangladesh celebration 4K',
+      'Kolkata festival street lights culture 4K',
+      'Nepal Kathmandu festival colorful parade 4K',
+      'Eid festive street food night market Dhaka',
+    ],
+  },
+  {
     id: 'other',
     label: 'Other',
     subcategories: ['Trending Clips', 'ASMR & Satisfying', 'Curiosities', 'Community Highlights'],
@@ -431,14 +626,18 @@ export interface ContentClassification {
   categoryId: string;
   categoryLabel: string;
   subcategory: string;
-  language: 'bn' | 'en' | 'global';
+  language: 'bn' | 'hi' | 'en' | 'global';
 }
 
-export function detectContentLanguage(text: string): 'bn' | 'en' | 'global' {
+export function detectContentLanguage(text: string): 'bn' | 'hi' | 'en' | 'global' {
   const s = String(text || '');
   if (/[\u0980-\u09FF]/.test(s)) return 'bn';
-  if (/\b(bangladesh|bangla|dhaka|sylhet|chattogram|rajshahi|sundarbans|sajek|natok)\b/i.test(s)) {
+  if (/\b(bangladesh|bangla|bengali|dhaka|kolkata|west bengal|sylhet|chattogram|rajshahi|sundarbans|sajek|natok|tollywood)\b/i.test(s)) {
     return 'bn';
+  }
+  if (/[\u0900-\u097F]/.test(s)) return 'hi';
+  if (/\b(hindi|bollywood|india|indian|mumbai|delhi|nepal|kathmandu|nepali|arijit|shreya|bhajan|qawwali)\b/i.test(s)) {
+    return 'hi';
   }
   if (/[a-zA-Z]{3,}/.test(s)) return 'en';
   return 'global';

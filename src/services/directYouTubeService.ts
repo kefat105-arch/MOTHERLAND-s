@@ -18,13 +18,41 @@ import {
   VERIFIED_YOUTUBE_VIDEOS,
 } from './youtubeService';
 import { BD_YOUTUBE_LIVE_CHANNELS } from './serverlessLiveTvService';
-import { getSessionSeed } from './watchSuppression';
+import { getSessionSeed, getSuppressedVideoIdsSet, normalizeSuppressId } from './watchSuppression';
+import {
+  classifyVideoContent,
+  YOUTUBE_CHART_CATEGORY_IDS,
+} from '../shared/videoCategories';
+import {
+  getPreferredRegionOrder,
+  getPersonalizedDirectQueries,
+  scoreAndRankDirectFeed,
+  recordFeedSignal,
+} from './feedIntelligence';
 
 const YT_API_BASE = 'https://www.googleapis.com/youtube/v3';
 const GOOGLE_AUTH_STORAGE_KEY = 'motherland_google_youtube_auth_v3';
 const YT_DIRECT_POST_CACHE_KEY = 'motherland_yt_direct_posts_cache_v1';
 const YT_DIRECT_SHORTS_CACHE_KEY = 'motherland_yt_direct_shorts_cache_v1';
 const YT_DIRECT_LIVE_CACHE_KEY = 'motherland_yt_direct_live_cache_v1';
+const YT_SEARCH_BACKOFF_KEY = 'motherland_yt_search_backoff_v1';
+
+function isSearchInQuotaBackoff(): boolean {
+  try {
+    const until = Number(localStorage.getItem(YT_SEARCH_BACKOFF_KEY) || '0');
+    return Number.isFinite(until) && until > Date.now();
+  } catch {
+    return false;
+  }
+}
+
+function markSearchQuotaBackoff(minutes = 12): void {
+  try {
+    localStorage.setItem(YT_SEARCH_BACKOFF_KEY, String(Date.now() + minutes * 60 * 1000));
+  } catch {
+    // ignore
+  }
+}
 
 interface CachedChannelMeta {
   avatar: string;
@@ -36,92 +64,6 @@ interface CachedChannelMeta {
 const channelMetaCache = new Map<string, CachedChannelMeta>();
 const CHANNEL_CACHE_TTL_MS = 30 * 60 * 1000;
 
-const POPULAR_REGION_CODES = ['BD', 'US', 'GB', 'IN', 'CA', 'SG', 'AU', 'MY', 'JP', 'KR'];
-const YOUTUBE_CHART_CATEGORY_IDS = ['10', '24', '17', '20', '28', '23', '22', '25', '1', '0'];
-
-const CATEGORY_QUERIES: Record<string, string[]> = {
-  all: [
-    'Coke Studio Bangla song official',
-    'Bangla natok comedy drama Bangladesh',
-    'cricket highlights world cup match',
-    'AI technology gadget review 4K',
-    'wildlife ocean nature 4K documentary',
-    'Bangladesh travel Sundarbans Sajek 4K',
-    'Dhaka street food cooking recipe',
-    'space universe science documentary 4K',
-    'esports gaming highlights 4K',
-    'football champions goals highlights',
-    'history ancient civilization documentary',
-    'creative art architecture design',
-    'Nagar Baul James Warfaze Bangla song',
-    'standup comedy funny stage show',
-    'Switzerland Alps Japan 4K walking tour',
-    'modern farming robotics engineering',
-  ],
-  trending: [
-    'Bangla trending song Bangladesh',
-    'trending viral comedy entertainment',
-    'trending technology science breakthrough',
-    'cricket football viral moments',
-    'Coke Studio Bangla hit song',
-    'world travel documentary 4K',
-    'top music hits global',
-    'street food viral chef cooking',
-  ],
-  bangla: [
-    'Coke Studio Bangla song',
-    'Bangla hit song Bangladesh official video',
-    'Bangla natok comedy official',
-    'Bangladesh cricket Tigers highlights',
-    'Sundarbans Sylhet Dhaka travel Bangladesh 4K',
-    'Bangladeshi street food biryani vlog',
-    'Nagar Baul James Warfaze Artcell Bangla song',
-    'Habib Wahid Tahsan Minar Bangla song',
-  ],
-  music: [
-    'Bangla song official music video Bangladesh',
-    'Coke Studio Bangla song',
-    'Warfaze Artcell Shironamhin James Bangla song',
-    'official music video 4K',
-    'lofi acoustic live session',
-    'world instrumental orchestra live',
-  ],
-  gaming: ['4K open world gameplay', 'esports championship highlights', 'minecraft roblox adventure showcase', 'chess grandmaster highlights'],
-  sports: ['cricket match highlights', 'football champions highlights', 'badminton olympic rally', 'Bangladesh cricket highlights'],
-  tech: ['AI technology breakthrough explained', 'smartphone review 4K', 'space rocket launch 4K', 'robotics engineering documentary'],
-  science: ['cosmos universe documentary 4K', 'physics science experiment amazing', 'ocean deep sea marine documentary'],
-  news: ['world news documentary', 'Bangladesh news report', 'economy global documentary'],
-  entertainment: ['comedy show highlights', 'cinema behind the scenes', 'magic illusion stage', 'Bangla comedy natok'],
-  comedy: ['stand up comedy highlights', 'Bangla funny comedy natok', 'funny animal moments compilation'],
-  education: ['cosmos universe documentary 4K', 'history civilization documentary', 'how things are made factory'],
-  travel: ['Switzerland Alps 4K scenic', 'Sundarbans Coxs Bazar Bangladesh 4K', 'Tokyo Kyoto walking tour 4K'],
-  nature: ['4K wildlife nature documentary', 'Amazon rainforest ocean 4K HDR', 'Sundarbans mangrove nature 4K'],
-  food: ['Old Dhaka biryani street food', 'master chef cooking 4K', 'Asian street food night market'],
-};
-
-const SHORTS_QUERIES = [
-  '#shorts funny comedy viral moment',
-  '#shorts AI technology gadgets review',
-  '#shorts cricket amazing catch highlights',
-  '#shorts Coke Studio Bangla song',
-  '#shorts wildlife animals nature 4K',
-  '#shorts street food quick recipe cooking',
-  '#shorts science experiment amazing facts',
-  '#shorts Dhaka Bangladesh travel scenic',
-  '#shorts football insane skills goal',
-  '#shorts gaming esports clutch clip',
-  '#shorts space universe astronomy facts',
-  '#shorts satisfying art drawing painting',
-  '#shorts Bangla song status Bangladesh',
-  '#shorts cute pets funny animals',
-  '#shorts 3d animation blender creative',
-  '#shorts supercars bikes automotive',
-  '#shorts history ancient mystery facts',
-  '#shorts diy craft engineering hack',
-  '#shorts fitness workout motivation',
-  '#shorts architecture interior design',
-];
-
 function hashSeedStr(input: string): number {
   let h = 2166136261;
   for (let i = 0; i < input.length; i++) {
@@ -131,19 +73,6 @@ function hashSeedStr(input: string): number {
   return h >>> 0;
 }
 
-function seededShuffle<T>(arr: T[], seedStr: string): T[] {
-  const copy = [...arr];
-  let state = hashSeedStr(seedStr || 'motherland') || 1337;
-  for (let i = copy.length - 1; i > 0; i--) {
-    state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
-    const j = state % (i + 1);
-    const tmp = copy[i];
-    copy[i] = copy[j];
-    copy[j] = tmp;
-  }
-  return copy;
-}
-
 function normalizeCategoryKey(raw?: string): string {
   const cat = String(raw || 'all').trim().toLowerCase();
   if (!cat || cat === 'home' || cat === 'explore' || cat === 'for_you' || cat === 'mixed') {
@@ -151,73 +80,6 @@ function normalizeCategoryKey(raw?: string): string {
   }
   if (cat === 'bangladesh') return 'bangla';
   return cat;
-}
-
-function mixDiverseCategories<
-  T extends { id?: string; categoryId?: string; channel?: { id?: string; title?: string } }
->(
-  items: T[],
-  options: { limit?: number; minCreatorGap?: number; seed?: string } = {}
-): T[] {
-  if (!Array.isArray(items) || items.length <= 1) return items || [];
-  const limit = options.limit ?? items.length;
-  const minCreatorGap = options.minCreatorGap ?? 2;
-  const seed = options.seed || `${getSessionSeed()}_${Date.now()}`;
-
-  const buckets = new Map<string, T[]>();
-  for (const item of items) {
-    const cat = String(item.categoryId || 'general').toLowerCase();
-    const list = buckets.get(cat) || [];
-    list.push(item);
-    buckets.set(cat, list);
-  }
-
-  const catKeys = seededShuffle(Array.from(buckets.keys()), `${seed}_cats`);
-  for (const key of catKeys) {
-    buckets.set(key, seededShuffle(buckets.get(key) || [], `${seed}_bucket_${key}`));
-  }
-
-  const result: T[] = [];
-  const usedIds = new Set<string>();
-  const recentCreators: string[] = [];
-  let cursorCat = 0;
-
-  while (result.length < limit && catKeys.some((k) => (buckets.get(k)?.length || 0) > 0)) {
-    let picked: T | undefined;
-
-    for (let pass = 0; pass < 2 && !picked; pass++) {
-      for (let offset = 0; offset < catKeys.length; offset++) {
-        const key = catKeys[(cursorCat + offset) % catKeys.length];
-        const bucket = buckets.get(key);
-        if (!bucket || bucket.length === 0) continue;
-
-        const candidateIdx =
-          pass === 0
-            ? bucket.findIndex((it) => {
-                const cid = String(it.channel?.id || it.channel?.title || '').trim();
-                return !cid || !recentCreators.slice(-minCreatorGap).includes(cid);
-              })
-            : 0;
-
-        if (candidateIdx >= 0) {
-          picked = bucket.splice(candidateIdx, 1)[0];
-          cursorCat = (cursorCat + offset + 1) % catKeys.length;
-          break;
-        }
-      }
-    }
-
-    if (!picked) break;
-    const itemId = String(picked.id || '');
-    if (itemId && usedIds.has(itemId)) continue;
-    if (itemId) usedIds.add(itemId);
-
-    const creatorKey = String(picked.channel?.id || picked.channel?.title || '').trim();
-    if (creatorKey) recentCreators.push(creatorKey);
-    result.push(picked);
-  }
-
-  return result;
 }
 
 function b64UrlEncode(str: string): string {
@@ -323,41 +185,12 @@ export function formatSubscriberLabel(rawCount?: string | number | null): string
 }
 
 function classifyCategory(title: string, description: string, ytCatId?: string): { categoryId: string; categoryLabel: string } {
-  const text = `${title} ${description}`.toLowerCase();
-  if (ytCatId === '23' || /comedy|standup|stand-up|funny|prank|sketch|natok/.test(text)) {
-    return { categoryId: 'comedy', categoryLabel: 'Comedy' };
-  }
-  if (ytCatId === '20' || /gameplay|gaming|minecraft|roblox|esports|pubg|valorant|blender/.test(text)) {
-    return { categoryId: 'gaming', categoryLabel: 'Gaming' };
-  }
-  if (ytCatId === '17' || /cricket|football|goal|match|ipl|bpl|world cup|fitness|workout/.test(text)) {
-    return { categoryId: 'sports', categoryLabel: 'Sports' };
-  }
-  if (ytCatId === '28' || /\bai\b|tech|iphone|samsung|coding|python|react|javascript|space|rocket|robotics/.test(text)) {
-    return { categoryId: 'tech', categoryLabel: 'Science & Tech' };
-  }
-  if (ytCatId === '27' || /course|tutorial|explained|history|civilization|science|experiment|documentary/.test(text)) {
-    return { categoryId: 'education', categoryLabel: 'Education & Docs' };
-  }
-  if (/wildlife|ocean|rainforest|nature|glacier|safari|animals|pet/.test(text)) {
-    return { categoryId: 'nature', categoryLabel: 'Nature & Wildlife' };
-  }
-  if (/food|recipe|biryani|cooking|kitchen|street food/.test(text)) {
-    return { categoryId: 'food', categoryLabel: 'Food & Cooking' };
-  }
-  if (/travel|tour|mountains|scenic|sajek|sundarbans|alps|tokyo/.test(text)) {
-    return { categoryId: 'travel', categoryLabel: 'Travel' };
-  }
-  if (ytCatId === '25' || /news|breaking|report|economy/.test(text)) {
-    return { categoryId: 'news', categoryLabel: 'News & Report' };
-  }
-  if (/bangla|dhaka|bangladesh|sylhet|coxs/.test(text)) {
-    return { categoryId: 'bangla', categoryLabel: 'Bangla' };
-  }
-  if (ytCatId === '10' || /song|music|coke studio|audio|official video|concert|lofi|acoustic/.test(text)) {
-    return { categoryId: 'music', categoryLabel: 'Music' };
-  }
-  return { categoryId: 'entertainment', categoryLabel: 'Entertainment' };
+  const cls = classifyVideoContent({
+    title,
+    description,
+    youtubeCategoryId: ytCatId,
+  });
+  return { categoryId: cls.categoryId, categoryLabel: cls.categoryLabel };
 }
 
 async function callYouTubeDirectApi(
@@ -562,7 +395,7 @@ function writeLocalCache<T extends { id: string }>(key: string, items: T[]): voi
     const map = new Map<string, T>();
     for (const it of items) map.set(it.id, it);
     for (const old of prev) if (!map.has(old.id)) map.set(old.id, old);
-    localStorage.setItem(key, JSON.stringify(Array.from(map.values()).slice(0, 80)));
+    localStorage.setItem(key, JSON.stringify(Array.from(map.values()).slice(0, 260)));
   } catch {
     // ignore quota errors
   }
@@ -572,49 +405,60 @@ function getFallbackLongPool(
   category = 'all',
   options?: { seed?: string; excludeIds?: Set<string>; isShorts?: boolean }
 ) {
+  const suppressedSet = getSuppressedVideoIdsSet();
   const cachedLong = readLocalCache<ReturnType<typeof mapVideoItem>>(YT_DIRECT_POST_CACHE_KEY);
   const cachedShorts = options?.isShorts
     ? readLocalCache<ReturnType<typeof mapVideoItem>>(YT_DIRECT_SHORTS_CACHE_KEY)
     : [];
-  const fromCatalog = VERIFIED_YOUTUBE_VIDEOS.map((v) => ({
-    id: v.videoId,
-    source: 'youtube' as const,
-    youtubeId: v.videoId,
-    title: v.title,
-    description: v.description || v.title,
-    publishedAt: v.publishedAt || new Date().toISOString(),
-    channel: {
-      id: v.sourceMetadata?.channelId || `ch_${v.videoId}`,
-      title: v.creatorName,
-      avatar: '',
-      subscriberCount: '',
-      url: v.creatorHandle ? `https://www.youtube.com/${v.creatorHandle}` : undefined,
-      isVerified: true,
-    },
-    thumbnailUrl: v.thumbnailUrl,
-    duration: v.duration || '4:15',
-    durationSeconds: (() => {
-      const parts = String(v.duration || '4:15').split(':').map(Number);
-      if (parts.length === 2 && Number.isFinite(parts[0]) && Number.isFinite(parts[1])) {
-        return parts[0] * 60 + parts[1];
-      }
-      if (parts.length === 3 && Number.isFinite(parts[0]) && Number.isFinite(parts[1]) && Number.isFinite(parts[2])) {
-        return parts[0] * 3600 + parts[1] * 60 + parts[2];
-      }
-      return 255;
-    })(),
-    stats: { views: 120000, likes: 4800, comments: 210 },
-    categoryId: v.category || 'entertainment',
-    categoryLabel: v.category || 'Entertainment',
-    tags: v.tags || [],
-  }));
+  const fromCatalog = VERIFIED_YOUTUBE_VIDEOS.map((v) => {
+    const cls = classifyVideoContent({
+      title: v.title,
+      description: v.description || v.title,
+      tags: v.tags || [],
+      channelTitle: v.creatorName,
+    });
+    return {
+      id: v.videoId,
+      source: 'youtube' as const,
+      youtubeId: v.videoId,
+      title: v.title,
+      description: v.description || v.title,
+      publishedAt: v.publishedAt || new Date().toISOString(),
+      channel: {
+        id: v.sourceMetadata?.channelId || `ch_${v.videoId}`,
+        title: v.creatorName,
+        avatar: '',
+        subscriberCount: '',
+        url: v.creatorHandle ? `https://www.youtube.com/${v.creatorHandle}` : undefined,
+        isVerified: true,
+      },
+      thumbnailUrl: v.thumbnailUrl,
+      duration: v.duration || '4:15',
+      durationSeconds: (() => {
+        const parts = String(v.duration || '4:15').split(':').map(Number);
+        if (parts.length === 2 && Number.isFinite(parts[0]) && Number.isFinite(parts[1])) {
+          return parts[0] * 60 + parts[1];
+        }
+        if (parts.length === 3 && Number.isFinite(parts[0]) && Number.isFinite(parts[1]) && Number.isFinite(parts[2])) {
+          return parts[0] * 3600 + parts[1] * 60 + parts[2];
+        }
+        return 255;
+      })(),
+      stats: { views: 120000, likes: 4800, comments: 210 },
+      categoryId: cls.categoryId,
+      categoryLabel: cls.categoryLabel,
+      tags: v.tags || [],
+    };
+  });
 
   const mergedMap = new Map<string, ReturnType<typeof mapVideoItem> & { tags?: string[] }>();
   for (const c of cachedShorts) mergedMap.set(c.id, c);
   for (const c of cachedLong) if (!mergedMap.has(c.id)) mergedMap.set(c.id, c);
   for (const v of fromCatalog) if (!mergedMap.has(v.id)) mergedMap.set(v.id, v);
 
-  let pool = Array.from(mergedMap.values());
+  let pool = Array.from(mergedMap.values()).filter(
+    (it) => !suppressedSet.has(it.id) && !suppressedSet.has(it.youtubeId)
+  );
   const normCat = normalizeCategoryKey(category);
   const isMixed = Boolean(options?.isShorts) || normCat === 'all' || normCat === 'trending' || normCat === 'shorts';
 
@@ -622,28 +466,41 @@ function getFallbackLongPool(
     const filtered = pool.filter((it) => {
       const titleLower = it.title.toLowerCase();
       const descLower = (it.description || '').toLowerCase();
+      const catLow = String(it.categoryId || '').toLowerCase();
       const tagsLower = Array.isArray((it as any).tags)
         ? (it as any).tags.map((t: string) => String(t).toLowerCase())
         : [];
       if (normCat === 'bangla') {
         return (
-          it.categoryId === 'bangladesh' ||
-          it.categoryId === 'bangla' ||
+          catLow.includes('bangla') ||
           titleLower.includes('bangla') ||
           titleLower.includes('bangladesh') ||
+          titleLower.includes('kolkata') ||
+          /[\u0980-\u09FF]/.test(it.title) ||
           tagsLower.some((t: string) => t.includes('bangla') || t.includes('bangladesh'))
+        );
+      }
+      if (normCat === 'hindi') {
+        return (
+          titleLower.includes('hindi') ||
+          titleLower.includes('india') ||
+          titleLower.includes('nepal') ||
+          titleLower.includes('bollywood') ||
+          /[\u0900-\u097F]/.test(it.title) ||
+          tagsLower.some((t: string) => t.includes('hindi') || t.includes('india') || t.includes('nepal'))
         );
       }
       if (normCat === 'music') {
         return (
-          it.categoryId === 'music' ||
+          catLow.includes('music') ||
           tagsLower.some((t: string) => t.includes('music') || t.includes('song')) ||
           titleLower.includes('song') ||
           descLower.includes('song')
         );
       }
       return (
-        it.categoryId === normCat ||
+        catLow === normCat ||
+        catLow.includes(normCat) ||
         titleLower.includes(normCat) ||
         tagsLower.some((t: string) => t.includes(normCat))
       );
@@ -660,9 +517,15 @@ function getFallbackLongPool(
     ? pool.filter((it) => excludeIds.has(it.id) || excludeIds.has(it.youtubeId))
     : [];
 
-  const mixedFresh = mixDiverseCategories(freshPool, { seed: `${seed}_fresh` });
-  const mixedSeen = mixDiverseCategories(seenPool, { seed: `${seed}_seen` });
-  return [...mixedFresh, ...mixedSeen];
+  const rankedFresh = scoreAndRankDirectFeed(freshPool, {
+    seed: `${seed}_fresh`,
+    excludeIds,
+  });
+  const rankedSeen = scoreAndRankDirectFeed(seenPool, {
+    seed: `${seed}_seen`,
+    excludeIds: new Set(),
+  });
+  return [...rankedFresh, ...rankedSeen];
 }
 
 function getFallbackLiveStreams(q = ''): LongVideo[] {
@@ -783,6 +646,9 @@ export const directYouTubeService = {
     message?: string;
   }> {
     const clean = String(query || '').trim() || 'Bangladesh trending 4K';
+    if (!pageToken && clean.length >= 2) {
+      recordFeedSignal({ signalType: 'search', searchQuery: clean });
+    }
     const baseTokens = clean.split(/\s+/).filter(Boolean).slice(0, 4).join(' ');
     const queryChain = [clean, `${baseTokens} full video`, `${baseTokens} documentary`, `${baseTokens} 2025`];
 
@@ -913,18 +779,25 @@ export const directYouTubeService = {
     const pageSize = Math.min(25, Math.max(4, options.pageSize || 12));
     const sessionSeed = getSessionSeed();
     const isMixedFeed = type === 'shorts' || category === 'all' || category === 'trending';
+    const suppressedSet = getSuppressedVideoIdsSet();
+    const isFilteredOut = (vid?: string | null) => {
+      const norm = normalizeSuppressId(vid);
+      if (!norm) return true;
+      return suppressedSet.has(norm) || Boolean(options.excludeIds?.has(norm)) || Boolean(options.excludeIds?.has(String(vid)));
+    };
 
-    const rawQueryList =
-      type === 'shorts'
-        ? SHORTS_QUERIES
-        : CATEGORY_QUERIES[category] || [`${category} 4K video`, `${category} Bangladesh`];
-    const queryList = seededShuffle(rawQueryList, `${sessionSeed}_${category}_${type}_queries`);
+    const regionOrder = getPreferredRegionOrder(`${sessionSeed}_${category}_${type}`, category);
+    const queryList = getPersonalizedDirectQueries({
+      category,
+      isShorts: type === 'shorts',
+      seed: `${sessionSeed}_${category}_${type}`,
+    });
     const seedNum = hashSeedStr(`${sessionSeed}_${category}_${type}`);
 
     let cursor: DirectCursor = decodeCursor(options.pageToken || '') || {
-      mode: type !== 'shorts' && isMixedFeed ? 'api_chart' : 'api_search',
-      qIdx: seedNum % queryList.length,
-      rIdx: seedNum % POPULAR_REGION_CODES.length,
+      mode: type !== 'shorts' && isMixedFeed ? 'api_chart' : (isSearchInQuotaBackoff() ? 'api_chart' : 'api_search'),
+      qIdx: seedNum % Math.max(1, queryList.length),
+      rIdx: 0,
       chartIdx: seedNum % YOUTUBE_CHART_CATEGORY_IDS.length,
       pageToken: '',
       offset: 0,
@@ -932,56 +805,63 @@ export const directYouTubeService = {
 
     const seen = new Set<string>();
     const items: any[] = [];
-    const distinctCats = () => new Set(items.map((it) => String(it.categoryId || 'general'))).size;
+    const distinctCats = () => new Set(items.map((it) => String(it.categoryId || 'other'))).size;
     let quotaExceeded = false;
     let attempts = 0;
-    const maxAttempts = isMixedFeed ? 4 : 3;
+    const maxAttempts = isMixedFeed ? 5 : 3;
 
     try {
       if (isMixedFeed && type === 'long' && cursor.mode === 'api_chart') {
-        // Fetch 4 distinct YouTube categories across varied regions in parallel (1 quota unit each)
-        // plus 1 rotated niche search query so every batch contains 5-8+ mixed categories immediately.
-        const chartOffsets = [0, 1, 2, 3];
+        // Pull 5 distinct YouTube categories across South Asia (BD, IN, NP) + Top Global regions (1 quota unit each)
+        // plus 1 personalized Bangla/Hindi/Global query (when search quota is healthy) so every batch has 6+ mixed categories.
+        const chartOffsets = [0, 1, 2, 3, 4];
         const chartPromises = chartOffsets.map((offset) => {
           const cIdx = (cursor.chartIdx + offset) % YOUTUBE_CHART_CATEGORY_IDS.length;
-          const rIdx = (cursor.rIdx + offset) % POPULAR_REGION_CODES.length;
+          const rIdx = (cursor.rIdx + offset) % regionOrder.length;
           return callYouTubeDirectApi(
             'videos',
             {
               part: 'snippet,contentDetails,statistics',
               chart: 'mostPopular',
-              regionCode: POPULAR_REGION_CODES[rIdx] || 'BD',
+              regionCode: regionOrder[rIdx] || 'BD',
               videoCategoryId: YOUTUBE_CHART_CATEGORY_IDS[cIdx] || '0',
-              maxResults: '10',
+              maxResults: '12',
             },
             options.signal
           );
         });
 
-        const searchQuery = queryList[cursor.qIdx % queryList.length] || 'Bangladesh documentary travel 4K';
-        const searchPromise = callYouTubeDirectApi(
-          'search',
-          {
-            part: 'snippet',
-            q: searchQuery,
-            type: 'video',
-            maxResults: '10',
-            safeSearch: 'moderate',
-          },
-          options.signal
-        )
-          .then(async (sData) => {
-            const ids = (sData.items || [])
-              .map((it: any) => it?.id?.videoId)
-              .filter((id: string | undefined): id is string => Boolean(id));
-            if (!ids.length) return { items: [] };
-            return callYouTubeDirectApi(
-              'videos',
-              { part: 'snippet,contentDetails,statistics', id: ids.slice(0, 12).join(',') },
+        const searchQuery = queryList[cursor.qIdx % queryList.length] || 'Bangladesh trending music coke studio bangla';
+        const searchPromise = isSearchInQuotaBackoff()
+          ? Promise.resolve({ items: [] })
+          : callYouTubeDirectApi(
+              'search',
+              {
+                part: 'snippet',
+                q: searchQuery,
+                type: 'video',
+                maxResults: '12',
+                safeSearch: 'moderate',
+              },
               options.signal
-            );
-          })
-          .catch(() => ({ items: [] }));
+            )
+              .then(async (sData) => {
+                const ids = (sData.items || [])
+                  .map((it: any) => it?.id?.videoId)
+                  .filter((id: string | undefined): id is string => Boolean(id) && !isFilteredOut(id));
+                if (!ids.length) return { items: [] };
+                return callYouTubeDirectApi(
+                  'videos',
+                  { part: 'snippet,contentDetails,statistics', id: ids.slice(0, 14).join(',') },
+                  options.signal
+                );
+              })
+              .catch((err: any) => {
+                if (err?.status === 403 || /quota/i.test(String(err?.message || err?.reason || ''))) {
+                  markSearchQuotaBackoff(15);
+                }
+                return { items: [] };
+              });
 
         const settled = await Promise.allSettled([...chartPromises, searchPromise]);
         const allRaw: any[] = [];
@@ -1001,23 +881,23 @@ export const directYouTubeService = {
         const chIds = allRaw.map((v: any) => v.snippet?.channelId).filter(Boolean);
         const chMap = chIds.length > 0 ? await fetchChannelMetaMapDirect(chIds, options.signal) : undefined;
         for (const raw of allRaw) {
-          if (!raw?.id || seen.has(raw.id) || options.excludeIds?.has(raw.id)) continue;
+          if (!raw?.id || seen.has(raw.id) || isFilteredOut(raw.id)) continue;
           const mapped = mapVideoItem(raw, chMap);
           seen.add(raw.id);
           items.push(mapped);
         }
         cursor = {
           mode: 'api_chart',
-          qIdx: (cursor.qIdx + 1) % queryList.length,
-          rIdx: (cursor.rIdx + 3) % POPULAR_REGION_CODES.length,
-          chartIdx: (cursor.chartIdx + 4) % YOUTUBE_CHART_CATEGORY_IDS.length,
+          qIdx: (cursor.qIdx + 1) % Math.max(1, queryList.length),
+          rIdx: (cursor.rIdx + 3) % regionOrder.length,
+          chartIdx: (cursor.chartIdx + 5) % YOUTUBE_CHART_CATEGORY_IDS.length,
           pageToken: '',
           offset: 0,
         };
-      } else if (type === 'shorts') {
-        // Pull 3 distinct Shorts categories per page in parallel so Shorts never repeat a single genre
+      } else if (type === 'shorts' && !isSearchInQuotaBackoff()) {
+        // Pull 3 distinct personalized + regional Shorts categories per page in parallel
         const batchQueries = [0, 1, 2].map(
-          (offset) => queryList[(cursor.qIdx + offset) % queryList.length]
+          (offset) => queryList[(cursor.qIdx + offset) % Math.max(1, queryList.length)]
         );
         const searchSettled = await Promise.allSettled(
           batchQueries.map((q) =>
@@ -1027,7 +907,7 @@ export const directYouTubeService = {
                 part: 'snippet',
                 q,
                 type: 'video',
-                maxResults: '10',
+                maxResults: '12',
                 videoDuration: 'short',
                 safeSearch: 'moderate',
               },
@@ -1040,7 +920,7 @@ export const directYouTubeService = {
           if (res.status === 'fulfilled') {
             for (const it of res.value?.items || []) {
               const id = it?.id?.videoId;
-              if (id && !seen.has(id) && !options.excludeIds?.has(id) && !candidateIds.includes(id)) {
+              if (id && !seen.has(id) && !isFilteredOut(id) && !candidateIds.includes(id)) {
                 candidateIds.push(id);
               }
             }
@@ -1048,6 +928,7 @@ export const directYouTubeService = {
             const err: any = res.reason;
             if (err?.name === 'AbortError') throw err;
             if (err?.status === 403 || /quota/i.test(String(err?.message || err?.reason || ''))) {
+              markSearchQuotaBackoff(15);
               quotaExceeded = true;
             }
           }
@@ -1055,13 +936,13 @@ export const directYouTubeService = {
         if (candidateIds.length > 0) {
           const vidData = await callYouTubeDirectApi(
             'videos',
-            { part: 'snippet,contentDetails,statistics', id: candidateIds.slice(0, 30).join(',') },
+            { part: 'snippet,contentDetails,statistics', id: candidateIds.slice(0, 32).join(',') },
             options.signal
           );
           const chIds = (vidData.items || []).map((v: any) => v.snippet?.channelId).filter(Boolean);
           const chMap = chIds.length > 0 ? await fetchChannelMetaMapDirect(chIds, options.signal) : undefined;
           for (const raw of vidData.items || []) {
-            if (!raw?.id || seen.has(raw.id)) continue;
+            if (!raw?.id || seen.has(raw.id) || isFilteredOut(raw.id)) continue;
             const mapped = mapVideoItem(raw, chMap);
             if (mapped.durationSeconds <= 0 || mapped.durationSeconds > 180) continue;
             seen.add(raw.id);
@@ -1069,19 +950,19 @@ export const directYouTubeService = {
           }
         }
         cursor = {
-          mode: 'api_search',
-          qIdx: (cursor.qIdx + batchQueries.length) % queryList.length,
-          rIdx: (cursor.rIdx + 1) % POPULAR_REGION_CODES.length,
+          mode: isSearchInQuotaBackoff() ? 'api_chart' : 'api_search',
+          qIdx: (cursor.qIdx + batchQueries.length) % Math.max(1, queryList.length),
+          rIdx: (cursor.rIdx + 1) % regionOrder.length,
           chartIdx: (cursor.chartIdx + 1) % YOUTUBE_CHART_CATEGORY_IDS.length,
           pageToken: '',
           offset: 0,
         };
       }
 
-      while (!quotaExceeded && (items.length < pageSize || (isMixedFeed && distinctCats() < 3)) && attempts < maxAttempts) {
+      while (!quotaExceeded && (items.length < pageSize || (isMixedFeed && distinctCats() < 4)) && attempts < maxAttempts) {
         attempts++;
-        if (cursor.mode === 'api_chart') {
-          const region = POPULAR_REGION_CODES[cursor.rIdx % POPULAR_REGION_CODES.length] || 'BD';
+        if (cursor.mode === 'api_chart' || isSearchInQuotaBackoff()) {
+          const region = regionOrder[cursor.rIdx % regionOrder.length] || 'BD';
           const catId = YOUTUBE_CHART_CATEGORY_IDS[cursor.chartIdx % YOUTUBE_CHART_CATEGORY_IDS.length] || '0';
           const data = await callYouTubeDirectApi(
             'videos',
@@ -1090,48 +971,53 @@ export const directYouTubeService = {
               chart: 'mostPopular',
               regionCode: region,
               videoCategoryId: catId,
-              maxResults: String(Math.min(18, pageSize + 4)),
+              maxResults: String(Math.min(20, pageSize + 6)),
               pageToken: cursor.pageToken,
             },
             options.signal
           );
           const chIds = (data.items || []).map((v: any) => v.snippet?.channelId).filter(Boolean);
-          const chMap = await fetchChannelMetaMapDirect(chIds, options.signal);
+          const chMap = chIds.length > 0 ? await fetchChannelMetaMapDirect(chIds, options.signal) : undefined;
           for (const raw of data.items || []) {
-            if (!raw?.id || seen.has(raw.id) || options.excludeIds?.has(raw.id)) continue;
+            if (!raw?.id || seen.has(raw.id) || isFilteredOut(raw.id)) continue;
             const mapped = mapVideoItem(raw, chMap);
             if (type === 'shorts' && (mapped.durationSeconds <= 0 || mapped.durationSeconds > 180)) continue;
             seen.add(raw.id);
             items.push(mapped);
           }
           cursor = {
-            mode: attempts % 2 === 1 ? 'api_search' : 'api_chart',
-            qIdx: (cursor.qIdx + 1) % queryList.length,
-            rIdx: (cursor.rIdx + 1) % POPULAR_REGION_CODES.length,
+            mode: !isSearchInQuotaBackoff() && attempts % 2 === 1 ? 'api_search' : 'api_chart',
+            qIdx: (cursor.qIdx + 1) % Math.max(1, queryList.length),
+            rIdx: (cursor.rIdx + 1) % regionOrder.length,
             chartIdx: (cursor.chartIdx + 1) % YOUTUBE_CHART_CATEGORY_IDS.length,
             pageToken: '',
             offset: 0,
           };
         } else {
-          const q = queryList[cursor.qIdx % queryList.length] || 'Bangladesh trending 4K';
+          const q = queryList[cursor.qIdx % Math.max(1, queryList.length)] || 'Bangladesh trending 4K';
           const searchData = await callYouTubeDirectApi(
             'search',
             {
               part: 'snippet',
               q,
               type: 'video',
-              maxResults: String(Math.min(18, pageSize + 4)),
+              maxResults: String(Math.min(20, pageSize + 6)),
               videoDuration: type === 'shorts' ? 'short' : '',
               pageToken: cursor.pageToken,
               safeSearch: 'moderate',
             },
             options.signal
-          );
+          ).catch((err: any) => {
+            if (err?.status === 403 || /quota/i.test(String(err?.message || err?.reason || ''))) {
+              markSearchQuotaBackoff(15);
+            }
+            throw err;
+          });
           const vids = (searchData.items || [])
             .map((it: any) => it?.id?.videoId as string | undefined)
             .filter(
               (id: string | undefined): id is string =>
-                typeof id === 'string' && id.length > 0 && !seen.has(id) && !options.excludeIds?.has(id)
+                typeof id === 'string' && id.length > 0 && !seen.has(id) && !isFilteredOut(id)
             );
 
           if (vids.length > 0) {
@@ -1141,9 +1027,9 @@ export const directYouTubeService = {
               options.signal
             );
             const chIds = (vidData.items || []).map((v: any) => v.snippet?.channelId).filter(Boolean);
-            const chMap = await fetchChannelMetaMapDirect(chIds, options.signal);
+            const chMap = chIds.length > 0 ? await fetchChannelMetaMapDirect(chIds, options.signal) : undefined;
             for (const raw of vidData.items || []) {
-              if (!raw?.id || seen.has(raw.id)) continue;
+              if (!raw?.id || seen.has(raw.id) || isFilteredOut(raw.id)) continue;
               const mapped = mapVideoItem(raw, chMap);
               if (type === 'shorts' && (mapped.durationSeconds <= 0 || mapped.durationSeconds > 180)) continue;
               seen.add(raw.id);
@@ -1153,8 +1039,8 @@ export const directYouTubeService = {
 
           cursor = {
             mode: isMixedFeed && type !== 'shorts' ? 'api_chart' : 'api_search',
-            qIdx: (cursor.qIdx + 1) % queryList.length,
-            rIdx: (cursor.rIdx + 1) % POPULAR_REGION_CODES.length,
+            qIdx: (cursor.qIdx + 1) % Math.max(1, queryList.length),
+            rIdx: (cursor.rIdx + 1) % regionOrder.length,
             chartIdx: (cursor.chartIdx + 1) % YOUTUBE_CHART_CATEGORY_IDS.length,
             pageToken: searchData.nextPageToken && !isMixedFeed ? searchData.nextPageToken : '',
             offset: 0,
@@ -1198,17 +1084,17 @@ export const directYouTubeService = {
       };
     }
 
-    const diversified = isMixedFeed
-      ? mixDiverseCategories(items, {
-          limit: pageSize,
-          minCreatorGap: 2,
-          seed: `${sessionSeed}_${category}_${type}_${page}`,
-        })
-      : items.slice(0, pageSize);
+    // Score & rank via Instagram + TikTok + YouTube + Facebook Hybrid Intelligence
+    const ranked = scoreAndRankDirectFeed(items, {
+      limit: pageSize,
+      excludeIds: options.excludeIds,
+      seed: `${sessionSeed}_${category}_${type}_${page}`,
+      exploreRatio: isMixedFeed ? 0.34 : 0.15,
+    });
 
     const nextTok = encodeCursor(cursor);
     return {
-      items: diversified,
+      items: ranked,
       nextPageToken: nextTok,
       page,
       hasMore: true,
