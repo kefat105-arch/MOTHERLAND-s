@@ -92,6 +92,9 @@ import { TranslatableText } from './components/common/ExpandableTranslatableText
 import { playNotificationChime, playMessageChime } from './utils/motherlandSoundEngine';
 import { parseMotherlandDeepLink } from './utils/videoShareLinks';
 import { isInlineVideoActive, getActiveInlineVideoIds } from './utils/youtubePlayerBridge';
+import { pauseAllFeedAutoplay, setAutoplaySuspended } from './utils/feedAutoplayCoordinator';
+import { HomeShortsCarousel } from './components/HomeShortsCarousel';
+import { HomeLiveCarousel } from './components/HomeLiveCarousel';
 import { useFirebase } from './contexts/FirebaseContext';
 
 const LEGACY_FEED_CACHE_KEY = 'motherland_instant_cache_v1';
@@ -148,6 +151,8 @@ export default function App() {
   const [isLoadingMoreShorts, setIsLoadingMoreShorts] = useState(false);
 
   const [longVideos, setLongVideos] = useState<LongVideo[]>([]);
+  const [liveStreams, setLiveStreams] = useState<LongVideo[]>([]);
+  const [isLoadingHomeLive, setIsLoadingHomeLive] = useState(false);
   const [notifications, setNotifications] = useState<NotificationItem[]>([]);
   const [unreadMessagesCount, setUnreadMessagesCount] = useState(0);
   const [adapters, setAdapters] = useState<PlatformAdapterInfo[]>([]);
@@ -532,6 +537,41 @@ export default function App() {
     setFeedIntelUserId(currentUser?.id || null);
   }, [currentUser?.id]);
 
+  // Pause all Home feed inline videos & muted Shorts previews whenever navigating away or opening full-screen/overlay modals
+  useEffect(() => {
+    const anyOverlayBlocking =
+      shortsPlayerState.isOpen ||
+      Boolean(activeWatchVideo && !isWatchMinimized) ||
+      isSearchOpen ||
+      isMessagesOpen ||
+      isNotificationsOpen ||
+      isPlatformHubOpen ||
+      isAuthOpen ||
+      isSocialAppsOpen ||
+      isWatchHistoryOpen ||
+      Boolean(creatorTarget) ||
+      isServerModalOpen ||
+      createModalState.isOpen ||
+      videoPublishState.isOpen;
+    setAutoplaySuspended(activeNav !== 'home' || anyOverlayBlocking);
+  }, [
+    activeNav,
+    shortsPlayerState.isOpen,
+    activeWatchVideo,
+    isWatchMinimized,
+    isSearchOpen,
+    isMessagesOpen,
+    isNotificationsOpen,
+    isPlatformHubOpen,
+    isAuthOpen,
+    isSocialAppsOpen,
+    isWatchHistoryOpen,
+    creatorTarget,
+    isServerModalOpen,
+    createModalState.isOpen,
+    videoPublishState.isOpen,
+  ]);
+
   // Live permanent watched suppression pruning across feeds while protecting any currently playing video
   useEffect(() => {
     const onSuppressed = () => {
@@ -784,6 +824,22 @@ export default function App() {
     }
   };
 
+  const refreshHomeLive = async (options?: { forceLoading?: boolean }) => {
+    if (options?.forceLoading || liveStreams.length === 0) {
+      setIsLoadingHomeLive(true);
+    }
+    try {
+      const res = await api.getYouTubeLive('', '');
+      if (Array.isArray(res.items) && res.items.length > 0) {
+        setLiveStreams(res.items);
+      }
+    } catch {
+      // Keep existing live streams if temporary error
+    } finally {
+      setIsLoadingHomeLive(false);
+    }
+  };
+
   const bootstrapApp = async (options?: { preserveExisting?: boolean }) => {
     const preserveExisting = options?.preserveExisting !== false;
     const activeFilterAtStart = feedFilterRef.current;
@@ -878,6 +934,7 @@ export default function App() {
         storiesRes,
         shortsRes,
         longRes,
+        liveRes,
         convRes,
         postsRes,
       ] = await Promise.allSettled([
@@ -887,6 +944,7 @@ export default function App() {
         api.getStories(postsController.signal),
         api.getShorts(false, 1, 12, '', shortsController.signal),
         api.getLongVideos(false, longController.signal),
+        api.getYouTubeLive('', ''),
         resolvedUser || api.getToken() ? api.getConversations() : Promise.resolve({ totalUnread: 0 }),
         api.getPosts(activeFilterAtStart, 'all', 1, 10, '', postsController.signal),
       ]);
@@ -944,6 +1002,10 @@ export default function App() {
             setLongVideos(nextLongVideos);
           }
         }
+      }
+
+      if (liveRes.status === 'fulfilled' && Array.isArray(liveRes.value?.items) && liveRes.value.items.length > 0) {
+        setLiveStreams(liveRes.value.items);
       }
 
       if (postsSeq === homePostsReqSeqRef.current && !postsController.signal.aborted) {
@@ -1183,7 +1245,9 @@ export default function App() {
           const existingIds = new Set(prev.map((s) => s.youtubeId || s.id));
           const unique = fetched.filter((s) => !existingIds.has(s.youtubeId || s.id));
           const merged = [...prev, ...unique];
-          setShortsPlayerState((st) => (st.isOpen ? { ...st, list: merged } : st));
+          setShortsPlayerState((st) =>
+            st.isOpen && !st.list.some((item) => item.isLive) ? { ...st, list: merged } : st
+          );
           return merged;
         });
         setShortsPage(nextPage);
@@ -1231,6 +1295,9 @@ export default function App() {
     if (options?.forceRefresh || wasOnHome || needsShortsRecovery || isStale) {
       void refreshHomeShorts({ forceLoading: needsShortsRecovery, preserveExisting: true });
     }
+    if (options?.forceRefresh || wasOnHome || isStale || liveStreams.length === 0) {
+      void refreshHomeLive({ forceLoading: liveStreams.length === 0 });
+    }
     if (options?.forceRefresh || wasOnHome || isStale) {
       api
         .getStories()
@@ -1259,6 +1326,7 @@ export default function App() {
         })
         .catch(() => {});
       void refreshHomeShorts({ forceLoading: false, preserveExisting: true });
+      void refreshHomeLive({ forceLoading: false });
       if (activeNav === 'video') {
         setVideoRefreshSignal((s) => s + 1);
       } else if (activeNav === 'youtube') {
@@ -1354,6 +1422,7 @@ export default function App() {
 
   // Full-Screen Small Video open/close preserving exact scroll position
   const openShortsPlayer = (list: ShortVideo[], startIndex = 0) => {
+    pauseAllFeedAutoplay();
     if (!shortsPlayerState.isOpen) {
       savedScrollRef.current = window.scrollY;
     }
@@ -1615,112 +1684,29 @@ export default function App() {
     activeWatchVideo && (isWatchMinimized || activeNav !== 'video')
   );
 
-  // Render inline horizontal Small Video carousel inside Home feed
-  const renderHomeShortsStrip = (offset = 0) => {
-    const rotated =
-      shorts.length > 0 && offset > 0 && shorts.length > 3
-        ? [...shorts.slice(offset % shorts.length), ...shorts.slice(0, offset % shorts.length)]
-        : shorts;
+  // Render inline horizontal Small Video carousel inside Home feed (Facebook Reels muted swipe preview; tap opens with sound)
+  const renderHomeShortsStrip = (offset = 0) => (
+    <HomeShortsCarousel
+      offset={offset}
+      shorts={shorts}
+      isLoading={isFetchingInitialPosts || isLoadingHomeShorts || isLoadingMoreShorts || isRefreshing}
+      error={homeShortsError}
+      onRetry={() => void refreshHomeShorts({ forceLoading: true, preserveExisting: false })}
+      onOpenShorts={(list, startIdx) => openShortsPlayer(list, startIdx)}
+    />
+  );
 
-    return (
-      <section
-        data-testid="home-small-video-strip"
-        data-horizontal-strip="true"
-        data-no-pull-refresh="true"
-        className="ml-glass rounded-2xl p-3.5 w-full min-w-0"
-      >
-        <div className="flex items-center justify-between mb-3 gap-2">
-          <div className="flex items-center gap-2 min-w-0">
-            <div className="w-7 h-7 rounded-lg bg-[var(--accent-gold-soft)] border border-[var(--accent-gold-border)] flex items-center justify-center text-[var(--accent-gold)] shrink-0">
-              <Flame className="w-4 h-4" />
-            </div>
-            <h3 className="font-bold text-sm text-[var(--text-primary)] truncate">Small Video</h3>
-          </div>
-          <button
-            type="button"
-            onClick={() => openShortsPlayer(shorts, 0)}
-            className="text-xs font-bold text-[var(--accent-primary)] hover:underline flex items-center gap-0.5 min-h-[36px] px-1 shrink-0"
-          >
-            <span>Watch all</span>
-            <ChevronRight className="w-3.5 h-3.5" />
-          </button>
-        </div>
-
-        {rotated.length === 0 ? (
-          isFetchingInitialPosts || isLoadingHomeShorts || isLoadingMoreShorts || isRefreshing ? (
-            <div className="flex items-stretch gap-2.5 overflow-hidden pb-1">
-              {[0, 1, 2, 3].map((idx) => (
-                <div
-                  key={idx}
-                  className="flex-shrink-0 w-[132px] sm:w-[148px] aspect-[9/16] rounded-2xl bg-[var(--bg-surface-alt)] border border-[var(--border-subtle)] animate-pulse"
-                />
-              ))}
-            </div>
-          ) : (
-            <div className="flex items-center justify-between gap-3 rounded-xl bg-[var(--bg-surface-alt)] border border-[var(--border-subtle)] px-3.5 py-4">
-              <div className="min-w-0">
-                <p className="text-xs font-bold text-[var(--text-primary)]">
-                  {homeShortsError || 'No Small Videos available right now'}
-                </p>
-                <p className="text-[11px] text-[var(--text-secondary)] mt-0.5">
-                  Tap Retry to fetch the latest vertical videos.
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => void refreshHomeShorts({ forceLoading: true, preserveExisting: false })}
-                className="ml-flame-box px-3 py-2 rounded-xl text-xs font-bold text-[var(--text-primary)] shrink-0 inline-flex items-center gap-1.5"
-              >
-                {isLoadingHomeShorts || isLoadingMoreShorts ? (
-                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                ) : (
-                  <RefreshCw className="w-3.5 h-3.5" />
-                )}
-                <span>Retry</span>
-              </button>
-            </div>
-          )
-        ) : (
-          <div
-            data-horizontal-strip="true"
-            className="flex items-stretch gap-2.5 overflow-x-auto no-scrollbar snap-x snap-mandatory pb-1 touch-pan-x"
-          >
-            {rotated.slice(0, 10).map((short) => {
-              const actualIndex = shorts.findIndex((s) => s.id === short.id);
-              return (
-                <button
-                  key={`${short.id}-${offset}`}
-                  type="button"
-                  onClick={() => openShortsPlayer(shorts, actualIndex >= 0 ? actualIndex : 0)}
-                  className="flex-shrink-0 w-[132px] sm:w-[148px] aspect-[9/16] rounded-2xl overflow-hidden bg-black border border-[var(--border-subtle)] snap-start relative group text-left shadow-sm"
-                >
-                  {short.thumbnailUrl ? (
-                    <img
-                      src={short.thumbnailUrl}
-                      alt={short.title}
-                      loading="lazy"
-                      className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
-                    />
-                  ) : (
-                    <div className="w-full h-full bg-slate-900" />
-                  )}
-                  <div className="absolute inset-0 bg-gradient-to-t from-[#13161C]/90 via-[#13161C]/15 to-transparent" />
-                  <div className="absolute bottom-2.5 left-2.5 right-2.5">
-                    <p className="text-[11px] font-bold text-white line-clamp-2 leading-snug drop-shadow">
-                      <TranslatableText text={short.title} showToggle={false} />
-                    </p>
-                    <p className="text-[10px] text-white/75 mt-1 tabular-nums">
-                      {short.stats.views.toLocaleString()} views
-                    </p>
-                  </div>
-                </button>
-              );
-            })}
-          </div>
-        )}
-      </section>
-    );
-  };
+  // Render inline horizontal 9:16 Live Video carousel inside Home feed (muted preview; tap opens Shorts-style Live player)
+  const renderHomeLiveStrip = (offset = 0) => (
+    <HomeLiveCarousel
+      offset={offset}
+      liveStreams={liveStreams}
+      isLoading={isFetchingInitialPosts || isLoadingHomeLive || isRefreshing}
+      onRetry={() => void refreshHomeLive({ forceLoading: true })}
+      onOpenLiveAsShorts={(list, startIdx) => openShortsPlayer(list, startIdx)}
+      onOpenLiveHub={() => setActiveNav('motherland_live')}
+    />
+  );
 
   // Render inline horizontal People Discovery & Friend Requests strip inside Home feed
   const renderHomePeopleStrip = () => {
@@ -1759,7 +1745,7 @@ export default function App() {
 
         <div
           data-horizontal-strip="true"
-          className="flex items-stretch gap-2.5 overflow-x-auto no-scrollbar snap-x snap-mandatory pb-1 touch-pan-x"
+          className="flex items-stretch gap-2.5 overflow-x-auto no-scrollbar snap-x snap-mandatory pb-1 touch-pan-xy"
         >
           {peopleDiscovery.pendingRequests.map((req) => (
             <div
@@ -2231,17 +2217,22 @@ export default function App() {
                   )}
                   {renderHomeShortsStrip(0)}
                   {renderHomePeopleStrip()}
+                  {renderHomeLiveStrip(0)}
                 </>
               ) : (
                 <>
                   {posts.map((post, idx) => {
                     const showShortsAfter =
                       (idx === 1 && posts.length >= 2) ||
-                      (idx > 2 && (idx - 1) % 4 === 0) ||
+                      (idx > 10 && (idx - 1) % 12 === 0) ||
                       (posts.length === 1 && idx === 0);
                     const showPeopleAfter =
                       (idx === 3 && posts.length >= 4) ||
                       (posts.length > 0 && posts.length < 4 && idx === posts.length - 1);
+                    const showLiveAfter =
+                      (idx === 4 && posts.length >= 5) ||
+                      (idx > 8 && (idx - 4) % 9 === 0) ||
+                      (posts.length >= 1 && posts.length < 5 && idx === posts.length - 1);
 
                     return (
                       <React.Fragment key={post.id}>
@@ -2276,6 +2267,7 @@ export default function App() {
                         />
                         {showShortsAfter && renderHomeShortsStrip(idx)}
                         {showPeopleAfter && renderHomePeopleStrip()}
+                        {showLiveAfter && renderHomeLiveStrip(idx)}
                       </React.Fragment>
                     );
                   })}
@@ -2805,20 +2797,25 @@ export default function App() {
       )}
 
       {/* 5. Shared Full-Screen Shorts Player Modal */}
-      <ShortsPlayerModal
-        isOpen={shortsPlayerState.isOpen}
-        shorts={shortsPlayerState.list}
-        initialIndex={shortsPlayerState.initialIndex}
-        onClose={closeShortsPlayer}
-        onLoadMore={handleLoadMoreShorts}
-        isLoadingMore={isLoadingMoreShorts}
-        hasMoreShorts={shortsHasMore}
-        exhaustedNotice={shortsExhaustedNotice}
-        onOpenComments={({ postId, youtubeVideoId, title }) =>
-          setCommentsDrawerState({ isOpen: true, postId, youtubeVideoId, title })
-        }
-        onOpenCreator={(target) => setCreatorTarget(target)}
-      />
+      {(() => {
+        const isLiveShortsSession = shortsPlayerState.list.some((s) => Boolean(s.isLive));
+        return (
+          <ShortsPlayerModal
+            isOpen={shortsPlayerState.isOpen}
+            shorts={shortsPlayerState.list}
+            initialIndex={shortsPlayerState.initialIndex}
+            onClose={closeShortsPlayer}
+            onLoadMore={isLiveShortsSession ? undefined : handleLoadMoreShorts}
+            isLoadingMore={isLiveShortsSession ? false : isLoadingMoreShorts}
+            hasMoreShorts={isLiveShortsSession ? false : shortsHasMore}
+            exhaustedNotice={isLiveShortsSession ? '' : shortsExhaustedNotice}
+            onOpenComments={({ postId, youtubeVideoId, title }) =>
+              setCommentsDrawerState({ isOpen: true, postId, youtubeVideoId, title })
+            }
+            onOpenCreator={(target) => setCreatorTarget(target)}
+          />
+        );
+      })()}
 
       {/* 6. Comments Drawer */}
       <CommentsDrawer

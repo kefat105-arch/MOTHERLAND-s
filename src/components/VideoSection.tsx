@@ -1896,7 +1896,7 @@ export const VideoSection: React.FC<VideoSectionProps> = ({
           </button>
         </div>
 
-        <div className="flex items-center gap-2 overflow-x-auto no-scrollbar touch-pan-x pb-0.5">
+        <div className="flex items-center gap-2 overflow-x-auto no-scrollbar touch-pan-xy pb-0.5">
           {CATEGORIES.map((cat) => (
             <button
               key={cat.id}
@@ -1955,7 +1955,7 @@ export const VideoSection: React.FC<VideoSectionProps> = ({
             <span>Checking live YouTube broadcasts...</span>
           </div>
         ) : liveStreams.length > 0 ? (
-          <div className="flex gap-3 overflow-x-auto no-scrollbar touch-pan-x pb-1">
+          <div className="flex gap-3 overflow-x-auto no-scrollbar touch-pan-xy pb-1">
             {liveStreams.map((live) => (
               <div
                 key={live.id}
@@ -2065,7 +2065,7 @@ export const VideoSection: React.FC<VideoSectionProps> = ({
             </button>
           </div>
 
-          <div className="flex gap-3 overflow-x-auto no-scrollbar touch-pan-x pb-1">
+          <div className="flex gap-3 overflow-x-auto no-scrollbar touch-pan-xy pb-1">
             {displayedShorts.slice(0, 12).map((short, idx) => (
               <div
                 key={short.id}

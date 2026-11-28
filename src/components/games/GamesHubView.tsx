@@ -187,18 +187,26 @@ export const GamesHubView: React.FC<GamesHubViewProps> = ({
   } | null>(null);
 
   const loadOverview = useCallback(async () => {
-    const res = await api.getGameCenterOverview();
-    setWalletBalance(res.walletBalance || 0);
-    setTransactions(res.transactions || []);
-    setRecentlyPlayed(res.recentlyPlayed || []);
-    setTasks(res.tasks || []);
-    setMatchesPlayed(res.matchesPlayed || 0);
-    setMatchesWon(res.matchesWon || 0);
+    try {
+      const res = await api.getGameCenterOverview();
+      setWalletBalance(res.walletBalance || 0);
+      setTransactions(res.transactions || []);
+      setRecentlyPlayed(res.recentlyPlayed || []);
+      setTasks(res.tasks || []);
+      setMatchesPlayed(res.matchesPlayed || 0);
+      setMatchesWon(res.matchesWon || 0);
+    } catch {
+      // keep existing overview state on transient fetch error
+    }
   }, []);
 
   const loadVoiceRooms = useCallback(async () => {
-    const res = await api.getVoiceRooms();
-    setVoiceRooms(res.rooms || []);
+    try {
+      const res = await api.getVoiceRooms();
+      setVoiceRooms(res.rooms || []);
+    } catch {
+      // keep existing rooms list on transient fetch error
+    }
   }, []);
 
   useEffect(() => {
@@ -360,6 +368,18 @@ export const GamesHubView: React.FC<GamesHubViewProps> = ({
     }
   };
 
+  const readyTasksCount = tasks.filter((t) => t.canClaim).length;
+  const visibleRecentlyPlayed = useMemo(
+    () =>
+      recentlyPlayed.filter(
+        (rp) =>
+          ROBLOX_WORLD_ID_SET.has(rp.gameId) ||
+          rp.gameId === 'live_spy' ||
+          customGames.some((cg) => cg.id === rp.gameId)
+      ),
+    [recentlyPlayed, customGames]
+  );
+
   // =========================================================================
   // FULL-SCREEN SUB-LAUNCHES (PRESERVED 3D STAGE, CREATOR STUDIO, LIVE SPY, ACTIVE ROOMS)
   // =========================================================================
@@ -440,18 +460,6 @@ export const GamesHubView: React.FC<GamesHubViewProps> = ({
       </Suspense>
     );
   }
-
-  const readyTasksCount = tasks.filter((t) => t.canClaim).length;
-  const visibleRecentlyPlayed = useMemo(
-    () =>
-      recentlyPlayed.filter(
-        (rp) =>
-          ROBLOX_WORLD_ID_SET.has(rp.gameId) ||
-          rp.gameId === 'live_spy' ||
-          customGames.some((cg) => cg.id === rp.gameId)
-      ),
-    [recentlyPlayed, customGames]
-  );
 
   // =========================================================================
   // MAIN GAME CENTER SHELL (WEPLAY-INSPIRED LIGHT HOME + IMO VOICE ROOMS + EXPLORE)

@@ -19,6 +19,7 @@ import type {
   NotificationItem,
   PlatformAdapterInfo,
   PublishingJob,
+  ReactionType,
 } from './src/types';
 import {
   db,
@@ -2424,18 +2425,36 @@ app.get('/api/youtube/live', async (req: Request, res: Response) => {
   }
 
   const pageToken = (req.query.pageToken as string) || '';
-  const query = (req.query.q as string) || '';
+  const query = ((req.query.q as string) || '').trim();
+  const creatorOnly = req.query.creatorOnly === '1' || req.query.creatorOnly === 'true' || !query;
+
+  const creatorTopics = [
+    'live vlog street walk creator hang out -news -tv',
+    'singing acoustic guitar live music session -news -tv',
+    'bangla vlog creator live adda -news -tv',
+    'gaming live stream mobile creator -news -tv',
+    'cooking kitchen street food live vlog -news -tv',
+    'hindi creator live vlog music hangout -news -tv',
+  ];
+  const newsPattern =
+    /\b(news|tv|television|telecast|bulletin|headlines?|breaking|live tv|24\/7 news|24x7 news|somoy|jamuna|ekattor|independent tv|channel 24|channel i|atn|desh tv|dbc|gtv|nagorik|maasranga|boishakhi|rtv|ntv|etv|bbc|cnn|al jazeera|reuters|fox news|sky news|msnbc|cnbc|ndtv|aaj tak|abp|zee news|republic|india today|news18|times now|wion|24 ghanta|kolkata tv|ananda|banglavision|mohona|mytv|bijoy|satv|asian tv|deepto|dhaka post|prothom alo|jugantor|kaler kantho|press conference|parliament)\b|সংবাদ|খবর|নিউজ|টিভি|শিরোনাম|ব্রেকিং|লাইভ টিভি|সমাচার|समाचार|न्यूज़|लाइव टीवी|ताज़ा/i;
 
   try {
+    const selectedTopic = creatorTopics[Math.floor(Date.now() / 60000) % creatorTopics.length];
     const searchParams: Record<string, string> = {
       part: 'snippet',
       type: 'video',
       eventType: 'live',
-      maxResults: '16',
-      order: 'viewCount',
+      maxResults: '20',
+      order: creatorOnly ? 'date' : 'viewCount',
+      safeSearch: 'moderate',
     };
     if (pageToken) searchParams.pageToken = pageToken;
-    if (query) searchParams.q = query;
+    if (query) {
+      searchParams.q = query;
+    } else if (creatorOnly) {
+      searchParams.q = selectedTopic;
+    }
 
     const searchData = await fetchFromYouTubeApi('search', searchParams);
 
@@ -2453,11 +2472,17 @@ app.get('/api/youtube/live', async (req: Request, res: Response) => {
       id: videoIds,
     });
 
-    // Strictly verify broadcast is genuinely active (exclude ended or offline streams)
+    // Strictly verify broadcast is genuinely active (exclude ended/offline + exclude news/TV when creatorOnly)
     const activeStreams = (detailsData.items || []).filter((item: any) => {
       const broadcastState = item.snippet?.liveBroadcastContent;
       const hasEnded = Boolean(item.liveStreamingDetails?.actualEndTime);
-      return broadcastState === 'live' && !hasEnded;
+      if (broadcastState !== 'live' || hasEnded) return false;
+      if (creatorOnly && !query) {
+        if (String(item.snippet?.categoryId || '') === '25') return false;
+        const text = `${item.snippet?.channelTitle || ''} ${item.snippet?.title || ''} ${(item.snippet?.description || '').slice(0, 200)}`;
+        if (newsPattern.test(text)) return false;
+      }
+      return true;
     });
 
     const rawItems = activeStreams.map((item: any) => {
@@ -5233,6 +5258,13 @@ async function getUnifiedFeedYouTubePosts(
       if (channelId && hiddenCreators.has(channelId)) continue;
       if (seenIds.has(vid)) continue;
 
+      const durSec = parseIsoDurationToSeconds(rawItem?.contentDetails?.duration);
+      const rawTitle = String(rawItem?.snippet?.title || '');
+      const rawTags = Array.isArray(rawItem?.snippet?.tags) ? rawItem.snippet.tags.join(' ') : '';
+      if ((durSec > 0 && durSec <= 180) || /#shorts?\b|\byoutube shorts\b|\breels?\b/i.test(`${rawTitle} ${rawTags}`)) {
+        continue;
+      }
+
       const mapped = mapYouTubeRawItemToUnifiedPost(rawItem);
       if (combinedExclude.has(vid) || combinedExclude.has(`yt_feed_${vid}`)) {
         if (!deferredSeenIds.has(vid)) {
@@ -5275,7 +5307,7 @@ async function getUnifiedFeedYouTubePosts(
           part: 'snippet,contentDetails,statistics',
           chart: 'mostPopular',
           videoCategoryId: ytCatId,
-          maxResults: '15',
+          maxResults: '20',
           regionCode,
         };
         if (cursor.pageToken) popParams.pageToken = cursor.pageToken;
@@ -5364,8 +5396,9 @@ async function getUnifiedFeedYouTubePosts(
           const searchParams: Record<string, string> = {
             part: 'snippet',
             type: 'video',
+            videoDuration: step % 3 === 0 ? 'long' : 'medium',
             q: queryList[qIdx],
-            maxResults: String(Math.min(18, pageSize + 8)),
+            maxResults: String(Math.min(20, pageSize + 10)),
           };
           if (cursor.pageToken) searchParams.pageToken = cursor.pageToken;
 
@@ -5650,7 +5683,8 @@ app.get('/api/posts', ah(async (req: Request, res: Response) => {
       { feedMode: 'for_you', refreshGen, refreshMode, profile }
     );
 
-    const distributed = scoreAndDistributeFeedPosts([...mlSlice, ...ytRes.posts], {
+    const hydratedYt = await db.hydratePostsForUserBatch(ytRes.posts, currentUserId);
+    const distributed = scoreAndDistributeFeedPosts([...mlSlice, ...hydratedYt], {
       mode: 'for_you',
       profile,
       friendIds,
@@ -5709,7 +5743,8 @@ app.get('/api/posts', ah(async (req: Request, res: Response) => {
       { feedMode: 'all', refreshGen, refreshMode, profile }
     );
 
-    const unifiedPosts = scoreAndDistributeFeedPosts([...hydratedMotherland, ...ytRes.posts], {
+    const hydratedYt = await db.hydratePostsForUserBatch(ytRes.posts, currentUserId);
+    const unifiedPosts = scoreAndDistributeFeedPosts([...hydratedMotherland, ...hydratedYt], {
       mode: 'all',
       profile,
       friendIds,
@@ -5843,14 +5878,24 @@ app.post('/api/posts', ah(async (req: Request, res: Response) => {
 app.post('/api/posts/:id/react', ah(async (req: Request, res: Response) => {
   const user = requireAuth(req, res);
   if (!user) return;
-  const { reaction } = req.body; // 'like' | 'love' | 'fire' | 'haha' | 'wow' | 'sad'
-  const postId = req.params.id;
+  const rawReaction = String(req.body?.reaction || 'like').trim().toLowerCase();
+  const allowedReactions: ReactionType[] = ['like', 'love', 'fire', 'haha', 'wow', 'sad'];
+  const reactionType: ReactionType = allowedReactions.includes(rawReaction as ReactionType)
+    ? (rawReaction as ReactionType)
+    : 'like';
+  const postId = String(req.params.id || '').trim();
+  if (!postId) {
+    return res.status(400).json({ error: 'Invalid post ID' });
+  }
   const post = await db.findPostById(postId);
+  if (!post && postId.startsWith('post_')) {
+    return res.status(404).json({ error: 'Post not found' });
+  }
   if (post && !(await db.canViewerSeePost(user.id, post))) {
     return res.status(403).json({ error: 'Not authorized to react to this post' });
   }
 
-  const result = await db.toggleReaction(postId, user.id, reaction || 'like');
+  const result = await db.toggleReaction(postId, user.id, reactionType);
   if (result.isLiked && post) {
     void db.recordRecommendationSignal(user.id, {
       signalType: 'like',
@@ -5878,7 +5923,7 @@ app.post('/api/posts/:id/react', ah(async (req: Request, res: Response) => {
         username: user.username,
       },
       title: 'New Reaction',
-      body: `${user.displayName} reacted with ${reaction || 'like'} to your post.`,
+      body: `${user.displayName} reacted with ${reactionType} to your post.`,
       targetId: postId,
       targetType: 'post' as const,
       isRead: false,
@@ -6008,10 +6053,19 @@ app.post('/api/posts/:postId/comments/:commentId/like', ah(async (req: Request, 
 app.post('/api/posts/:id/save', ah(async (req: Request, res: Response) => {
   const user = requireAuth(req, res);
   if (!user) return;
-  const postId = req.params.id;
+  const postId = String(req.params.id || '').trim();
+  if (!postId) {
+    return res.status(400).json({ error: 'Invalid post ID' });
+  }
+  const post = await db.findPostById(postId);
+  if (!post && postId.startsWith('post_')) {
+    return res.status(404).json({ error: 'Post not found' });
+  }
+  if (post && !(await db.canViewerSeePost(user.id, post))) {
+    return res.status(403).json({ error: 'Not authorized to save this post' });
+  }
   const isSaved = await db.toggleSavePost(postId, user.id);
   if (isSaved) {
-    const post = await db.findPostById(postId);
     if (post) {
       void db.recordRecommendationSignal(user.id, {
         signalType: 'save',

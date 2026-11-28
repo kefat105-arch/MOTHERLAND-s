@@ -218,6 +218,8 @@ export interface ShortVideo {
   hashtags: string[];
   durationSeconds?: number;
   aspectRatio?: string;
+  isLive?: boolean;
+  liveViewers?: number;
   creator: {
     id: string;
     name: string;

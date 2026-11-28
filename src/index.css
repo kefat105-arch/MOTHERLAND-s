@@ -173,7 +173,10 @@ html.dark .ml-flame-box-active {
     scrollbar-width: none;
   }
   .touch-pan-x {
-    touch-action: pan-x;
+    touch-action: pan-x pan-y;
+  }
+  .touch-pan-xy {
+    touch-action: pan-x pan-y;
   }
   .touch-pan-y {
     touch-action: pan-y;

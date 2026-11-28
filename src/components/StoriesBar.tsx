@@ -151,7 +151,7 @@ export const StoriesBar: React.FC<StoriesBarProps> = ({
         data-testid="stories-bar"
         data-horizontal-strip="true"
         data-no-pull-refresh="true"
-        className="w-full overflow-x-auto py-2 px-1 no-scrollbar touch-pan-x flex items-stretch gap-2.5"
+        className="w-full overflow-x-auto py-2 px-1 no-scrollbar touch-pan-xy flex items-stretch gap-2.5"
       >
         {/* Add Story / Own Story Card */}
         <div className="flex-shrink-0 w-[94px] sm:w-[104px] h-[146px] sm:h-[160px] rounded-2xl overflow-hidden ml-glass border border-[var(--border-subtle)] flex flex-col relative group shadow-sm">

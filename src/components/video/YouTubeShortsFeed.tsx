@@ -49,6 +49,7 @@ import {
   recordVideoSwitchMetric,
 } from '../../utils/youtubePlayerBridge';
 import { buildMotherlandVideoShareUrl, warmVideoThumbnail } from '../../utils/videoShareLinks';
+import { useBackHandler } from '../../hooks/useBackNavigation';
 
 interface YouTubeShortsFeedProps {
   onBackToHome?: () => void;
@@ -76,6 +77,20 @@ export const YouTubeShortsFeed: React.FC<YouTubeShortsFeedProps> = ({
   const [commentsNotice, setCommentsNotice] = useState('');
   const [newComment, setNewComment] = useState('');
   const [firePickerOpen, setFirePickerOpen] = useState(false);
+  const [talkDragX, setTalkDragX] = useState(0);
+  const [talkDragY, setTalkDragY] = useState(0);
+  const [talkDragging, setTalkDragging] = useState(false);
+  const talkDragXRef = useRef(0);
+  const talkDragYRef = useRef(0);
+  const talkScrollRef = useRef<HTMLDivElement | null>(null);
+  const talkTouchRef = useRef<{
+    x: number;
+    y: number;
+    time: number;
+    axis: 'x' | 'y' | 'scroll' | null;
+  } | null>(null);
+
+  useBackHandler('yt-shorts-talk-drawer', commentsOpen, () => setCommentsOpen(false), 75);
 
   // Pagination
   const [page, setPage] = useState(1);
@@ -1009,8 +1024,95 @@ export const YouTubeShortsFeed: React.FC<YouTubeShortsFeedProps> = ({
 
       {/* Talk Drawer / Bottom Sheet */}
       {commentsOpen && (
-        <div className="absolute inset-0 z-40 bg-black/80 backdrop-blur-md flex flex-col justify-end animate-in slide-in-from-bottom duration-200">
-          <div className="w-full bg-[#111728] rounded-t-3xl border-t border-white/15 p-4 max-h-[70%] flex flex-col justify-between shadow-2xl">
+        <div
+          data-no-edge-back="true"
+          onClick={() => setCommentsOpen(false)}
+          onTouchStart={(e) => e.stopPropagation()}
+          onTouchMove={(e) => e.stopPropagation()}
+          onTouchEnd={(e) => e.stopPropagation()}
+          className="absolute inset-0 z-40 bg-black/80 backdrop-blur-md flex flex-col justify-end animate-in slide-in-from-bottom duration-200"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            onTouchStart={(e) => {
+              e.stopPropagation();
+              if (e.touches.length !== 1) return;
+              const target = e.target as HTMLElement | null;
+              if (target?.closest('input, textarea, select')) return;
+              const t = e.touches[0];
+              talkTouchRef.current = { x: t.clientX, y: t.clientY, time: Date.now(), axis: null };
+              talkDragXRef.current = 0;
+              talkDragYRef.current = 0;
+            }}
+            onTouchMove={(e) => {
+              e.stopPropagation();
+              const session = talkTouchRef.current;
+              if (!session || e.touches.length !== 1) return;
+              const t = e.touches[0];
+              const dx = t.clientX - session.x;
+              const dy = t.clientY - session.y;
+              if (session.axis === null) {
+                if (Math.abs(dx) < 10 && Math.abs(dy) < 10) return;
+                if (Math.abs(dx) > Math.abs(dy) * 1.15) {
+                  session.axis = 'x';
+                  setTalkDragging(true);
+                } else if (dy > 10 && (talkScrollRef.current ? talkScrollRef.current.scrollTop <= 1 : true)) {
+                  session.axis = 'y';
+                  setTalkDragging(true);
+                } else {
+                  session.axis = 'scroll';
+                  return;
+                }
+              }
+              if (session.axis === 'x') {
+                talkDragXRef.current = dx;
+                setTalkDragX(dx);
+              } else if (session.axis === 'y') {
+                const clamped = Math.max(0, dy);
+                talkDragYRef.current = clamped;
+                setTalkDragY(clamped);
+              }
+            }}
+            onTouchEnd={(e) => {
+              e.stopPropagation();
+              const session = talkTouchRef.current;
+              talkTouchRef.current = null;
+              if (!session) return;
+              const elapsed = Date.now() - session.time;
+              const lx = talkDragXRef.current;
+              const ly = talkDragYRef.current;
+              const closeByX =
+                session.axis === 'x' && (Math.abs(lx) >= 70 || (Math.abs(lx) >= 35 && elapsed <= 260));
+              const closeByY =
+                session.axis === 'y' && (ly >= 80 || (ly >= 45 && elapsed <= 260));
+              setTalkDragging(false);
+              talkDragXRef.current = 0;
+              talkDragYRef.current = 0;
+              setTalkDragX(0);
+              setTalkDragY(0);
+              if (closeByX || closeByY) setCommentsOpen(false);
+            }}
+            onTouchCancel={() => {
+              talkTouchRef.current = null;
+              setTalkDragging(false);
+              talkDragXRef.current = 0;
+              talkDragYRef.current = 0;
+              setTalkDragX(0);
+              setTalkDragY(0);
+            }}
+            style={{
+              transform:
+                talkDragX !== 0
+                  ? `translateX(${talkDragX}px)`
+                  : talkDragY > 0
+                  ? `translateY(${talkDragY}px)`
+                  : undefined,
+              opacity: talkDragX !== 0 ? Math.max(0.35, 1 - Math.abs(talkDragX) / 340) : undefined,
+            }}
+            className={`w-full bg-[#111728] rounded-t-3xl border-t border-white/15 p-4 max-h-[70%] flex flex-col justify-between shadow-2xl ${
+              talkDragging ? '' : 'transition-[transform,opacity] duration-200'
+            }`}
+          >
             <div className="flex items-center justify-between pb-3 border-b border-white/10">
               <span className="font-bold text-sm text-white flex items-center gap-2">
                 <TalkIcon className="w-4 h-4" active />
@@ -1025,7 +1127,7 @@ export const YouTubeShortsFeed: React.FC<YouTubeShortsFeedProps> = ({
             </div>
 
             {/* Comments List */}
-            <div className="flex-1 overflow-y-auto space-y-3 py-3 pr-1">
+            <div ref={talkScrollRef} className="flex-1 overflow-y-auto touch-pan-y space-y-3 py-3 pr-1">
               {commentsNotice && (
                 <p className="text-[11px] text-amber-300 bg-amber-500/10 border border-amber-400/25 rounded-xl p-2.5">
                   {commentsNotice}

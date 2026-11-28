@@ -42,8 +42,19 @@ export const CommentsDrawer: React.FC<CommentsDrawerProps> = ({
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [nextPageToken, setNextPageToken] = useState<string | null>(null);
   const [dragY, setDragY] = useState(0);
+  const [dragX, setDragX] = useState(0);
+  const [isDragging, setIsDragging] = useState(false);
   const [firePickerOpen, setFirePickerOpen] = useState(false);
-  const dragStartYRef = useRef<number | null>(null);
+  const dragXRef = useRef(0);
+  const dragYRef = useRef(0);
+  const listScrollRef = useRef<HTMLDivElement | null>(null);
+  const touchSessionRef = useRef<{
+    x: number;
+    y: number;
+    time: number;
+    fromHeader: boolean;
+    axis: 'x' | 'y' | 'scroll' | null;
+  } | null>(null);
 
   const isYouTube = Boolean(youtubeVideoId);
 
@@ -53,6 +64,11 @@ export const CommentsDrawer: React.FC<CommentsDrawerProps> = ({
     if (!isOpen) return;
     setNoticeMsg('');
     setDragY(0);
+    setDragX(0);
+    setIsDragging(false);
+    dragXRef.current = 0;
+    dragYRef.current = 0;
+    touchSessionRef.current = null;
 
     if (isYouTube && youtubeVideoId) {
       loadYouTubeComments(youtubeVideoId);
@@ -172,26 +188,85 @@ export const CommentsDrawer: React.FC<CommentsDrawerProps> = ({
     }
   };
 
-  const handleHeaderTouchStart = (e: React.TouchEvent) => {
+  const startDrawerTouch = (e: React.TouchEvent, fromHeader: boolean) => {
     if (e.touches.length !== 1) return;
-    dragStartYRef.current = e.touches[0].clientY;
-  };
-
-  const handleHeaderTouchMove = (e: React.TouchEvent) => {
-    if (dragStartYRef.current === null || e.touches.length !== 1) return;
-    const dy = e.touches[0].clientY - dragStartYRef.current;
-    if (dy > 0) setDragY(dy);
-  };
-
-  const handleHeaderTouchEnd = () => {
-    if (dragY > 85) {
-      setDragY(0);
-      dragStartYRef.current = null;
-      onClose();
+    const target = e.target as HTMLElement | null;
+    if (!fromHeader && target?.closest('input, textarea, select')) {
       return;
     }
+    const t = e.touches[0];
+    touchSessionRef.current = {
+      x: t.clientX,
+      y: t.clientY,
+      time: Date.now(),
+      fromHeader,
+      axis: null,
+    };
+    dragXRef.current = 0;
+    dragYRef.current = 0;
+  };
+
+  const moveDrawerTouch = (e: React.TouchEvent) => {
+    const session = touchSessionRef.current;
+    if (!session || e.touches.length !== 1) return;
+    const t = e.touches[0];
+    const dx = t.clientX - session.x;
+    const dy = t.clientY - session.y;
+
+    if (session.axis === null) {
+      const absX = Math.abs(dx);
+      const absY = Math.abs(dy);
+      if (absX < 10 && absY < 10) return;
+
+      if (absX > absY * 1.15) {
+        session.axis = 'x';
+        setIsDragging(true);
+      } else if (
+        dy > 10 &&
+        (session.fromHeader || (listScrollRef.current ? listScrollRef.current.scrollTop <= 1 : false))
+      ) {
+        session.axis = 'y';
+        setIsDragging(true);
+      } else {
+        session.axis = 'scroll';
+        return;
+      }
+    }
+
+    if (session.axis === 'x') {
+      dragXRef.current = dx;
+      setDragX(dx);
+    } else if (session.axis === 'y') {
+      const clampedY = Math.max(0, dy);
+      dragYRef.current = clampedY;
+      setDragY(clampedY);
+    }
+  };
+
+  const endDrawerTouch = () => {
+    const session = touchSessionRef.current;
+    touchSessionRef.current = null;
+    if (!session) return;
+
+    const elapsed = Date.now() - session.time;
+    const latestX = dragXRef.current;
+    const latestY = dragYRef.current;
+
+    const shouldCloseBySideSwipe =
+      session.axis === 'x' &&
+      (Math.abs(latestX) >= 72 || (Math.abs(latestX) >= 36 && elapsed <= 260));
+    const shouldCloseByPullDown =
+      session.axis === 'y' && (latestY >= 85 || (latestY >= 45 && elapsed <= 260));
+
+    setIsDragging(false);
+    dragXRef.current = 0;
+    dragYRef.current = 0;
+    setDragX(0);
     setDragY(0);
-    dragStartYRef.current = null;
+
+    if (shouldCloseBySideSwipe || shouldCloseByPullDown) {
+      onClose();
+    }
   };
 
   if (!isOpen) return null;
@@ -202,16 +277,32 @@ export const CommentsDrawer: React.FC<CommentsDrawerProps> = ({
       onClick={onClose}
     >
       <div
-        className="w-full max-w-lg ml-glass-elevated rounded-t-3xl sm:rounded-3xl max-h-[85dvh] h-[85dvh] flex flex-col shadow-2xl overflow-hidden animate-in slide-in-from-bottom duration-200 transition-transform"
-        style={{ transform: dragY > 0 ? `translateY(${dragY}px)` : undefined }}
+        data-no-edge-back="true"
+        onTouchStart={(e) => startDrawerTouch(e, false)}
+        onTouchMove={moveDrawerTouch}
+        onTouchEnd={endDrawerTouch}
+        onTouchCancel={endDrawerTouch}
+        className={`w-full max-w-lg ml-glass-elevated rounded-t-3xl sm:rounded-3xl max-h-[85dvh] h-[85dvh] flex flex-col shadow-2xl overflow-hidden animate-in slide-in-from-bottom duration-200 ${
+          isDragging ? '' : 'transition-[transform,opacity] duration-200'
+        }`}
+        style={{
+          transform:
+            dragX !== 0
+              ? `translateX(${dragX}px)`
+              : dragY > 0
+              ? `translateY(${dragY}px)`
+              : undefined,
+          opacity: dragX !== 0 ? Math.max(0.35, 1 - Math.abs(dragX) / 360) : undefined,
+        }}
         onClick={(e) => e.stopPropagation()}
       >
         {/* Drag Handle + Header */}
         <div
           className="pt-2 px-4 pb-3 border-b border-[var(--border-subtle)] bg-[var(--bg-elevated)] touch-none"
-          onTouchStart={handleHeaderTouchStart}
-          onTouchMove={handleHeaderTouchMove}
-          onTouchEnd={handleHeaderTouchEnd}
+          onTouchStart={(e) => {
+            e.stopPropagation();
+            startDrawerTouch(e, true);
+          }}
         >
           <div className="w-10 h-1 rounded-full bg-[var(--border-strong)] mx-auto mb-2.5 sm:hidden" />
           <div className="flex items-center justify-between">
@@ -237,7 +328,7 @@ export const CommentsDrawer: React.FC<CommentsDrawerProps> = ({
         </div>
 
         {/* Comments List */}
-        <div className="flex-1 overflow-y-auto p-4 space-y-4">
+        <div ref={listScrollRef} className="flex-1 overflow-y-auto touch-pan-y p-4 space-y-4">
           {noticeMsg && (
             <div className="p-2.5 rounded-xl bg-[var(--accent-gold-soft)] border border-[var(--accent-gold-border)] text-xs text-[var(--accent-gold)] flex items-center justify-between gap-2">
               <span className="flex-1">{noticeMsg}</span>

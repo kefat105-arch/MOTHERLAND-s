@@ -19,6 +19,7 @@ import {
   Download,
   CheckCircle2,
   WifiOff,
+  Play,
 } from 'lucide-react';
 import {
   savePostVideoOffline,
@@ -47,11 +48,19 @@ import { VideoBrandOverlay } from './common/VideoBrandOverlay';
 import { buildMotherlandPostShareUrl } from '../utils/videoShareLinks';
 import {
   buildYouTubeEmbedUrl,
+  sendYTCommand,
   registerYTListeningHandshake,
   parseYTInfoMessage,
   markInlineVideoActive,
   markInlineVideoInactive,
 } from '../utils/youtubePlayerBridge';
+import {
+  claimManualFeedPlayback,
+  getHomeFeedMuted,
+  registerAutoplayCandidate,
+  setHomeFeedMuted,
+  subscribeHomeFeedMuted,
+} from '../utils/feedAutoplayCoordinator';
 import { recordWatchedSuppression } from '../services/watchSuppression';
 import { api } from '../api';
 
@@ -83,7 +92,7 @@ export const PostCard: React.FC<PostCardProps> = ({
   onOpenCreator,
 }) => {
   const [showReactionsPicker, setShowReactionsPicker] = useState(false);
-  const [isMuted, setIsMuted] = useState(true);
+  const [isMuted, setIsMuted] = useState(() => getHomeFeedMuted());
   const [copiedLink, setCopiedLink] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
@@ -101,6 +110,10 @@ export const PostCard: React.FC<PostCardProps> = ({
   const [hasVideoStarted, setHasVideoStarted] = useState(false);
   const [isVideoPlaying, setIsVideoPlaying] = useState(false);
   const [isVideoBuffering, setIsVideoBuffering] = useState(false);
+  const [isFeedActive, setIsFeedActive] = useState(false);
+  const [ytFrameReady, setYtFrameReady] = useState(false);
+  const [isYtPaused, setIsYtPaused] = useState(false);
+  const [ytEmbedSrc, setYtEmbedSrc] = useState<string>('');
   const [fallbackVideoUrl, setFallbackVideoUrl] = useState<string>('');
   const { isOnline } = useOfflineConnectivity();
   const resolvedVideoUrl = useOfflineMediaSrc(
@@ -114,23 +127,17 @@ export const PostCard: React.FC<PostCardProps> = ({
     offlineVault.downloadedIds.has(post.id) ||
     (post.externalId ? offlineVault.downloadedIds.has(post.externalId) : false);
 
+  const mediaContainerRef = useRef<HTMLDivElement | null>(null);
   const inlineVideoRef = useRef<HTMLVideoElement | null>(null);
   const inlineYtIframeRef = useRef<HTMLIFrameElement | null>(null);
   const inlineYtPlayingRef = useRef(false);
+  const ytRevealTimerRef = useRef<number | null>(null);
+  const isFeedActiveRef = useRef(false);
   const inlineWatchedSecRef = useRef(0);
   const inlineSuppressedRef = useRef(false);
   const carouselStartXRef = useRef<number | null>(null);
   const lightboxStartYRef = useRef<number | null>(null);
-  const ytEmbedUrl =
-    post.source === 'youtube' && post.externalId
-      ? buildYouTubeEmbedUrl(post.externalId, {
-          autoplay: false,
-          controls: true,
-          loop: false,
-          mute: false,
-          nocookie: false,
-        })
-      : '';
+  const autoplayCandidateId = `post_media_${post.id}`;
 
   useBackHandler(
     `post-lightbox-${post.id}`,
@@ -139,10 +146,103 @@ export const PostCard: React.FC<PostCardProps> = ({
     75
   );
 
+  // Sync mute state across Home feed cards without reloading YouTube iframes
+  useEffect(() => {
+    return subscribeHomeFeedMuted((muted) => {
+      setIsMuted(muted);
+      if (inlineVideoRef.current) {
+        inlineVideoRef.current.muted = muted;
+      }
+      if (inlineYtIframeRef.current && isFeedActiveRef.current) {
+        sendYTCommand(inlineYtIframeRef.current, muted ? 'mute' : 'unMute');
+      }
+    });
+  }, []);
+
+  // Register video container with global viewport-center autoplay & offscreen auto-pause coordinator
+  useEffect(() => {
+    const el = mediaContainerRef.current;
+    const canPlayYouTube = post.source === 'youtube' && Boolean(post.externalId) && isOnline;
+    const canPlayNative = post.mediaType === 'video' && post.source !== 'youtube' && Boolean(post.mediaUrl);
+    if (!el || (!canPlayYouTube && !canPlayNative)) {
+      isFeedActiveRef.current = false;
+      setIsFeedActive(false);
+      setYtEmbedSrc('');
+      return;
+    }
+
+    return registerAutoplayCandidate({
+      id: autoplayCandidateId,
+      element: el,
+      onActivate: () => {
+        isFeedActiveRef.current = true;
+        setIsFeedActive(true);
+        const currentMuted = getHomeFeedMuted();
+        setIsMuted(currentMuted);
+        if (post.source === 'youtube' && post.externalId) {
+          if (ytRevealTimerRef.current !== null) {
+            window.clearTimeout(ytRevealTimerRef.current);
+            ytRevealTimerRef.current = null;
+          }
+          setYtFrameReady(false);
+          setIsYtPaused(false);
+          setYtEmbedSrc(
+            buildYouTubeEmbedUrl(post.externalId, {
+              autoplay: true,
+              controls: false,
+              loop: false,
+              mute: currentMuted,
+              nocookie: false,
+            })
+          );
+          markInlineVideoActive(post.id, post.externalId);
+        } else if (inlineVideoRef.current) {
+          const vid = inlineVideoRef.current;
+          vid.muted = currentMuted;
+          vid.play().catch(() => {
+            // Browser blocked unmuted autoplay before first gesture: mute only this card locally
+            // without silencing subsequent vertical Home feed videos globally.
+            if (inlineVideoRef.current) {
+              inlineVideoRef.current.muted = true;
+              setIsMuted(true);
+              inlineVideoRef.current.play().catch(() => {});
+            }
+          });
+          markInlineVideoActive(post.id, post.id);
+        }
+      },
+      onDeactivate: () => {
+        if (ytRevealTimerRef.current !== null) {
+          window.clearTimeout(ytRevealTimerRef.current);
+          ytRevealTimerRef.current = null;
+        }
+        isFeedActiveRef.current = false;
+        setIsFeedActive(false);
+        setYtFrameReady(false);
+        setIsYtPaused(false);
+        inlineYtPlayingRef.current = false;
+        if (inlineYtIframeRef.current) {
+          sendYTCommand(inlineYtIframeRef.current, 'pauseVideo');
+          sendYTCommand(inlineYtIframeRef.current, 'mute');
+        }
+        setYtEmbedSrc('');
+        if (inlineVideoRef.current && !inlineVideoRef.current.paused) {
+          inlineVideoRef.current.pause();
+        }
+        markInlineVideoInactive(post.id);
+      },
+    });
+  }, [autoplayCandidateId, post.id, post.source, post.externalId, post.mediaType, post.mediaUrl, isOnline]);
+
   // Reset fallback Blob URL and clean up inline video activity tracking on unmount
   useEffect(() => {
     setFallbackVideoUrl('');
     return () => {
+      if (ytRevealTimerRef.current !== null) {
+        window.clearTimeout(ytRevealTimerRef.current);
+        ytRevealTimerRef.current = null;
+      }
+      isFeedActiveRef.current = false;
       markInlineVideoInactive(post.id);
     };
   }, [post.id]);
@@ -157,12 +257,25 @@ export const PostCard: React.FC<PostCardProps> = ({
       if (!parsed) return;
       if (typeof parsed.playerState === 'number') {
         if (parsed.playerState === 1 || parsed.playerState === 3) {
-          inlineYtPlayingRef.current = parsed.playerState === 1;
+          // Safety guard: never allow background/offscreen YouTube playback
+          if (!isFeedActiveRef.current) {
+            sendYTCommand(inlineYtIframeRef.current, 'pauseVideo');
+            inlineYtPlayingRef.current = false;
+            markInlineVideoInactive(post.id);
+            return;
+          }
+          if (parsed.playerState === 1) {
+            setYtFrameReady(true);
+            setIsYtPaused(false);
+            inlineYtPlayingRef.current = true;
+          }
           markInlineVideoActive(post.id, ytId);
         } else if (parsed.playerState === 2) {
           inlineYtPlayingRef.current = false;
-          // Keep paused video protected so user can resume without feed refresh removing it
-          markInlineVideoActive(post.id, ytId);
+          setIsYtPaused(true);
+          if (isFeedActiveRef.current) {
+            markInlineVideoActive(post.id, ytId);
+          }
         } else if (parsed.playerState === 0) {
           inlineYtPlayingRef.current = false;
           markInlineVideoInactive(post.id);
@@ -659,22 +772,111 @@ export const PostCard: React.FC<PostCardProps> = ({
             </div>
           ) : (
             <div
-              className="relative aspect-video w-full bg-black overflow-hidden"
-              onPointerDown={() => markInlineVideoActive(post.id, post.externalId)}
+              ref={mediaContainerRef}
+              className="relative aspect-video w-full bg-black overflow-hidden group touch-pan-y"
+              onClick={() => claimManualFeedPlayback(autoplayCandidateId)}
             >
-              <iframe
-                ref={inlineYtIframeRef}
-                src={ytEmbedUrl}
-                onLoad={() => registerYTListeningHandshake(inlineYtIframeRef.current, 101)}
-                title={post.content || 'YouTube Video'}
-                allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
-                allowFullScreen
-                className="w-full h-full border-0"
-              />
+              {/* Crisp thumbnail poster shown when offscreen, buffering, or paused (keeps screen clean of YT title/avatar overlays) */}
+              {(resolvedThumbUrl || post.thumbnailUrl || post.externalId) && (
+                <img
+                  src={
+                    resolvedThumbUrl ||
+                    post.thumbnailUrl ||
+                    `https://i.ytimg.com/vi/${post.externalId}/hqdefault.jpg`
+                  }
+                  alt={post.content || 'YouTube Video'}
+                  loading="lazy"
+                  className={`absolute inset-0 z-[5] w-full h-full object-cover pointer-events-none transition-opacity duration-200 ${
+                    isFeedActive && ytEmbedSrc && ytFrameReady && !isYtPaused ? 'opacity-0' : 'opacity-100'
+                  }`}
+                />
+              )}
+
+              {isFeedActive && ytEmbedSrc ? (
+                <>
+                  <iframe
+                    ref={inlineYtIframeRef}
+                    src={ytEmbedSrc}
+                    onLoad={() => {
+                      registerYTListeningHandshake(inlineYtIframeRef.current, 101);
+                      if (!getHomeFeedMuted()) {
+                        sendYTCommand(inlineYtIframeRef.current, 'unMute');
+                      }
+                      if (ytRevealTimerRef.current !== null) {
+                        window.clearTimeout(ytRevealTimerRef.current);
+                      }
+                      ytRevealTimerRef.current = window.setTimeout(() => {
+                        ytRevealTimerRef.current = null;
+                        if (isFeedActiveRef.current) setYtFrameReady(true);
+                      }, 1500);
+                    }}
+                    title={post.content || 'YouTube Video'}
+                    allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
+                    allowFullScreen
+                    className="absolute left-0 -top-[68px] z-[2] w-full h-[calc(100%+136px)] border-0 pointer-events-none"
+                  />
+                  {/* Scroll-friendly tap shield: allows vertical finger scrolling anywhere over the playing video; tap toggles pause/play */}
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      claimManualFeedPlayback(autoplayCandidateId);
+                      const nextPaused = !isYtPaused;
+                      setIsYtPaused(nextPaused);
+                      if (nextPaused) {
+                        sendYTCommand(inlineYtIframeRef.current, 'pauseVideo');
+                      } else {
+                        sendYTCommand(inlineYtIframeRef.current, 'playVideo');
+                        if (!getHomeFeedMuted()) {
+                          sendYTCommand(inlineYtIframeRef.current, 'unMute');
+                        }
+                      }
+                    }}
+                    aria-label={isYtPaused ? 'Resume video' : 'Pause video'}
+                    className="absolute inset-0 z-10 touch-pan-y bg-transparent flex items-center justify-center cursor-pointer"
+                  >
+                    {isYtPaused && (
+                      <span className="w-14 h-14 rounded-full bg-black/65 border border-white/25 backdrop-blur-md flex items-center justify-center text-white shadow-xl">
+                        <Play className="w-6 h-6 fill-white ml-0.5" />
+                      </span>
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      const next = !isMuted;
+                      setHomeFeedMuted(next);
+                      setIsMuted(next);
+                      sendYTCommand(inlineYtIframeRef.current, next ? 'mute' : 'unMute');
+                    }}
+                    className="absolute top-3 right-3 z-20 p-1.5 rounded-lg bg-black/65 hover:bg-black/80 text-white border border-white/15 backdrop-blur-sm transition-colors"
+                    aria-label={isMuted ? 'Unmute video' : 'Mute video'}
+                    title={isMuted ? 'Unmute' : 'Mute'}
+                  >
+                    {isMuted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
+                  </button>
+                </>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setHomeFeedMuted(false);
+                    setIsMuted(false);
+                    claimManualFeedPlayback(autoplayCandidateId);
+                  }}
+                  aria-label="Play video with sound"
+                  className="absolute inset-0 z-10 touch-pan-y flex items-center justify-center bg-black/20 hover:bg-black/30 transition-colors cursor-pointer"
+                >
+                  <span className="w-14 h-14 rounded-full bg-black/65 border border-white/25 backdrop-blur-md flex items-center justify-center text-white shadow-xl group-hover:scale-105 transition-transform">
+                    <Play className="w-6 h-6 fill-white ml-0.5" />
+                  </span>
+                </button>
+              )}
             </div>
           )
         ) : post.mediaType === 'video' && post.mediaUrl ? (
-          <div className="relative aspect-video w-full bg-black overflow-hidden">
+          <div ref={mediaContainerRef} className="relative aspect-video w-full bg-black overflow-hidden touch-pan-y">
             <video
               ref={inlineVideoRef}
               src={fallbackVideoUrl || resolvedVideoUrl || post.mediaUrl}
@@ -693,6 +895,7 @@ export const PostCard: React.FC<PostCardProps> = ({
                 }
               }}
               onPlay={() => {
+                claimManualFeedPlayback(autoplayCandidateId);
                 setHasVideoStarted(true);
                 setIsVideoPlaying(true);
                 markInlineVideoActive(post.id, post.id);
@@ -706,6 +909,7 @@ export const PostCard: React.FC<PostCardProps> = ({
               onPause={() => {
                 setIsVideoPlaying(false);
                 setIsVideoBuffering(false);
+                markInlineVideoInactive(post.id);
               }}
               onEnded={() => {
                 setIsVideoPlaying(false);
@@ -720,11 +924,21 @@ export const PostCard: React.FC<PostCardProps> = ({
               mode={isVideoPlaying && isVideoBuffering ? 'buffering' : 'paused'}
               visible={hasVideoStarted && (!isVideoPlaying || isVideoBuffering)}
               interactive={!isVideoPlaying}
-              onResume={() => inlineVideoRef.current?.play().catch(() => {})}
+              onResume={() => {
+                claimManualFeedPlayback(autoplayCandidateId);
+                inlineVideoRef.current?.play().catch(() => {});
+              }}
             />
             <button
               type="button"
-              onClick={() => setIsMuted((m) => !m)}
+              onClick={() => {
+                const next = !isMuted;
+                setHomeFeedMuted(next);
+                setIsMuted(next);
+                if (inlineVideoRef.current) {
+                  inlineVideoRef.current.muted = next;
+                }
+              }}
               className="absolute top-3 right-3 z-20 p-1.5 rounded-lg bg-black/60 text-white"
               aria-label={isMuted ? 'Unmute' : 'Mute'}
             >

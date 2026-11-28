@@ -1260,7 +1260,12 @@ export class MotherlandPostgresDb implements DatabaseBackend {
         ...post,
         stats: {
           ...post.stats,
-          likes: reactCount > 0 ? reactCount : post.stats?.likes || 0,
+          likes:
+            post.source && post.source !== 'motherland'
+              ? Math.max(post.stats?.likes || 0, reactCount)
+              : reactCount > 0
+              ? reactCount
+              : post.stats?.likes || 0,
         },
         userInteractions: {
           isLiked: Boolean(userReaction),
@@ -1474,8 +1479,13 @@ export class MotherlandPostgresDb implements DatabaseBackend {
   }
 
   public async deletePost(postId: string): Promise<boolean> {
-    const res = await pgQuery('DELETE FROM posts WHERE id = $1', [postId]);
-    return (res.rowCount || 0) > 0;
+    return withPgTransaction(async (client) => {
+      await client.query('DELETE FROM post_reactions WHERE post_id = $1', [postId]);
+      await client.query('DELETE FROM saved_posts WHERE post_id = $1', [postId]);
+      await client.query('DELETE FROM post_comments WHERE post_id = $1', [postId]);
+      const res = await client.query('DELETE FROM posts WHERE id = $1', [postId]);
+      return (res.rowCount || 0) > 0;
+    });
   }
 
   public async incrementPostShare(postId: string): Promise<number> {

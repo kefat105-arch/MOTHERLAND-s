@@ -83,9 +83,11 @@ export const ShortsPlayerModal: React.FC<ShortsPlayerModalProps> = ({
 }) => {
   const filterStrictShorts = (list: ShortVideo[]) =>
     list.filter((s) =>
-      typeof s.durationSeconds === 'number'
+      Boolean(s.isLive) ||
+      (Array.isArray(s.hashtags) && s.hashtags.includes('LIVE')) ||
+      (typeof s.durationSeconds === 'number'
         ? s.durationSeconds > 0 && s.durationSeconds <= 180
-        : s.source !== 'youtube'
+        : s.source !== 'youtube')
     );
 
   const [currentIndex, setCurrentIndex] = useState(initialIndex);
@@ -357,7 +359,7 @@ export const ShortsPlayerModal: React.FC<ShortsPlayerModalProps> = ({
         const url = buildYouTubeEmbedUrl(targetYtId, {
           autoplay: true,
           controls: false,
-          loop: true,
+          loop: !currentShort.isLive,
           mute: isMuted,
         });
         ytSlotInitialSrcRef.current[activeSlot] = url;
@@ -409,7 +411,7 @@ export const ShortsPlayerModal: React.FC<ShortsPlayerModalProps> = ({
           const url = buildYouTubeEmbedUrl(nextYtId, {
             autoplay: false,
             controls: false,
-            loop: true,
+            loop: !nextShortItem.isLive,
             mute: true,
           });
           ytSlotInitialSrcRef.current[preloadSlot] = url;
@@ -1023,8 +1025,12 @@ export const ShortsPlayerModal: React.FC<ShortsPlayerModalProps> = ({
             data-testid="shorts-header-badge"
             className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-white/12 backdrop-blur-md border border-white/20 text-xs text-white font-semibold"
           >
-            <span className="w-2 h-2 rounded-full bg-[#D0AF72]" />
-            <span>Small Video</span>
+            <span
+              className={`w-2 h-2 rounded-full ${
+                currentShort.isLive ? 'bg-red-500 animate-pulse' : 'bg-[#D0AF72]'
+              }`}
+            />
+            <span>{currentShort.isLive ? 'LIVE Video' : 'Small Video'}</span>
           </div>
 
           <div className="flex items-center gap-1.5">
@@ -1368,7 +1374,12 @@ export const ShortsPlayerModal: React.FC<ShortsPlayerModalProps> = ({
             </div>
 
             <div className="flex items-center gap-2 text-[11px] text-white/75">
-              {isYouTube ? (
+              {currentShort.isLive ? (
+                <span className="inline-flex items-center gap-1.5 text-red-400 font-bold">
+                  <span className="w-1.5 h-1.5 rounded-full bg-red-500 animate-pulse" />
+                  {isYouTube ? 'YouTube Live' : 'MOTHERLAND Live'}
+                </span>
+              ) : isYouTube ? (
                 <span className="inline-flex items-center gap-1 text-red-400 font-semibold">
                   <Youtube className="w-3.5 h-3.5" /> YouTube Small Video
                 </span>
@@ -1390,22 +1401,38 @@ export const ShortsPlayerModal: React.FC<ShortsPlayerModalProps> = ({
               {isPlaying ? <Pause className="w-4 h-4" /> : <Play className="w-4 h-4 fill-current" />}
             </button>
 
-            <input
-              type="range"
-              data-no-edge-back="true"
-              min={0}
-              max={duration > 0 ? duration : 60}
-              step={0.25}
-              value={Math.min(currentTime, duration > 0 ? duration : 60)}
-              onChange={(e) => handleSeek(Number(e.target.value))}
-              aria-label="Seek short"
-              className="flex-1 h-1.5 accent-[#2B8A86] cursor-pointer rounded-full"
-            />
+            {currentShort.isLive ? (
+              <div className="flex-1 flex items-center justify-between px-3 py-1.5 rounded-xl bg-red-600/20 border border-red-500/35">
+                <span className="inline-flex items-center gap-1.5 text-[11px] font-extrabold text-red-400">
+                  <span className="w-2 h-2 rounded-full bg-red-500 animate-pulse" />
+                  LIVE NOW
+                </span>
+                {typeof currentShort.liveViewers === 'number' && currentShort.liveViewers > 0 && (
+                  <span className="text-[11px] font-mono text-white/85 tabular-nums">
+                    {currentShort.liveViewers.toLocaleString()} watching
+                  </span>
+                )}
+              </div>
+            ) : (
+              <>
+                <input
+                  type="range"
+                  data-no-edge-back="true"
+                  min={0}
+                  max={duration > 0 ? duration : 60}
+                  step={0.25}
+                  value={Math.min(currentTime, duration > 0 ? duration : 60)}
+                  onChange={(e) => handleSeek(Number(e.target.value))}
+                  aria-label="Seek short"
+                  className="flex-1 h-1.5 accent-[#2B8A86] cursor-pointer rounded-full"
+                />
 
-            <span className="text-[10px] font-mono text-white/80 tabular-nums flex-shrink-0">
-              {formatShortTime(currentTime)}
-              {duration > 0 ? ` / ${formatShortTime(duration)}` : ''}
-            </span>
+                <span className="text-[10px] font-mono text-white/80 tabular-nums flex-shrink-0">
+                  {formatShortTime(currentTime)}
+                  {duration > 0 ? ` / ${formatShortTime(duration)}` : ''}
+                </span>
+              </>
+            )}
           </div>
         </div>
 

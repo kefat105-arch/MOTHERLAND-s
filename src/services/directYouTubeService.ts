@@ -35,7 +35,22 @@ const GOOGLE_AUTH_STORAGE_KEY = 'motherland_google_youtube_auth_v3';
 const YT_DIRECT_POST_CACHE_KEY = 'motherland_yt_direct_posts_cache_v1';
 const YT_DIRECT_SHORTS_CACHE_KEY = 'motherland_yt_direct_shorts_cache_v1';
 const YT_DIRECT_LIVE_CACHE_KEY = 'motherland_yt_direct_live_cache_v1';
+const YT_CREATOR_LIVE_CACHE_KEY = 'motherland_yt_creator_live_cache_v2';
 const YT_SEARCH_BACKOFF_KEY = 'motherland_yt_search_backoff_v1';
+
+const NEWS_TV_BROADCAST_PATTERN =
+  /\b(news|tv|television|telecast|bulletin|headlines?|breaking|live tv|24\/7 news|24x7 news|somoy|jamuna|ekattor|independent tv|channel 24|channel i|atn|desh tv|dbc|gtv|nagorik|maasranga|boishakhi|rtv|ntv|etv|bbc|cnn|al jazeera|reuters|fox news|sky news|msnbc|cnbc|ndtv|aaj tak|abp|zee news|republic|india today|news18|times now|wion|24 ghanta|kolkata tv|ananda|banglavision|mohona|mytv|bijoy|satv|asian tv|deepto|dhaka post|prothom alo|jugantor|kaler kantho|press conference|parliament)\b|সংবাদ|খবর|নিউজ|টিভি|শিরোনাম|ব্রেকিং|লাইভ টিভি|সমাচার|समाचार|न्यूज़|लाइव टीवी|ताज़ा/i;
+
+function isNewsOrTvBroadcast(input: {
+  categoryId?: string;
+  title?: string;
+  description?: string;
+  channelTitle?: string;
+}): boolean {
+  if (String(input.categoryId || '') === '25') return true;
+  const combined = `${input.channelTitle || ''} ${input.title || ''} ${(input.description || '').slice(0, 220)}`;
+  return NEWS_TV_BROADCAST_PATTERN.test(combined);
+}
 
 function isSearchInQuotaBackoff(): boolean {
   try {
@@ -191,6 +206,19 @@ function classifyCategory(title: string, description: string, ytCatId?: string):
     youtubeCategoryId: ytCatId,
   });
   return { categoryId: cls.categoryId, categoryLabel: cls.categoryLabel };
+}
+
+function isShortLikeVideo(item: {
+  durationSeconds?: number;
+  title?: string;
+  description?: string;
+  tags?: string[];
+}): boolean {
+  const dur = Number(item.durationSeconds || 0);
+  if (dur > 0 && dur <= 180) return true;
+  const text = `${item.title || ''} ${(item.tags || []).join(' ')}`.toLowerCase();
+  if (/#shorts?\b|\byoutube shorts\b|\breels?\b/.test(text)) return true;
+  return false;
 }
 
 async function callYouTubeDirectApi(
@@ -457,7 +485,10 @@ function getFallbackLongPool(
   for (const v of fromCatalog) if (!mergedMap.has(v.id)) mergedMap.set(v.id, v);
 
   let pool = Array.from(mergedMap.values()).filter(
-    (it) => !suppressedSet.has(it.id) && !suppressedSet.has(it.youtubeId)
+    (it) =>
+      !suppressedSet.has(it.id) &&
+      !suppressedSet.has(it.youtubeId) &&
+      (options?.isShorts ? true : !isShortLikeVideo(it))
   );
   const normCat = normalizeCategoryKey(category);
   const isMixed = Boolean(options?.isShorts) || normCat === 'all' || normCat === 'trending' || normCat === 'shorts';
@@ -529,15 +560,33 @@ function getFallbackLongPool(
 }
 
 function getFallbackLiveStreams(q = ''): LongVideo[] {
-  const cached = readLocalCache<LongVideo>(YT_DIRECT_LIVE_CACHE_KEY);
+  const cleanQ = q.trim().toLowerCase();
+  const cachedCreators = readLocalCache<LongVideo>(YT_CREATOR_LIVE_CACHE_KEY).filter(
+    (v) =>
+      !isNewsOrTvBroadcast({
+        title: v.title,
+        description: v.description,
+        channelTitle: v.channel?.title,
+      })
+  );
+
+  // For Home / creator discovery (empty q), never inject corporate news/TV channels
+  if (!cleanQ) {
+    if (cachedCreators.length <= 1) return cachedCreators;
+    const shift = hashSeedStr(getSessionSeed()) % cachedCreators.length;
+    return [...cachedCreators.slice(shift), ...cachedCreators.slice(0, shift)];
+  }
+
+  // Only include BD_YOUTUBE_LIVE_CHANNELS if user explicitly typed a search query matching one
   const curatedFallback: LongVideo[] = BD_YOUTUBE_LIVE_CHANNELS.filter((c) => Boolean(c.fallbackLiveVideoId)).map(
     (c) => ({
       id: c.fallbackLiveVideoId!,
       source: 'youtube',
       youtubeId: c.fallbackLiveVideoId!,
-      title: `${c.name} Live — ${c.categories.includes('music') ? 'Bangla Music & Songs' : 'Bangladesh 24/7 Live'}`,
-      description: `${c.name} live stream and featured broadcast from Bangladesh.`,
+      title: `${c.name} Live`,
+      description: `${c.name} live stream.`,
       duration: 'LIVE',
+      isLive: true,
       thumbnailUrl: `https://i.ytimg.com/vi/${c.fallbackLiveVideoId}/hqdefault.jpg`,
       videoUrl: `https://www.youtube.com/watch?v=${c.fallbackLiveVideoId}`,
       channel: {
@@ -548,26 +597,16 @@ function getFallbackLiveStreams(q = ''): LongVideo[] {
       },
       stats: { views: 25000, likes: 1200, comments: 85 },
       publishedAt: new Date().toISOString(),
-      tags: ['LIVE', 'Bangladesh', ...c.categories],
+      tags: ['LIVE', ...c.categories],
     })
   );
-  const merged = new Map<string, LongVideo>();
-  for (const c of cached) merged.set(c.youtubeId || c.id, c);
-  for (const item of curatedFallback) {
-    if (!merged.has(item.youtubeId || item.id)) {
-      merged.set(item.youtubeId || item.id, item);
-    }
-  }
-  const all = Array.from(merged.values());
-  const cleanQ = q.trim().toLowerCase();
-  if (!cleanQ) return all;
-  const matched = all.filter(
+  const all = [...cachedCreators, ...curatedFallback];
+  return all.filter(
     (v) =>
       v.title.toLowerCase().includes(cleanQ) ||
       v.channel.title.toLowerCase().includes(cleanQ) ||
       (v.tags || []).some((t) => t.toLowerCase().includes(cleanQ))
   );
-  return matched.length > 0 ? matched : all;
 }
 
 export const directYouTubeService = {
@@ -825,7 +864,7 @@ export const directYouTubeService = {
               chart: 'mostPopular',
               regionCode: regionOrder[rIdx] || 'BD',
               videoCategoryId: YOUTUBE_CHART_CATEGORY_IDS[cIdx] || '0',
-              maxResults: '12',
+              maxResults: '20',
             },
             options.signal
           );
@@ -840,7 +879,8 @@ export const directYouTubeService = {
                 part: 'snippet',
                 q: searchQuery,
                 type: 'video',
-                maxResults: '12',
+                videoDuration: (page + cursor.qIdx) % 3 === 0 ? 'long' : 'medium',
+                maxResults: '14',
                 safeSearch: 'moderate',
               },
               options.signal
@@ -852,7 +892,7 @@ export const directYouTubeService = {
                 if (!ids.length) return { items: [] };
                 return callYouTubeDirectApi(
                   'videos',
-                  { part: 'snippet,contentDetails,statistics', id: ids.slice(0, 14).join(',') },
+                  { part: 'snippet,contentDetails,statistics', id: ids.slice(0, 16).join(',') },
                   options.signal
                 );
               })
@@ -883,6 +923,7 @@ export const directYouTubeService = {
         for (const raw of allRaw) {
           if (!raw?.id || seen.has(raw.id) || isFilteredOut(raw.id)) continue;
           const mapped = mapVideoItem(raw, chMap);
+          if (isShortLikeVideo(mapped)) continue;
           seen.add(raw.id);
           items.push(mapped);
         }
@@ -982,6 +1023,7 @@ export const directYouTubeService = {
             if (!raw?.id || seen.has(raw.id) || isFilteredOut(raw.id)) continue;
             const mapped = mapVideoItem(raw, chMap);
             if (type === 'shorts' && (mapped.durationSeconds <= 0 || mapped.durationSeconds > 180)) continue;
+            if (type === 'long' && isShortLikeVideo(mapped)) continue;
             seen.add(raw.id);
             items.push(mapped);
           }
@@ -1002,7 +1044,7 @@ export const directYouTubeService = {
               q,
               type: 'video',
               maxResults: String(Math.min(20, pageSize + 6)),
-              videoDuration: type === 'shorts' ? 'short' : '',
+              videoDuration: type === 'shorts' ? 'short' : (attempts % 2 === 0 ? 'long' : 'medium'),
               pageToken: cursor.pageToken,
               safeSearch: 'moderate',
             },
@@ -1032,6 +1074,7 @@ export const directYouTubeService = {
               if (!raw?.id || seen.has(raw.id) || isFilteredOut(raw.id)) continue;
               const mapped = mapVideoItem(raw, chMap);
               if (type === 'shorts' && (mapped.durationSeconds <= 0 || mapped.durationSeconds > 180)) continue;
+              if (type === 'long' && isShortLikeVideo(mapped)) continue;
               seen.add(raw.id);
               items.push(mapped);
             }
@@ -1275,55 +1318,170 @@ export const directYouTubeService = {
     error?: string;
     message?: string;
   }> {
-    try {
-      const searchData = await callYouTubeDirectApi('search', {
-        part: 'snippet',
-        eventType: 'live',
-        type: 'video',
-        maxResults: '18',
-        q: q.trim() || 'Bangladesh live news bangla song live',
-        pageToken,
-      });
-      const ids = (searchData.items || []).map((it: any) => it?.id?.videoId).filter(Boolean);
-      if (!ids.length) {
-        return { items: getFallbackLiveStreams(q), nextPageToken: null };
-      }
-      const vidData = await callYouTubeDirectApi('videos', {
-        part: 'snippet,contentDetails,statistics,liveStreamingDetails',
-        id: ids.join(','),
-      });
-      const chIds = (vidData.items || []).map((v: any) => v.snippet?.channelId).filter(Boolean);
-      const chMap = await fetchChannelMetaMapDirect(chIds);
-      const items: LongVideo[] = (vidData.items || []).map((v: any) => {
+    const creatorLiveTopics: Array<{ q: string; order: 'date' | 'relevance'; regionCode?: string }> = [
+      { q: 'live vlog street walk creator hang out -news -tv', order: 'date' },
+      { q: 'singing acoustic guitar live music session -news -tv', order: 'relevance' },
+      { q: 'bangla vlog creator live adda -news -tv', order: 'date', regionCode: 'BD' },
+      { q: 'gaming live stream mobile creator -news -tv', order: 'date' },
+      { q: 'cooking kitchen street food live vlog -news -tv', order: 'relevance' },
+      { q: 'hindi creator live vlog music hangout -news -tv', order: 'date', regionCode: 'IN' },
+      { q: 'travel cafe scenic walk live stream -news -tv', order: 'relevance' },
+      { q: 'art drawing singing studio live stream -news -tv', order: 'date' },
+    ];
+    const cleanQ = q.trim();
+    const suppressedSet = getSuppressedVideoIdsSet();
+    const seedIdx = hashSeedStr(`${getSessionSeed()}_creator_live`) % creatorLiveTopics.length;
+
+    const mapCreatorLiveItems = (rawItems: any[], chMap?: Map<string, CachedChannelMeta>): LongVideo[] => {
+      const scored: Array<{ video: LongVideo; score: number }> = [];
+      for (const v of rawItems) {
+        if (!v?.id) continue;
+        if (v?.snippet?.liveBroadcastContent !== 'live') continue;
+        if (v?.liveStreamingDetails?.actualEndTime) continue;
+        if (suppressedSet.has(normalizeSuppressId(v.id))) continue;
+
+        if (
+          !cleanQ &&
+          isNewsOrTvBroadcast({
+            categoryId: v?.snippet?.categoryId,
+            title: v?.snippet?.title,
+            description: v?.snippet?.description,
+            channelTitle: v?.snippet?.channelTitle,
+          })
+        ) {
+          continue;
+        }
+
         const mapped = mapVideoItem(v, chMap);
-        return {
-          id: mapped.youtubeId,
-          source: 'youtube',
-          youtubeId: mapped.youtubeId,
-          title: mapped.title,
-          description: mapped.description,
-          duration: 'LIVE',
-          thumbnailUrl: mapped.thumbnailUrl,
-          videoUrl: `https://www.youtube.com/watch?v=${mapped.youtubeId}`,
-          channel: mapped.channel,
-          stats: mapped.stats,
-          publishedAt: mapped.publishedAt,
-          tags: ['LIVE'],
-        };
-      });
-      if (items.length > 0) {
-        writeLocalCache(YT_DIRECT_LIVE_CACHE_KEY, items);
+        const concurrent = Number(v?.liveStreamingDetails?.concurrentViewers) || 0;
+        const startIso = v?.liveStreamingDetails?.actualStartTime || mapped.publishedAt;
+        const ageHours = startIso
+          ? Math.max(0, (Date.now() - new Date(startIso).getTime()) / (1000 * 60 * 60))
+          : 12;
+
+        // Boost newly started, authentic everyday creator live streams over static 24/7 streams
+        const freshnessBoost = Math.max(0, 24 - Math.min(24, ageHours)) * 4;
+        const viewerSweetSpot =
+          concurrent >= 5 && concurrent <= 25000 ? 40 + Math.log10(concurrent + 1) * 18 : concurrent > 0 ? 15 : 5;
+        const creatorBias =
+          /vlog|live|adda|sing|guitar|acoustic|cook|food|walk|tour|game|gaming|chat|q&a|draw|music|travel/i.test(
+            `${mapped.title} ${mapped.channel.title}`
+          )
+            ? 25
+            : 0;
+
+        scored.push({
+          score: freshnessBoost + viewerSweetSpot + creatorBias,
+          video: {
+            id: mapped.youtubeId,
+            source: 'youtube',
+            youtubeId: mapped.youtubeId,
+            title: mapped.title,
+            description: mapped.description,
+            duration: 'LIVE',
+            isLive: true,
+            liveViewers: concurrent > 0 ? concurrent : undefined,
+            thumbnailUrl: mapped.thumbnailUrl,
+            videoUrl: `https://www.youtube.com/watch?v=${mapped.youtubeId}`,
+            channel: mapped.channel,
+            stats: mapped.stats,
+            publishedAt: startIso,
+            tags: ['LIVE', 'Creator'],
+          },
+        });
       }
-      return {
-        items: items.length > 0 ? items : getFallbackLiveStreams(q),
-        nextPageToken: searchData.nextPageToken || null,
-      };
+      scored.sort((a, b) => b.score - a.score);
+      return scored.map((s) => s.video);
+    };
+
+    try {
+      const queriesToRun = cleanQ
+        ? [{ q: cleanQ, order: 'date' as const }]
+        : [
+            creatorLiveTopics[seedIdx],
+            creatorLiveTopics[(seedIdx + 2) % creatorLiveTopics.length],
+            creatorLiveTopics[(seedIdx + 5) % creatorLiveTopics.length],
+          ];
+
+      const searchSettled = await Promise.allSettled(
+        queriesToRun.map((topic) =>
+          callYouTubeDirectApi('search', {
+            part: 'snippet',
+            eventType: 'live',
+            type: 'video',
+            order: topic.order,
+            safeSearch: 'moderate',
+            maxResults: cleanQ ? '18' : '12',
+            q: topic.q,
+            ...(topic.regionCode ? { regionCode: topic.regionCode } : {}),
+            ...(cleanQ && pageToken ? { pageToken } : {}),
+          })
+        )
+      );
+
+      const candidateIds: string[] = [];
+      let nextToken: string | null = null;
+      for (const res of searchSettled) {
+        if (res.status === 'fulfilled') {
+          if (!nextToken && res.value?.nextPageToken) {
+            nextToken = res.value.nextPageToken;
+          }
+          for (const it of res.value?.items || []) {
+            const vidId = it?.id?.videoId;
+            if (vidId && !candidateIds.includes(vidId) && !suppressedSet.has(normalizeSuppressId(vidId))) {
+              candidateIds.push(vidId);
+            }
+          }
+        }
+      }
+
+      if (candidateIds.length > 0) {
+        const vidData = await callYouTubeDirectApi('videos', {
+          part: 'snippet,contentDetails,statistics,liveStreamingDetails',
+          id: candidateIds.slice(0, 30).join(','),
+        });
+        const chIds = (vidData.items || []).map((v: any) => v.snippet?.channelId).filter(Boolean);
+        const chMap = chIds.length > 0 ? await fetchChannelMetaMapDirect(chIds) : undefined;
+        const items = mapCreatorLiveItems(vidData.items || [], chMap);
+        if (items.length > 0) {
+          if (!cleanQ) writeLocalCache(YT_CREATOR_LIVE_CACHE_KEY, items);
+          return { items, nextPageToken: nextToken };
+        }
+      }
     } catch {
-      return {
-        items: getFallbackLiveStreams(q),
-        nextPageToken: null,
-      };
+      // Fall through to backend server backup / creator cache
     }
+
+    // Backup: ask MOTHERLAND backend /api/youtube/live?creatorOnly=1 (works when backend has an active API key)
+    try {
+      const serverUrl = `/api/youtube/live?creatorOnly=1${
+        cleanQ ? `&q=${encodeURIComponent(cleanQ)}` : ''
+      }${pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : ''}`;
+      const resp = await fetch(serverUrl);
+      if (resp.ok) {
+        const data = await resp.json();
+        const serverItems: LongVideo[] = (Array.isArray(data?.items) ? data.items : []).filter(
+          (v: LongVideo) =>
+            cleanQ ||
+            !isNewsOrTvBroadcast({
+              title: v.title,
+              description: v.description,
+              channelTitle: v.channel?.title,
+            })
+        );
+        if (serverItems.length > 0) {
+          if (!cleanQ) writeLocalCache(YT_CREATOR_LIVE_CACHE_KEY, serverItems);
+          return { items: serverItems, nextPageToken: data?.nextPageToken || null };
+        }
+      }
+    } catch {
+      // Ignore if backend unavailable
+    }
+
+    return {
+      items: getFallbackLiveStreams(q),
+      nextPageToken: null,
+    };
   },
 
   async getChannelProfile(channelId: string, pageToken = ''): Promise<{
