@@ -24,6 +24,7 @@ import {
   Disc3,
   X,
   Send,
+  MoreVertical,
 } from 'lucide-react';
 import { UnifiedVideo } from '../../types/video';
 import { api } from '../../api';
@@ -50,6 +51,11 @@ import {
 } from '../../utils/youtubePlayerBridge';
 import { buildMotherlandVideoShareUrl, warmVideoThumbnail } from '../../utils/videoShareLinks';
 import { useBackHandler } from '../../hooks/useBackNavigation';
+import { prefetchVideoDubbing, useVideoVoiceDubbing } from '../../services/videoVoiceDubbingService';
+import {
+  VideoVoiceLanguageMenuItem,
+  VideoDubbingSubtitleBar,
+} from './VideoVoiceMenuSection';
 
 interface YouTubeShortsFeedProps {
   onBackToHome?: () => void;
@@ -66,6 +72,8 @@ export const YouTubeShortsFeed: React.FC<YouTubeShortsFeedProps> = ({
   const [currentIndex, setCurrentIndex] = useState(0);
   const [isPlaying, setIsPlaying] = useState(true);
   const [isMuted, setIsMuted] = useState(false);
+  const [ytCurrentTime, setYtCurrentTime] = useState(0);
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const [likedMap, setLikedMap] = useState<Record<string, boolean>>({});
   const [likeCountMap, setLikeCountMap] = useState<Record<string, number>>({});
   const [dislikedMap, setDislikedMap] = useState<Record<string, boolean>>({});
@@ -127,6 +135,10 @@ export const YouTubeShortsFeed: React.FC<YouTubeShortsFeedProps> = ({
   const metricLoggedIdRef = useRef<string>('');
   const shortStartedAtRef = useRef<number>(Date.now());
   const shortSignalSentRef = useRef<string>('');
+  const silenceOriginalRef = useRef(false);
+  const duckVolumeRef = useRef(100);
+  const isMutedRef = useRef(isMuted);
+  isMutedRef.current = isMuted;
 
   const mapFeedItemToShort = (item: any): UnifiedVideo | null => {
     if (typeof item.durationSeconds !== 'number' || item.durationSeconds <= 0 || item.durationSeconds > 180) {
@@ -292,6 +304,8 @@ export const YouTubeShortsFeed: React.FC<YouTubeShortsFeedProps> = ({
     if (!activeShortForTrack?.videoId) return;
     switchStartMsRef.current = performance.now();
     metricLoggedIdRef.current = '';
+    setYtCurrentTime(0);
+    setMoreMenuOpen(false);
 
     const activeId = activeShortForTrack.videoId;
     const isPreCued = ytSlotReadyIdRef.current[activeYtSlot] === activeId;
@@ -303,7 +317,7 @@ export const YouTubeShortsFeed: React.FC<YouTubeShortsFeedProps> = ({
         autoplay: true,
         controls: false,
         loop: true,
-        mute: isMuted,
+        mute: isMutedRef.current || silenceOriginalRef.current,
         nocookie: true,
       });
       ytSlotInitialSrcRef.current[activeYtSlot] = url;
@@ -317,13 +331,25 @@ export const YouTubeShortsFeed: React.FC<YouTubeShortsFeedProps> = ({
       const frame = ytSlotRefs.current[activeYtSlot];
       if (ytSlotBoundIdRef.current[activeYtSlot] === activeId) {
         sendYTCommand(frame, 'seekTo', [0, true]);
-        sendYTCommand(frame, isMuted ? 'mute' : 'unMute');
+        if (isMutedRef.current || silenceOriginalRef.current) {
+          sendYTCommand(frame, 'setVolume', [0]);
+          sendYTCommand(frame, 'mute');
+        } else {
+          sendYTCommand(frame, 'setVolume', [duckVolumeRef.current]);
+          sendYTCommand(frame, 'unMute');
+        }
         sendYTCommand(frame, 'playVideo');
       } else {
         ytSlotBoundIdRef.current[activeYtSlot] = activeId;
         ytSlotReadyIdRef.current[activeYtSlot] = '';
         sendYTCommand(frame, 'loadVideoById', [{ videoId: activeId, startSeconds: 0 }]);
-        sendYTCommand(frame, isMuted ? 'mute' : 'unMute');
+        if (isMutedRef.current || silenceOriginalRef.current) {
+          sendYTCommand(frame, 'setVolume', [0]);
+          sendYTCommand(frame, 'mute');
+        } else {
+          sendYTCommand(frame, 'setVolume', [duckVolumeRef.current]);
+          sendYTCommand(frame, 'unMute');
+        }
       }
     }
 
@@ -334,6 +360,16 @@ export const YouTubeShortsFeed: React.FC<YouTubeShortsFeedProps> = ({
     }
 
     const cueTimer = window.setTimeout(() => {
+      if (nextShortForPreload) {
+        prefetchVideoDubbing({
+          dubKey: nextShortForPreload.videoId,
+          videoId: nextShortForPreload.id,
+          youtubeId: nextShortForPreload.videoId,
+          title: nextShortForPreload.title,
+          description: nextShortForPreload.description,
+          creatorName: nextShortForPreload.creatorName,
+        });
+      }
       const nextId = nextShortForPreload?.videoId;
       if (!nextId) return;
       if (!ytSlotInitialSrcRef.current[preloadYtSlot]) {
@@ -379,7 +415,13 @@ export const YouTubeShortsFeed: React.FC<YouTubeShortsFeedProps> = ({
 
   useEffect(() => {
     if (!activeShortForTrack?.videoId) return;
-    sendYTCommand(ytSlotRefs.current[activeYtSlot], isMuted ? 'mute' : 'unMute');
+    if (isMuted || silenceOriginalRef.current) {
+      sendYTCommand(ytSlotRefs.current[activeYtSlot], 'setVolume', [0]);
+      sendYTCommand(ytSlotRefs.current[activeYtSlot], 'mute');
+    } else {
+      sendYTCommand(ytSlotRefs.current[activeYtSlot], 'setVolume', [duckVolumeRef.current]);
+      sendYTCommand(ytSlotRefs.current[activeYtSlot], 'unMute');
+    }
   }, [isMuted, activeYtSlot, activeShortForTrack?.videoId]);
 
   // Listen to per-slot YouTube player messages
@@ -390,11 +432,21 @@ export const YouTubeShortsFeed: React.FC<YouTubeShortsFeedProps> = ({
       if (activeParsed) {
         const expectedId = activeShortForTrack?.videoId;
         if (!activeParsed.videoId || !expectedId || activeParsed.videoId === expectedId) {
+          if (typeof activeParsed.currentTime === 'number') {
+            setYtCurrentTime(activeParsed.currentTime);
+          }
           if (typeof activeParsed.playerState === 'number') {
             if (activeParsed.playerState === 1) {
               setIsPlaying(true);
               setYtBuffering(false);
               setYtFrameReady(true);
+              if (silenceOriginalRef.current || isMutedRef.current) {
+                sendYTCommand(ytSlotRefs.current[activeYtSlot], 'setVolume', [0]);
+                sendYTCommand(ytSlotRefs.current[activeYtSlot], 'mute');
+              } else if (duckVolumeRef.current < 100) {
+                sendYTCommand(ytSlotRefs.current[activeYtSlot], 'setVolume', [duckVolumeRef.current]);
+                sendYTCommand(ytSlotRefs.current[activeYtSlot], 'unMute');
+              }
               if (expectedId) ytSlotReadyIdRef.current[activeYtSlot] = expectedId;
               if (expectedId && metricLoggedIdRef.current !== expectedId) {
                 metricLoggedIdRef.current = expectedId;
@@ -415,7 +467,9 @@ export const YouTubeShortsFeed: React.FC<YouTubeShortsFeedProps> = ({
               ytSlotReadyIdRef.current[activeYtSlot] = expectedId;
             }
           }
-          if (typeof activeParsed.muted === 'boolean') setIsMuted(activeParsed.muted);
+          if (typeof activeParsed.muted === 'boolean' && !silenceOriginalRef.current) {
+            setIsMuted(activeParsed.muted);
+          }
         }
         return;
       }
@@ -431,6 +485,36 @@ export const YouTubeShortsFeed: React.FC<YouTubeShortsFeedProps> = ({
     window.addEventListener('message', onMessage);
     return () => window.removeEventListener('message', onMessage);
   }, [activeYtSlot, preloadYtSlot, currentIndex, activeShortForTrack?.videoId, nextShortForPreload?.videoId]);
+
+  const { language: voiceLang, silenceOriginalAudio, activeSubtitle } = useVideoVoiceDubbing({
+    dubKey: activeShortForTrack?.videoId || null,
+    videoId: activeShortForTrack?.id,
+    youtubeId: activeShortForTrack?.videoId,
+    title: activeShortForTrack?.title,
+    description: activeShortForTrack?.description,
+    creatorName: activeShortForTrack?.creatorName,
+    isPlaying: Boolean(activeShortForTrack?.videoId && isPlaying),
+    isMuted,
+    currentTime: ytCurrentTime,
+    onDuckVideoAudio: (silence, volumeLevel) => {
+      silenceOriginalRef.current = silence;
+      const vol = silence ? 0 : volumeLevel ?? 100;
+      duckVolumeRef.current = vol;
+      const frame = ytSlotRefs.current[activeYtSlot];
+      if (frame) {
+        if (silence || isMutedRef.current) {
+          sendYTCommand(frame, 'setVolume', [0]);
+          sendYTCommand(frame, 'mute');
+        } else {
+          sendYTCommand(frame, 'setVolume', [vol]);
+          sendYTCommand(frame, 'unMute');
+        }
+      }
+    },
+  });
+  useEffect(() => {
+    silenceOriginalRef.current = silenceOriginalAudio;
+  }, [silenceOriginalAudio]);
 
   // Fetch more shorts when approaching end of list
   const fetchMoreShorts = useCallback(async () => {
@@ -789,6 +873,13 @@ export const YouTubeShortsFeed: React.FC<YouTubeShortsFeedProps> = ({
                         [{ videoId: slotShort.videoId, startSeconds: 0 }]
                       );
                     }
+                    if (isActive && (silenceOriginalRef.current || isMutedRef.current)) {
+                      sendYTCommand(ytSlotRefs.current[slot], 'setVolume', [0]);
+                      sendYTCommand(ytSlotRefs.current[slot], 'mute');
+                    } else if (isActive && duckVolumeRef.current < 100) {
+                      sendYTCommand(ytSlotRefs.current[slot], 'setVolume', [duckVolumeRef.current]);
+                      sendYTCommand(ytSlotRefs.current[slot], 'unMute');
+                    }
                   }}
                   title={slotShort?.title || 'YouTube Short'}
                   className="w-full h-full object-cover scale-[1.02] pointer-events-none border-0"
@@ -845,6 +936,12 @@ export const YouTubeShortsFeed: React.FC<YouTubeShortsFeedProps> = ({
             />
           </div>
         ))}
+
+        <VideoDubbingSubtitleBar
+          text={activeSubtitle}
+          language={voiceLang}
+          className="bottom-32 inset-x-3 z-30"
+        />
       </div>
 
       {/* Top Overlay: Category / Volume / Counter */}
@@ -858,7 +955,7 @@ export const YouTubeShortsFeed: React.FC<YouTubeShortsFeedProps> = ({
           </span>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 relative">
           <button
             onClick={() => setIsMuted(!isMuted)}
             className="p-2 rounded-full bg-black/50 hover:bg-black/80 backdrop-blur-md text-white border border-white/20 transition-all shadow-md active:scale-95"
@@ -876,6 +973,49 @@ export const YouTubeShortsFeed: React.FC<YouTubeShortsFeedProps> = ({
           >
             <ExternalLink className="w-4 h-4" />
           </a>
+
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              setMoreMenuOpen((o) => !o);
+            }}
+            className="p-2 rounded-full bg-black/50 hover:bg-black/80 backdrop-blur-md text-white border border-white/20 transition-all shadow-md active:scale-95"
+            aria-label="More options"
+            title="Language & options"
+          >
+            <MoreVertical className="w-4 h-4" />
+          </button>
+
+          {moreMenuOpen && (
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="absolute right-0 top-11 z-40 w-48 rounded-2xl bg-[#161d31]/95 backdrop-blur-xl border border-white/15 shadow-2xl py-1 text-xs text-slate-100"
+            >
+              <VideoVoiceLanguageMenuItem
+                dubKey={activeShort.videoId}
+                title={activeShort.title}
+                description={activeShort.description}
+                creatorName={activeShort.creatorName}
+                variant="dark"
+                defaultExpanded
+                onAfterSelect={(lang) => {
+                  const frame = ytSlotRefs.current[activeYtSlot];
+                  if (lang !== 'original') {
+                    if (isMuted) setIsMuted(false);
+                    if (frame) {
+                      sendYTCommand(frame, 'setVolume', [0]);
+                      sendYTCommand(frame, 'mute');
+                    }
+                  } else if (frame) {
+                    sendYTCommand(frame, 'setVolume', [100]);
+                    if (!isMutedRef.current) sendYTCommand(frame, 'unMute');
+                  }
+                }}
+                onDone={() => setMoreMenuOpen(false)}
+              />
+            </div>
+          )}
         </div>
       </div>
 

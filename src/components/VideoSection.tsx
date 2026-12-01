@@ -40,6 +40,7 @@ import {
   getOfflineLongVideos,
   getOfflineShorts,
 } from '../services/offlineVideoEngine';
+import { VideoVoiceLanguageMenuItem } from './video/VideoVoiceMenuSection';
 
 const OfflineMediaImage: React.FC<{
   src?: string;
@@ -983,6 +984,14 @@ export const VideoSection: React.FC<VideoSectionProps> = ({
 
           {openCardMenuId === video.id && (
             <div className="absolute right-0 bottom-9 z-30 w-48 ml-glass-elevated rounded-xl shadow-xl py-1 text-xs text-[var(--text-primary)] border border-[var(--border-subtle)]">
+              <VideoVoiceLanguageMenuItem
+                dubKey={video.youtubeId || video.id}
+                title={video.title}
+                description={video.description}
+                creatorName={video.channel.title}
+                variant="glass"
+                onDone={() => setOpenCardMenuId(null)}
+              />
               <button
                 type="button"
                 data-testid={`video-offline-save-${video.id}`}
@@ -1550,42 +1559,55 @@ export const VideoSection: React.FC<VideoSectionProps> = ({
             </div>
 
             {moreMenuOpen && (
-              <div className="p-2 rounded-2xl ml-glass-elevated flex flex-wrap gap-2 text-xs">
-                <button
-                  type="button"
-                  onClick={async () => {
-                    if (isSavedOffline(watchingVideo)) {
-                      await removeOfflineVideo(watchingVideo.id);
-                    } else {
-                      await saveVideoOffline(watchingVideo);
-                    }
-                    setMoreMenuOpen(false);
-                  }}
-                  className="px-3 py-2 rounded-xl bg-[var(--accent-primary-soft)] border border-[var(--accent-primary-border)] text-[var(--accent-primary)] font-bold flex items-center gap-1.5"
-                >
-                  {isSavedOffline(watchingVideo) ? (
-                    <>
-                      <CheckCircle2 className="w-3.5 h-3.5" />
-                      <span>অফলাইনে সেভ ✓</span>
-                    </>
-                  ) : (
-                    <>
-                      <Download className="w-3.5 h-3.5" />
-                      <span>অফলাইনে ডাউনলোড</span>
-                    </>
-                  )}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    handleShareVideo(watchingVideo);
-                    setMoreMenuOpen(false);
-                  }}
-                  className="px-3 py-2 rounded-xl bg-[var(--bg-surface-alt)] text-[var(--text-primary)] font-semibold flex items-center gap-1.5"
-                >
-                  <Copy className="w-3.5 h-3.5 text-[var(--accent-gold)]" />
-                  <span>Copy Link</span>
-                </button>
+              <div className="p-2 rounded-2xl ml-glass-elevated space-y-2 text-xs">
+                <div className="rounded-xl bg-[var(--bg-surface-alt)] overflow-hidden">
+                  <VideoVoiceLanguageMenuItem
+                    dubKey={watchingVideo.youtubeId || watchingVideo.id}
+                    title={watchingVideo.title}
+                    description={watchingVideo.description}
+                    creatorName={watchingVideo.channel.title}
+                    variant="glass"
+                    defaultExpanded
+                    onDone={() => setMoreMenuOpen(false)}
+                  />
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      if (isSavedOffline(watchingVideo)) {
+                        await removeOfflineVideo(watchingVideo.id);
+                      } else {
+                        await saveVideoOffline(watchingVideo);
+                      }
+                      setMoreMenuOpen(false);
+                    }}
+                    className="px-3 py-2 rounded-xl bg-[var(--accent-primary-soft)] border border-[var(--accent-primary-border)] text-[var(--accent-primary)] font-bold flex items-center gap-1.5"
+                  >
+                    {isSavedOffline(watchingVideo) ? (
+                      <>
+                        <CheckCircle2 className="w-3.5 h-3.5" />
+                        <span>অফলাইনে সেভ ✓</span>
+                      </>
+                    ) : (
+                      <>
+                        <Download className="w-3.5 h-3.5" />
+                        <span>অফলাইনে ডাউনলোড</span>
+                      </>
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      handleShareVideo(watchingVideo);
+                      setMoreMenuOpen(false);
+                    }}
+                    className="px-3 py-2 rounded-xl bg-[var(--bg-surface-alt)] text-[var(--text-primary)] font-semibold flex items-center gap-1.5"
+                  >
+                    <Copy className="w-3.5 h-3.5 text-[var(--accent-gold)]" />
+                    <span>Copy Link</span>
+                  </button>
+                </div>
               </div>
             )}
           </div>

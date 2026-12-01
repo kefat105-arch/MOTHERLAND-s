@@ -63,6 +63,15 @@ import {
 } from '../utils/feedAutoplayCoordinator';
 import { recordWatchedSuppression } from '../services/watchSuppression';
 import { api } from '../api';
+import {
+  canUseNativeVocalCanceler,
+  prefetchVideoDubbing,
+  useVideoVoiceDubbing,
+} from '../services/videoVoiceDubbingService';
+import {
+  VideoVoiceLanguageMenuItem,
+  VideoDubbingSubtitleBar,
+} from './video/VideoVoiceMenuSection';
 
 interface PostCardProps {
   post: Post;
@@ -115,6 +124,7 @@ export const PostCard: React.FC<PostCardProps> = ({
   const [isYtPaused, setIsYtPaused] = useState(false);
   const [ytEmbedSrc, setYtEmbedSrc] = useState<string>('');
   const [fallbackVideoUrl, setFallbackVideoUrl] = useState<string>('');
+  const [playbackTime, setPlaybackTime] = useState(0);
   const { isOnline } = useOfflineConnectivity();
   const resolvedVideoUrl = useOfflineMediaSrc(
     post.mediaType === 'video' ? post.mediaUrl : undefined,
@@ -123,6 +133,7 @@ export const PostCard: React.FC<PostCardProps> = ({
   const resolvedThumbUrl = useOfflineMediaSrc(post.thumbnailUrl, false);
   const offlineVault = useOfflineVaultState();
   const isVideoPost = post.mediaType === 'video' || post.source === 'youtube';
+  const dubKey = post.externalId || post.id;
   const isSavedOffline =
     offlineVault.downloadedIds.has(post.id) ||
     (post.externalId ? offlineVault.downloadedIds.has(post.externalId) : false);
@@ -137,6 +148,11 @@ export const PostCard: React.FC<PostCardProps> = ({
   const inlineSuppressedRef = useRef(false);
   const carouselStartXRef = useRef<number | null>(null);
   const lightboxStartYRef = useRef<number | null>(null);
+  const silenceOriginalRef = useRef(false);
+  const hardMuteOriginalRef = useRef(false);
+  const duckVolumeRef = useRef(100);
+  const isMutedRef = useRef(isMuted);
+  isMutedRef.current = isMuted;
   const autoplayCandidateId = `post_media_${post.id}`;
 
   useBackHandler(
@@ -151,10 +167,21 @@ export const PostCard: React.FC<PostCardProps> = ({
     return subscribeHomeFeedMuted((muted) => {
       setIsMuted(muted);
       if (inlineVideoRef.current) {
-        inlineVideoRef.current.muted = muted;
+        inlineVideoRef.current.muted = muted || hardMuteOriginalRef.current;
+        inlineVideoRef.current.volume = canUseNativeVocalCanceler(inlineVideoRef.current)
+          ? 1
+          : hardMuteOriginalRef.current
+          ? 0
+          : duckVolumeRef.current / 100;
       }
       if (inlineYtIframeRef.current && isFeedActiveRef.current) {
-        sendYTCommand(inlineYtIframeRef.current, muted ? 'mute' : 'unMute');
+        if (muted || silenceOriginalRef.current) {
+          sendYTCommand(inlineYtIframeRef.current, 'setVolume', [0]);
+          sendYTCommand(inlineYtIframeRef.current, 'mute');
+        } else {
+          sendYTCommand(inlineYtIframeRef.current, 'setVolume', [duckVolumeRef.current]);
+          sendYTCommand(inlineYtIframeRef.current, 'unMute');
+        }
       }
     });
   }, []);
@@ -175,6 +202,16 @@ export const PostCard: React.FC<PostCardProps> = ({
       id: autoplayCandidateId,
       element: el,
       onActivate: () => {
+        if (isOnline) {
+          prefetchVideoDubbing({
+            dubKey,
+            videoId: post.id,
+            youtubeId: post.externalId,
+            title: post.content || post.author.displayName,
+            description: post.content,
+            creatorName: post.author.displayName,
+          });
+        }
         isFeedActiveRef.current = true;
         setIsFeedActive(true);
         const currentMuted = getHomeFeedMuted();
@@ -191,14 +228,19 @@ export const PostCard: React.FC<PostCardProps> = ({
               autoplay: true,
               controls: false,
               loop: false,
-              mute: currentMuted,
+              mute: currentMuted || silenceOriginalRef.current,
               nocookie: false,
             })
           );
           markInlineVideoActive(post.id, post.externalId);
         } else if (inlineVideoRef.current) {
           const vid = inlineVideoRef.current;
-          vid.muted = currentMuted;
+          vid.muted = currentMuted || hardMuteOriginalRef.current;
+          vid.volume = canUseNativeVocalCanceler(vid)
+            ? 1
+            : hardMuteOriginalRef.current
+            ? 0
+            : duckVolumeRef.current / 100;
           vid.play().catch(() => {
             // Browser blocked unmuted autoplay before first gesture: mute only this card locally
             // without silencing subsequent vertical Home feed videos globally.
@@ -232,7 +274,34 @@ export const PostCard: React.FC<PostCardProps> = ({
         markInlineVideoInactive(post.id);
       },
     });
-  }, [autoplayCandidateId, post.id, post.source, post.externalId, post.mediaType, post.mediaUrl, isOnline]);
+  }, [autoplayCandidateId, post.id, post.source, post.externalId, post.mediaType, post.mediaUrl, post.content, post.author.displayName, dubKey, isOnline]);
+
+  // Near-viewport pre-warming so captions + first TTS phrases are cached before video hits center
+  useEffect(() => {
+    const el = mediaContainerRef.current;
+    if (!el || !isVideoPost || !isOnline || typeof IntersectionObserver === 'undefined') return;
+    let warmed = false;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (warmed) return;
+        if (entries.some((entry) => entry.isIntersecting)) {
+          warmed = true;
+          prefetchVideoDubbing({
+            dubKey,
+            videoId: post.id,
+            youtubeId: post.externalId,
+            title: post.content || post.author.displayName,
+            description: post.content,
+            creatorName: post.author.displayName,
+          });
+          observer.disconnect();
+        }
+      },
+      { rootMargin: '360px 0px' }
+    );
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [isVideoPost, isOnline, dubKey, post.id, post.externalId, post.content, post.author.displayName]);
 
   // Reset fallback Blob URL and clean up inline video activity tracking on unmount
   useEffect(() => {
@@ -255,6 +324,9 @@ export const PostCard: React.FC<PostCardProps> = ({
     const onMessage = (event: MessageEvent) => {
       const parsed = parseYTInfoMessage(event, inlineYtIframeRef.current);
       if (!parsed) return;
+      if (typeof parsed.currentTime === 'number') {
+        setPlaybackTime(parsed.currentTime);
+      }
       if (typeof parsed.playerState === 'number') {
         if (parsed.playerState === 1 || parsed.playerState === 3) {
           // Safety guard: never allow background/offscreen YouTube playback
@@ -268,6 +340,13 @@ export const PostCard: React.FC<PostCardProps> = ({
             setYtFrameReady(true);
             setIsYtPaused(false);
             inlineYtPlayingRef.current = true;
+            if (silenceOriginalRef.current || isMutedRef.current) {
+              sendYTCommand(inlineYtIframeRef.current, 'setVolume', [0]);
+              sendYTCommand(inlineYtIframeRef.current, 'mute');
+            } else if (duckVolumeRef.current < 100) {
+              sendYTCommand(inlineYtIframeRef.current, 'setVolume', [duckVolumeRef.current]);
+              sendYTCommand(inlineYtIframeRef.current, 'unMute');
+            }
           }
           markInlineVideoActive(post.id, ytId);
         } else if (parsed.playerState === 2) {
@@ -344,6 +423,46 @@ export const PostCard: React.FC<PostCardProps> = ({
     }, 1000);
     return () => window.clearInterval(tick);
   }, [isVideoPlaying, post.id, post.source, post.mediaType, post.mediaUrl, post.content, post.thumbnailUrl, post.author.displayName]);
+
+  const isInlineDubPlaying =
+    post.source === 'youtube'
+      ? isFeedActive && ytFrameReady && !isYtPaused && isOnline
+      : isVideoPlaying;
+
+  const { language: voiceLang, silenceOriginalAudio, hardMuteOriginalVideo, activeSubtitle } = useVideoVoiceDubbing({
+    dubKey: isVideoPost ? dubKey : null,
+    videoId: post.id,
+    youtubeId: post.externalId,
+    title: post.content || post.author.displayName,
+    description: post.content,
+    creatorName: post.author.displayName,
+    isPlaying: isVideoPost && isInlineDubPlaying,
+    isMuted,
+    currentTime: playbackTime,
+    nativeVideoEl: post.source !== 'youtube' ? inlineVideoRef.current : null,
+    onDuckVideoAudio: (silence, volumeLevel) => {
+      silenceOriginalRef.current = silence;
+      const vol = silence ? 0 : volumeLevel ?? 100;
+      duckVolumeRef.current = vol;
+      if (post.source === 'youtube' && inlineYtIframeRef.current) {
+        if (silence || isMutedRef.current) {
+          sendYTCommand(inlineYtIframeRef.current, 'setVolume', [0]);
+          sendYTCommand(inlineYtIframeRef.current, 'mute');
+        } else {
+          sendYTCommand(inlineYtIframeRef.current, 'setVolume', [vol]);
+          sendYTCommand(inlineYtIframeRef.current, 'unMute');
+        }
+      }
+      if (inlineVideoRef.current && !canUseNativeVocalCanceler(inlineVideoRef.current)) {
+        inlineVideoRef.current.volume = vol / 100;
+        inlineVideoRef.current.muted = isMutedRef.current || silence;
+      }
+    },
+  });
+  useEffect(() => {
+    silenceOriginalRef.current = silenceOriginalAudio;
+    hardMuteOriginalRef.current = hardMuteOriginalVideo;
+  }, [silenceOriginalAudio, hardMuteOriginalVideo]);
 
   const isLiked = post.userInteractions?.isLiked;
   const currentReaction = post.userInteractions?.reaction || 'like';
@@ -484,31 +603,68 @@ export const PostCard: React.FC<PostCardProps> = ({
                 </button>
 
                 {isVideoPost && (
-                  <button
-                    type="button"
-                    data-testid={`post-offline-save-${post.id}`}
-                    onClick={async () => {
-                      if (isSavedOffline) {
-                        await removeOfflineVideo(post.id);
-                      } else {
-                        await savePostVideoOffline(post);
-                      }
-                      setMenuOpen(false);
-                    }}
-                    className="w-full text-left px-3 py-2.5 hover:bg-[var(--bg-surface-alt)] flex items-center gap-2 font-semibold text-[var(--accent-primary)]"
-                  >
-                    {isSavedOffline ? (
-                      <>
-                        <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-                        <span>অফলাইনে সেভ ✓</span>
-                      </>
-                    ) : (
-                      <>
-                        <Download className="w-3.5 h-3.5 shrink-0" />
-                        <span>অফলাইনে ডাউনলোড</span>
-                      </>
-                    )}
-                  </button>
+                  <>
+                    <VideoVoiceLanguageMenuItem
+                      dubKey={dubKey}
+                      title={post.content || post.author.displayName}
+                      description={post.content}
+                      creatorName={post.author.displayName}
+                      variant="glass"
+                      onAfterSelect={(lang) => {
+                        if (lang !== 'original') {
+                          if (isMuted) {
+                            setHomeFeedMuted(false);
+                            setIsMuted(false);
+                          }
+                          if (inlineVideoRef.current) {
+                            inlineVideoRef.current.volume = 0;
+                            inlineVideoRef.current.muted = true;
+                          }
+                          if (inlineYtIframeRef.current && isFeedActiveRef.current) {
+                            sendYTCommand(inlineYtIframeRef.current, 'setVolume', [0]);
+                            sendYTCommand(inlineYtIframeRef.current, 'mute');
+                          }
+                        } else {
+                          if (inlineVideoRef.current) {
+                            inlineVideoRef.current.volume = 1;
+                            inlineVideoRef.current.muted = isMutedRef.current;
+                          }
+                          if (inlineYtIframeRef.current && isFeedActiveRef.current) {
+                            sendYTCommand(inlineYtIframeRef.current, 'setVolume', [100]);
+                            if (!isMutedRef.current) {
+                              sendYTCommand(inlineYtIframeRef.current, 'unMute');
+                            }
+                          }
+                        }
+                      }}
+                      onDone={() => setMenuOpen(false)}
+                    />
+                    <button
+                      type="button"
+                      data-testid={`post-offline-save-${post.id}`}
+                      onClick={async () => {
+                        if (isSavedOffline) {
+                          await removeOfflineVideo(post.id);
+                        } else {
+                          await savePostVideoOffline(post);
+                        }
+                        setMenuOpen(false);
+                      }}
+                      className="w-full text-left px-3 py-2.5 hover:bg-[var(--bg-surface-alt)] flex items-center gap-2 font-semibold text-[var(--accent-primary)]"
+                    >
+                      {isSavedOffline ? (
+                        <>
+                          <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                          <span>অফলাইনে সেভ ✓</span>
+                        </>
+                      ) : (
+                        <>
+                          <Download className="w-3.5 h-3.5 shrink-0" />
+                          <span>অফলাইনে ডাউনলোড</span>
+                        </>
+                      )}
+                    </button>
+                  </>
                 )}
 
                 {isAuthor && onEditPost && post.source === 'motherland' && (
@@ -799,7 +955,11 @@ export const PostCard: React.FC<PostCardProps> = ({
                     src={ytEmbedSrc}
                     onLoad={() => {
                       registerYTListeningHandshake(inlineYtIframeRef.current, 101);
-                      if (!getHomeFeedMuted()) {
+                      if (silenceOriginalRef.current || getHomeFeedMuted()) {
+                        sendYTCommand(inlineYtIframeRef.current, 'setVolume', [0]);
+                        sendYTCommand(inlineYtIframeRef.current, 'mute');
+                      } else {
+                        sendYTCommand(inlineYtIframeRef.current, 'setVolume', [duckVolumeRef.current]);
                         sendYTCommand(inlineYtIframeRef.current, 'unMute');
                       }
                       if (ytRevealTimerRef.current !== null) {
@@ -827,7 +987,11 @@ export const PostCard: React.FC<PostCardProps> = ({
                         sendYTCommand(inlineYtIframeRef.current, 'pauseVideo');
                       } else {
                         sendYTCommand(inlineYtIframeRef.current, 'playVideo');
-                        if (!getHomeFeedMuted()) {
+                        if (silenceOriginalRef.current || getHomeFeedMuted()) {
+                          sendYTCommand(inlineYtIframeRef.current, 'setVolume', [0]);
+                          sendYTCommand(inlineYtIframeRef.current, 'mute');
+                        } else {
+                          sendYTCommand(inlineYtIframeRef.current, 'setVolume', [duckVolumeRef.current]);
                           sendYTCommand(inlineYtIframeRef.current, 'unMute');
                         }
                       }
@@ -848,7 +1012,13 @@ export const PostCard: React.FC<PostCardProps> = ({
                       const next = !isMuted;
                       setHomeFeedMuted(next);
                       setIsMuted(next);
-                      sendYTCommand(inlineYtIframeRef.current, next ? 'mute' : 'unMute');
+                      if (next || silenceOriginalRef.current) {
+                        sendYTCommand(inlineYtIframeRef.current, 'setVolume', [0]);
+                        sendYTCommand(inlineYtIframeRef.current, 'mute');
+                      } else {
+                        sendYTCommand(inlineYtIframeRef.current, 'setVolume', [duckVolumeRef.current]);
+                        sendYTCommand(inlineYtIframeRef.current, 'unMute');
+                      }
                     }}
                     className="absolute top-3 right-3 z-20 p-1.5 rounded-lg bg-black/65 hover:bg-black/80 text-white border border-white/15 backdrop-blur-sm transition-colors"
                     aria-label={isMuted ? 'Unmute video' : 'Mute video'}
@@ -856,6 +1026,11 @@ export const PostCard: React.FC<PostCardProps> = ({
                   >
                     {isMuted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
                   </button>
+                  <VideoDubbingSubtitleBar
+                    text={activeSubtitle}
+                    language={voiceLang}
+                    className="bottom-2 inset-x-3"
+                  />
                 </>
               ) : (
                 <button
@@ -884,7 +1059,7 @@ export const PostCard: React.FC<PostCardProps> = ({
               preload="metadata"
               playsInline
               loop
-              muted={isMuted}
+              muted={isMuted || hardMuteOriginalVideo}
               controls
               onError={() => {
                 if (post.mediaUrl && !fallbackVideoUrl) {
@@ -917,6 +1092,7 @@ export const PostCard: React.FC<PostCardProps> = ({
               }}
               onWaiting={() => setIsVideoBuffering(true)}
               onCanPlay={() => setIsVideoBuffering(false)}
+              onTimeUpdate={(e) => setPlaybackTime(e.currentTarget.currentTime)}
               className="w-full h-full object-contain"
             />
             <VideoBrandOverlay
@@ -929,6 +1105,11 @@ export const PostCard: React.FC<PostCardProps> = ({
                 inlineVideoRef.current?.play().catch(() => {});
               }}
             />
+            <VideoDubbingSubtitleBar
+              text={activeSubtitle}
+              language={voiceLang}
+              className="bottom-12 inset-x-3"
+            />
             <button
               type="button"
               onClick={() => {
@@ -936,7 +1117,8 @@ export const PostCard: React.FC<PostCardProps> = ({
                 setHomeFeedMuted(next);
                 setIsMuted(next);
                 if (inlineVideoRef.current) {
-                  inlineVideoRef.current.muted = next;
+                  inlineVideoRef.current.muted = next || hardMuteOriginalRef.current;
+                  inlineVideoRef.current.volume = hardMuteOriginalRef.current ? 0 : 1;
                 }
               }}
               className="absolute top-3 right-3 z-20 p-1.5 rounded-lg bg-black/60 text-white"

@@ -17,6 +17,12 @@ import {
   useOfflineConnectivity,
   useOfflineMediaSrc,
 } from '../services/offlineVideoEngine';
+import {
+  canUseNativeVocalCanceler,
+  prefetchVideoDubbing,
+  useVideoVoiceDubbing,
+} from '../services/videoVoiceDubbingService';
+import { VideoDubbingSubtitleBar } from './video/VideoVoiceMenuSection';
 
 interface PersistentWatchPlayerProps {
   video: LongVideo | null;
@@ -88,6 +94,11 @@ export const PersistentWatchPlayer: React.FC<PersistentWatchPlayerProps> = ({
   const lastReportedSecRef = useRef(0);
   const currentTimeRef = useRef(0);
   const durationRef = useRef(0);
+  const silenceOriginalRef = useRef(false);
+  const hardMuteOriginalRef = useRef(false);
+  const duckVolumeRef = useRef(100);
+  const isMutedRef = useRef(isMuted);
+  isMutedRef.current = isMuted;
   currentTimeRef.current = currentTime;
   durationRef.current = duration;
 
@@ -124,7 +135,7 @@ export const PersistentWatchPlayer: React.FC<PersistentWatchPlayerProps> = ({
             autoplay: true,
             controls: true,
             loop: false,
-            mute: false,
+            mute: isMutedRef.current || silenceOriginalRef.current,
           })
         );
       } else if (ytBoundVideoIdRef.current !== video.youtubeId) {
@@ -133,7 +144,13 @@ export const PersistentWatchPlayer: React.FC<PersistentWatchPlayerProps> = ({
         sendYTCommand(ytIframeRef.current, 'loadVideoById', [
           { videoId: video.youtubeId, startSeconds: 0 },
         ]);
-        sendYTCommand(ytIframeRef.current, isMuted ? 'mute' : 'unMute');
+        if (isMutedRef.current || silenceOriginalRef.current) {
+          sendYTCommand(ytIframeRef.current, 'setVolume', [0]);
+          sendYTCommand(ytIframeRef.current, 'mute');
+        } else {
+          sendYTCommand(ytIframeRef.current, 'setVolume', [duckVolumeRef.current]);
+          sendYTCommand(ytIframeRef.current, 'unMute');
+        }
       }
     } else {
       // Switching to native MOTHERLAND stream
@@ -160,11 +177,19 @@ export const PersistentWatchPlayer: React.FC<PersistentWatchPlayerProps> = ({
     }
   }, [video?.id, isYouTube, isOnline]);
 
-  // Preload upNextVideo thumbnail + native stream metadata/buffer when idle
+  // Preload upNextVideo thumbnail + speech captions & TTS for zero-delay transition
   useEffect(() => {
     if (!upNextVideo) return;
     warmVideoThumbnail(upNextVideo.thumbnailUrl);
-  }, [upNextVideo?.id, upNextVideo?.thumbnailUrl]);
+    prefetchVideoDubbing({
+      dubKey: upNextVideo.youtubeId || upNextVideo.id,
+      videoId: upNextVideo.id,
+      youtubeId: upNextVideo.youtubeId,
+      title: upNextVideo.title,
+      description: upNextVideo.description,
+      creatorName: upNextVideo.channel.title,
+    });
+  }, [upNextVideo?.id, upNextVideo?.youtubeId, upNextVideo?.thumbnailUrl]);
 
   // Accurate meaningful watch progress reporting (>= 8s or >= 25%) for both guests & signed-in users
   useEffect(() => {
@@ -263,9 +288,20 @@ export const PersistentWatchPlayer: React.FC<PersistentWatchPlayerProps> = ({
   useEffect(() => {
     if (!video) return;
     if (isYouTube) {
-      sendYTCommand(ytIframeRef.current, isMuted ? 'mute' : 'unMute');
+      if (isMuted || silenceOriginalRef.current) {
+        sendYTCommand(ytIframeRef.current, 'setVolume', [0]);
+        sendYTCommand(ytIframeRef.current, 'mute');
+      } else {
+        sendYTCommand(ytIframeRef.current, 'setVolume', [duckVolumeRef.current]);
+        sendYTCommand(ytIframeRef.current, 'unMute');
+      }
     } else if (nativeVideoRef.current) {
-      nativeVideoRef.current.muted = isMuted;
+      nativeVideoRef.current.muted = isMuted || hardMuteOriginalRef.current;
+      nativeVideoRef.current.volume = canUseNativeVocalCanceler(nativeVideoRef.current)
+        ? 1
+        : hardMuteOriginalRef.current
+        ? 0
+        : duckVolumeRef.current / 100;
     }
   }, [isMuted, video, isYouTube]);
 
@@ -286,6 +322,13 @@ export const PersistentWatchPlayer: React.FC<PersistentWatchPlayerProps> = ({
           setIsPlaying(true);
           setIsBuffering(false);
           setFrameReady(true);
+          if (silenceOriginalRef.current || isMutedRef.current) {
+            sendYTCommand(ytIframeRef.current, 'setVolume', [0]);
+            sendYTCommand(ytIframeRef.current, 'mute');
+          } else if (duckVolumeRef.current < 100) {
+            sendYTCommand(ytIframeRef.current, 'setVolume', [duckVolumeRef.current]);
+            sendYTCommand(ytIframeRef.current, 'unMute');
+          }
           if (expectedYtId && metricLoggedForIdRef.current !== expectedYtId) {
             metricLoggedForIdRef.current = expectedYtId;
             recordVideoSwitchMetric({
@@ -307,11 +350,49 @@ export const PersistentWatchPlayer: React.FC<PersistentWatchPlayerProps> = ({
           setFrameReady(true);
         }
       }
-      if (typeof parsed.muted === 'boolean') setIsMuted(parsed.muted);
+      if (typeof parsed.muted === 'boolean' && !silenceOriginalRef.current) {
+        setIsMuted(parsed.muted);
+      }
     };
     window.addEventListener('message', onMessage);
     return () => window.removeEventListener('message', onMessage);
   }, [video?.id, video?.youtubeId, isYouTube]);
+
+  const dubKey = video?.youtubeId || video?.id || null;
+  const { language: voiceLang, silenceOriginalAudio, hardMuteOriginalVideo, activeSubtitle } = useVideoVoiceDubbing({
+    dubKey,
+    videoId: video?.id,
+    youtubeId: video?.youtubeId,
+    title: video?.title,
+    description: video?.description,
+    creatorName: video?.channel.title,
+    isPlaying: Boolean(video && isPlaying && !isPausedByOverlay && (!isYouTube || isOnline)),
+    isMuted,
+    currentTime,
+    nativeVideoEl: !isYouTube ? nativeVideoRef.current : null,
+    onDuckVideoAudio: (silence, volumeLevel) => {
+      silenceOriginalRef.current = silence;
+      const vol = silence ? 0 : volumeLevel ?? 100;
+      duckVolumeRef.current = vol;
+      if (isYouTube && ytIframeRef.current) {
+        if (silence || isMutedRef.current) {
+          sendYTCommand(ytIframeRef.current, 'setVolume', [0]);
+          sendYTCommand(ytIframeRef.current, 'mute');
+        } else {
+          sendYTCommand(ytIframeRef.current, 'setVolume', [vol]);
+          sendYTCommand(ytIframeRef.current, 'unMute');
+        }
+      }
+      if (nativeVideoRef.current && !canUseNativeVocalCanceler(nativeVideoRef.current)) {
+        nativeVideoRef.current.volume = vol / 100;
+        nativeVideoRef.current.muted = isMutedRef.current || silence;
+      }
+    },
+  });
+  useEffect(() => {
+    silenceOriginalRef.current = silenceOriginalAudio;
+    hardMuteOriginalRef.current = hardMuteOriginalVideo;
+  }, [silenceOriginalAudio, hardMuteOriginalVideo]);
 
   if (!video) return null;
 
@@ -503,6 +584,13 @@ export const PersistentWatchPlayer: React.FC<PersistentWatchPlayerProps> = ({
                   { videoId: video.youtubeId, startSeconds: 0 },
                 ]);
               }
+              if (silenceOriginalRef.current || isMutedRef.current) {
+                sendYTCommand(ytIframeRef.current, 'setVolume', [0]);
+                sendYTCommand(ytIframeRef.current, 'mute');
+              } else if (duckVolumeRef.current < 100) {
+                sendYTCommand(ytIframeRef.current, 'setVolume', [duckVolumeRef.current]);
+                sendYTCommand(ytIframeRef.current, 'unMute');
+              }
             }}
             title={video.title}
             allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
@@ -518,7 +606,7 @@ export const PersistentWatchPlayer: React.FC<PersistentWatchPlayerProps> = ({
             preload="auto"
             autoPlay
             playsInline
-            muted={isMuted}
+            muted={isMuted || hardMuteOriginalVideo}
             onError={() => {
               if (video.videoUrl && !fallbackBlobUrl) {
                 void resolveOfflineMediaUrl(video.videoUrl, true).then((u) => {
@@ -599,6 +687,12 @@ export const PersistentWatchPlayer: React.FC<PersistentWatchPlayerProps> = ({
               <ChevronDown className="w-3.5 h-3.5" />
               <span className="hidden sm:inline">Mini</span>
             </button>
+
+            <VideoDubbingSubtitleBar
+              text={activeSubtitle}
+              language={voiceLang}
+              className={isYouTube ? 'bottom-10 inset-x-3' : 'bottom-16 inset-x-3'}
+            />
 
             {/* Custom Controls Bar for Native MOTHERLAND Videos */}
             {!isYouTube && (

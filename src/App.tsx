@@ -21,6 +21,7 @@ import {
   X,
   AlertCircle,
   WifiOff,
+  PlusCircle,
 } from 'lucide-react';
 import {
   useOfflineConnectivity,
@@ -2008,9 +2009,102 @@ export default function App() {
           <PullToRefresh onRefresh={refreshAll} disabled={isRefreshing || activeNav !== 'home'}>
             <div className="max-w-6xl mx-auto px-2.5 sm:px-4 py-3.5 sm:py-4 grid grid-cols-1 lg:grid-cols-12 gap-5 w-full min-w-0">
               {/* Center Feed Column */}
-              <div className="lg:col-span-8 space-y-4 min-w-0">
-                {/* Stories Carousel */}
-                <div className="ml-glass rounded-2xl p-2.5">
+              <div className="lg:col-span-8 space-y-3.5 min-w-0">
+                {/* Quick Create Box (Slim Premium Top Bar) */}
+                <div
+                  data-testid="home-quick-composer"
+                  className="relative overflow-hidden ml-glass rounded-2xl px-3 py-2 sm:px-3.5 sm:py-2.5"
+                >
+                  <div className="pointer-events-none absolute inset-x-0 top-0 h-px bg-gradient-to-r from-transparent via-[var(--accent-primary-border)] to-transparent opacity-75" />
+                  {currentUser ? (
+                    <>
+                      <div className="flex items-center gap-2.5">
+                        <button
+                          type="button"
+                          onClick={() => setActiveNav('profile')}
+                          className="flex-shrink-0 rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]"
+                          aria-label="Open profile"
+                        >
+                          {currentUser.avatar ? (
+                            <img
+                              src={currentUser.avatar}
+                              alt={currentUser.displayName}
+                              className="w-9 h-9 rounded-full object-cover ring-1 ring-[var(--border-strong)]"
+                            />
+                          ) : (
+                            <div className="w-9 h-9 rounded-full bg-[var(--accent-primary-soft)] border border-[var(--accent-primary-border)]/40 flex items-center justify-center text-xs font-bold text-[var(--accent-primary)]">
+                              {currentUser.displayName?.[0] || 'U'}
+                            </div>
+                          )}
+                        </button>
+                        <button
+                          type="button"
+                          data-testid="composer-mind-trigger"
+                          onClick={() => setCreateModalState({ isOpen: true, initialMode: 'post' })}
+                          className="flex-1 min-h-[38px] bg-[var(--bg-surface-alt)]/80 hover:bg-[var(--bg-surface-alt)] border border-[var(--border-subtle)] hover:border-[var(--accent-primary-border)] rounded-full px-3.5 py-1.5 text-left text-[13px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-all truncate focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]"
+                        >
+                          What's on your mind, {firstName}?
+                        </button>
+                      </div>
+
+                      <div className="mt-1.5 pt-1.5 border-t border-[var(--border-subtle)]/75 grid grid-cols-3 divide-x divide-[var(--border-subtle)]/70">
+                        <button
+                          type="button"
+                          data-testid="composer-photo-btn"
+                          onClick={() => setCreateModalState({ isOpen: true, initialMode: 'post' })}
+                          className="min-h-[36px] mx-0.5 rounded-lg hover:bg-[var(--bg-surface-alt)]/85 flex items-center justify-center gap-1.5 text-xs font-semibold tracking-[0.01em] text-[var(--text-primary)] transition-all active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]"
+                        >
+                          <ImageIcon className="w-4 h-4 text-[var(--accent-primary)] flex-shrink-0" />
+                          <span>Photo</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          data-testid="composer-video-btn"
+                          onClick={() =>
+                            setVideoPublishState({ isOpen: true, initialDestination: 'select' })
+                          }
+                          className="min-h-[36px] mx-0.5 rounded-lg hover:bg-[var(--bg-surface-alt)]/85 flex items-center justify-center gap-1.5 text-xs font-semibold tracking-[0.01em] text-[var(--text-primary)] transition-all active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]"
+                        >
+                          <Film className="w-4 h-4 text-[var(--accent-gold)] flex-shrink-0" />
+                          <span>Video</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          data-testid="composer-story-btn"
+                          onClick={() => setCreateModalState({ isOpen: true, initialMode: 'story' })}
+                          className="min-h-[36px] mx-0.5 rounded-lg hover:bg-[var(--bg-surface-alt)]/85 flex items-center justify-center gap-1.5 text-xs font-semibold tracking-[0.01em] text-[var(--text-primary)] transition-all active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]"
+                        >
+                          <PlusCircle className="w-4 h-4 text-rose-500 dark:text-rose-400 flex-shrink-0" />
+                          <span>Story</span>
+                        </button>
+                      </div>
+                    </>
+                  ) : (
+                    <div className="flex items-center justify-between gap-3 py-0.5">
+                      <div className="min-w-0">
+                        <p className="text-[13px] font-bold text-[var(--text-primary)] truncate">
+                          Welcome to MOTHERLAND
+                        </p>
+                        <p className="text-xs text-[var(--text-secondary)] truncate">
+                          Sign in to publish posts, add friends, and chat in real time.
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setIsAuthOpen(true)}
+                        className="min-h-[38px] px-4 py-1.5 rounded-xl bg-[var(--accent-primary)] hover:bg-[var(--accent-primary-hover)] text-[var(--accent-primary-contrast)] text-xs font-bold flex items-center gap-1.5 whitespace-nowrap flex-shrink-0 transition-colors"
+                      >
+                        <LogIn className="w-3.5 h-3.5" />
+                        <span>Sign In</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                {/* Stories Carousel (Left-to-Right below Quick Create) */}
+                <div className="ml-glass rounded-2xl p-2 sm:p-2.5">
                   <StoriesBar
                     currentUser={currentUser}
                     stories={stories}
@@ -2020,90 +2114,6 @@ export default function App() {
                     onStoryViewed={handleStoryViewed}
                     onDeleteStory={handleDeleteStory}
                   />
-                </div>
-
-                {/* Quick Create Box (or Sign-In Prompt for Guests) */}
-                <div className="ml-glass rounded-2xl p-3.5 space-y-3">
-                  {currentUser ? (
-                    <>
-                      <div className="flex items-center gap-3">
-                        <button
-                          type="button"
-                          onClick={() => setActiveNav('profile')}
-                          className="flex-shrink-0"
-                        >
-                          {currentUser.avatar ? (
-                            <img
-                              src={currentUser.avatar}
-                              alt={currentUser.displayName}
-                              className="w-10 h-10 rounded-full object-cover border border-[var(--border-subtle)]"
-                            />
-                          ) : (
-                            <div className="w-10 h-10 rounded-full bg-[var(--accent-primary-soft)] border border-[var(--border-subtle)] flex items-center justify-center text-xs font-bold text-[var(--accent-primary)]">
-                              {currentUser.displayName?.[0] || 'U'}
-                            </div>
-                          )}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setCreateModalState({ isOpen: true, initialMode: 'post' })}
-                          className="flex-1 min-h-[42px] bg-[var(--bg-surface-alt)] hover:opacity-90 border border-[var(--border-subtle)] rounded-full px-4 py-2 text-left text-xs sm:text-sm text-[var(--text-secondary)] transition-all"
-                        >
-                          What's on your mind, {firstName}?
-                        </button>
-                      </div>
-
-                      <div className="grid grid-cols-3 gap-2 pt-2 border-t border-[var(--border-subtle)]">
-                        <button
-                          type="button"
-                          onClick={() => setCreateModalState({ isOpen: true, initialMode: 'post' })}
-                          className="min-h-[42px] rounded-xl hover:bg-[var(--bg-surface-alt)] flex items-center justify-center gap-1.5 text-xs font-bold text-[var(--text-primary)] transition-colors"
-                        >
-                          <ImageIcon className="w-4 h-4 text-[var(--accent-primary)]" />
-                          <span>Photo</span>
-                        </button>
-
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setVideoPublishState({ isOpen: true, initialDestination: 'select' })
-                          }
-                          className="min-h-[42px] rounded-xl hover:bg-[var(--bg-surface-alt)] flex items-center justify-center gap-1.5 text-xs font-bold text-[var(--text-primary)] transition-colors"
-                        >
-                          <Film className="w-4 h-4 text-[var(--accent-gold)]" />
-                          <span>Video</span>
-                        </button>
-
-                        <button
-                          type="button"
-                          onClick={() => setCreateModalState({ isOpen: true, initialMode: 'story' })}
-                          className="min-h-[42px] rounded-xl hover:bg-[var(--bg-surface-alt)] flex items-center justify-center gap-1.5 text-xs font-bold text-[var(--text-primary)] transition-colors"
-                        >
-                          <Sparkles className="w-4 h-4 text-[var(--accent-primary)]" />
-                          <span>Story</span>
-                        </button>
-                      </div>
-                    </>
-                  ) : (
-                    <div className="flex items-center justify-between gap-3">
-                      <div>
-                        <p className="text-sm font-bold text-[var(--text-primary)]">
-                          Welcome to MOTHERLAND
-                        </p>
-                        <p className="text-xs text-[var(--text-secondary)]">
-                          Sign in to publish posts, add friends, and chat in real time.
-                        </p>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => setIsAuthOpen(true)}
-                        className="min-h-[42px] px-4 py-2 rounded-xl bg-[var(--accent-primary)] hover:bg-[var(--accent-primary-hover)] text-[var(--accent-primary-contrast)] text-xs font-bold flex items-center gap-1.5 whitespace-nowrap"
-                      >
-                        <LogIn className="w-3.5 h-3.5" />
-                        <span>Sign In</span>
-                      </button>
-                    </div>
-                  )}
                 </div>
 
                 {/* Feed Filter Tabs (All, For You, MOTHERLAND, Saved) */}

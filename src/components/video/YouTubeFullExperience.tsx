@@ -128,6 +128,14 @@ import type { SavedVideoItem } from '../../types';
 import { YouTubeShortsFeed } from './YouTubeShortsFeed';
 import { YouTubeCreateModal } from './YouTubeCreateModal';
 import { YouTubeAccountModal } from './YouTubeAccountModal';
+import {
+  prefetchVideoDubbing,
+  useVideoVoiceDubbing,
+} from '../../services/videoVoiceDubbingService';
+import {
+  VideoVoiceLanguageMenuItem,
+  VideoDubbingSubtitleBar,
+} from './VideoVoiceMenuSection';
 
 
 export type YouTubeNavSection =
@@ -272,6 +280,13 @@ export const YouTubeFullExperience: React.FC<YouTubeFullExperienceProps> = ({
   const [ytFrameReady, setYtFrameReady] = useState(false);
   const [ytIsPlaying, setYtIsPlaying] = useState(true);
   const [ytIsBuffering, setYtIsBuffering] = useState(true);
+  const [ytCurrentTime, setYtCurrentTime] = useState(0);
+  const [ytIsMuted, setYtIsMuted] = useState(false);
+  const [watchMoreMenuOpen, setWatchMoreMenuOpen] = useState(false);
+  const silenceOriginalRef = useRef(false);
+  const duckVolumeRef = useRef(100);
+  const ytIsMutedRef = useRef(ytIsMuted);
+  ytIsMutedRef.current = ytIsMuted;
 
   // Infinite Scroll, Request Cancellation & Deduplication Refs
   const sentinelRef = useRef<HTMLDivElement | null>(null);
@@ -357,8 +372,33 @@ export const YouTubeFullExperience: React.FC<YouTubeFullExperienceProps> = ({
     setYtFrameReady(false);
     setYtIsPlaying(true);
     setYtIsBuffering(true);
+    setYtCurrentTime(0);
+    setWatchMoreMenuOpen(false);
     if (activeVideo.thumbnailUrl) warmVideoThumbnail(activeVideo.thumbnailUrl);
-    videos.filter((v) => v.videoId !== activeVideo.videoId).slice(0, 4).forEach((v) => warmVideoThumbnail(v.thumbnailUrl));
+    if (isOnline) {
+      prefetchVideoDubbing({
+        dubKey: activeVideo.videoId,
+        videoId: activeVideo.id,
+        youtubeId: activeVideo.videoId,
+        title: activeVideo.title,
+        description: activeVideo.description,
+        creatorName: activeVideo.creatorName,
+      });
+    }
+    const nextUp = videos.filter((v) => v.videoId !== activeVideo.videoId);
+    nextUp.slice(0, 4).forEach((v) => warmVideoThumbnail(v.thumbnailUrl));
+    if (isOnline) {
+      nextUp.slice(0, 2).forEach((v) => {
+        prefetchVideoDubbing({
+          dubKey: v.videoId,
+          videoId: v.id,
+          youtubeId: v.videoId,
+          title: v.title,
+          description: v.description,
+          creatorName: v.creatorName,
+        });
+      });
+    }
 
     if (!isOnline) {
       setYtFrameReady(true);
@@ -370,7 +410,7 @@ export const YouTubeFullExperience: React.FC<YouTubeFullExperienceProps> = ({
           autoplay: true,
           controls: true,
           loop: false,
-          mute: false,
+          mute: ytIsMutedRef.current || silenceOriginalRef.current,
           nocookie: true,
         })
       );
@@ -379,6 +419,13 @@ export const YouTubeFullExperience: React.FC<YouTubeFullExperienceProps> = ({
       sendYTCommand(ytWatchIframeRef.current, 'loadVideoById', [
         { videoId: activeVideo.videoId, startSeconds: 0 },
       ]);
+      if (silenceOriginalRef.current || ytIsMutedRef.current) {
+        sendYTCommand(ytWatchIframeRef.current, 'setVolume', [0]);
+        sendYTCommand(ytWatchIframeRef.current, 'mute');
+      } else {
+        sendYTCommand(ytWatchIframeRef.current, 'setVolume', [duckVolumeRef.current]);
+        sendYTCommand(ytWatchIframeRef.current, 'unMute');
+      }
     }
 
     const revealTimer = window.setTimeout(() => {
@@ -414,11 +461,22 @@ export const YouTubeFullExperience: React.FC<YouTubeFullExperienceProps> = ({
       const parsed = parseYTInfoMessage(event, ytWatchIframeRef.current);
       if (!parsed) return;
       if (parsed.videoId && parsed.videoId !== expectedId) return;
+      if (typeof parsed.currentTime === 'number') setYtCurrentTime(parsed.currentTime);
+      if (typeof parsed.muted === 'boolean' && !silenceOriginalRef.current) {
+        setYtIsMuted(parsed.muted);
+      }
       if (typeof parsed.playerState === 'number') {
         if (parsed.playerState === 1) {
           setYtIsPlaying(true);
           setYtIsBuffering(false);
           setYtFrameReady(true);
+          if (silenceOriginalRef.current || ytIsMutedRef.current) {
+            sendYTCommand(ytWatchIframeRef.current, 'setVolume', [0]);
+            sendYTCommand(ytWatchIframeRef.current, 'mute');
+          } else if (duckVolumeRef.current < 100) {
+            sendYTCommand(ytWatchIframeRef.current, 'setVolume', [duckVolumeRef.current]);
+            sendYTCommand(ytWatchIframeRef.current, 'unMute');
+          }
           if (ytMetricLoggedIdRef.current !== expectedId) {
             ytMetricLoggedIdRef.current = expectedId;
             recordVideoSwitchMetric({
@@ -442,6 +500,39 @@ export const YouTubeFullExperience: React.FC<YouTubeFullExperienceProps> = ({
     window.addEventListener('message', onMessage);
     return () => window.removeEventListener('message', onMessage);
   }, [activeVideo?.videoId, ytBaseWatchSrc]);
+
+  const {
+    language: watchVoiceLang,
+    silenceOriginalAudio: watchSilenceOriginal,
+    activeSubtitle: watchActiveSubtitle,
+  } = useVideoVoiceDubbing({
+    dubKey: activeVideo?.videoId || null,
+    videoId: activeVideo?.id,
+    youtubeId: activeVideo?.videoId,
+    title: activeVideo?.title,
+    description: activeVideo?.description,
+    creatorName: activeVideo?.creatorName,
+    isPlaying: Boolean(activeVideo?.videoId && ytIsPlaying && isOnline),
+    isMuted: ytIsMuted,
+    currentTime: ytCurrentTime,
+    onDuckVideoAudio: (silence, volumeLevel) => {
+      silenceOriginalRef.current = silence;
+      const vol = silence ? 0 : volumeLevel ?? 100;
+      duckVolumeRef.current = vol;
+      if (ytWatchIframeRef.current) {
+        if (silence || ytIsMutedRef.current) {
+          sendYTCommand(ytWatchIframeRef.current, 'setVolume', [0]);
+          sendYTCommand(ytWatchIframeRef.current, 'mute');
+        } else {
+          sendYTCommand(ytWatchIframeRef.current, 'setVolume', [vol]);
+          sendYTCommand(ytWatchIframeRef.current, 'unMute');
+        }
+      }
+    },
+  });
+  useEffect(() => {
+    silenceOriginalRef.current = watchSilenceOriginal;
+  }, [watchSilenceOriginal]);
 
   // Suppress active YouTube video after 6 seconds of playback so it stays hidden for 14 days
   useEffect(() => {
@@ -1305,6 +1396,13 @@ export const YouTubeFullExperience: React.FC<YouTubeFullExperienceProps> = ({
                             { videoId: activeVideo.videoId, startSeconds: 0 },
                           ]);
                         }
+                        if (silenceOriginalRef.current || ytIsMutedRef.current) {
+                          sendYTCommand(ytWatchIframeRef.current, 'setVolume', [0]);
+                          sendYTCommand(ytWatchIframeRef.current, 'mute');
+                        } else if (duckVolumeRef.current < 100) {
+                          sendYTCommand(ytWatchIframeRef.current, 'setVolume', [duckVolumeRef.current]);
+                          sendYTCommand(ytWatchIframeRef.current, 'unMute');
+                        }
                       }}
                       title={activeVideo.title}
                       className="relative z-[2] w-full h-full border-0"
@@ -1320,6 +1418,12 @@ export const YouTubeFullExperience: React.FC<YouTubeFullExperienceProps> = ({
                     }
                     interactive={!ytIsPlaying}
                     onResume={() => sendYTCommand(ytWatchIframeRef.current, 'playVideo')}
+                  />
+
+                  <VideoDubbingSubtitleBar
+                    text={watchActiveSubtitle}
+                    language={watchVoiceLang}
+                    className="bottom-10 inset-x-3 z-20"
                   />
 
                   {/* Interactive Fullscreen Overlay Button */}
@@ -1485,6 +1589,45 @@ export const YouTubeFullExperience: React.FC<YouTubeFullExperienceProps> = ({
                       >
                         <ExternalLink className="w-4 h-4" />
                       </a>
+
+                      <div className="relative">
+                        <button
+                          type="button"
+                          onClick={() => setWatchMoreMenuOpen((o) => !o)}
+                          className="p-1.5 rounded-xl bg-white/5 hover:bg-white/10 text-slate-300 hover:text-white border border-white/10"
+                          aria-label="More video options"
+                          title="Language & options"
+                        >
+                          <MoreVertical className="w-4 h-4" />
+                        </button>
+                        {watchMoreMenuOpen && (
+                          <div className="absolute right-0 top-9 z-40 w-48 rounded-xl bg-[#161d31] border border-white/15 shadow-2xl py-1 text-xs text-slate-100">
+                            <VideoVoiceLanguageMenuItem
+                              dubKey={activeVideo.videoId}
+                              title={activeVideo.title}
+                              description={activeVideo.description}
+                              creatorName={activeVideo.creatorName}
+                              variant="dark"
+                              defaultExpanded
+                              onAfterSelect={(lang) => {
+                                if (lang !== 'original') {
+                                  if (ytIsMuted) setYtIsMuted(false);
+                                  if (ytWatchIframeRef.current) {
+                                    sendYTCommand(ytWatchIframeRef.current, 'setVolume', [0]);
+                                    sendYTCommand(ytWatchIframeRef.current, 'mute');
+                                  }
+                                } else if (ytWatchIframeRef.current) {
+                                  sendYTCommand(ytWatchIframeRef.current, 'setVolume', [100]);
+                                  if (!ytIsMutedRef.current) {
+                                    sendYTCommand(ytWatchIframeRef.current, 'unMute');
+                                  }
+                                }
+                              }}
+                              onDone={() => setWatchMoreMenuOpen(false)}
+                            />
+                          </div>
+                        )}
+                      </div>
                     </div>
                   </div>
 
@@ -1724,8 +1867,16 @@ export const YouTubeFullExperience: React.FC<YouTubeFullExperienceProps> = ({
                             {openCardMenuId === vid.id && (
                               <div
                                 onClick={(e) => e.stopPropagation()}
-                                className="absolute right-0 bottom-8 z-30 w-44 rounded-xl bg-[#161d31] border border-white/15 shadow-2xl py-1 text-xs text-slate-200"
+                                className="absolute right-0 bottom-8 z-30 w-48 rounded-xl bg-[#161d31] border border-white/15 shadow-2xl py-1 text-xs text-slate-200"
                               >
+                                <VideoVoiceLanguageMenuItem
+                                  dubKey={vid.videoId}
+                                  title={vid.title}
+                                  description={vid.description}
+                                  creatorName={vid.creatorName}
+                                  variant="dark"
+                                  onDone={() => setOpenCardMenuId(null)}
+                                />
                                 <button
                                   type="button"
                                   onClick={async () => {

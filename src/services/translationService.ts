@@ -182,7 +182,7 @@ function restoreFireTokens(translated: string, tokens: string[]): string {
   return result;
 }
 
-async function translateSingleDirect(maskedText: string, targetLang: string): Promise<string | null> {
+export async function translateSingleDirect(maskedText: string, targetLang: string): Promise<string | null> {
   try {
     const url = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=${encodeURIComponent(
       targetLang

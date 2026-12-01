@@ -1,0 +1,2597 @@
+import { useCallback, useEffect, useId, useRef, useState } from 'react';
+import { isAlreadyTargetScript, translateSingleDirect } from './translationService';
+
+export type VideoVoiceLanguage = 'bn' | 'hi' | 'original';
+export type DetectedVideoSourceLang = 'bn' | 'hi' | 'other';
+export type VideoVoiceGender = 'male' | 'female';
+export type VideoVoiceAgeGroup = 'child' | 'young' | 'adult' | 'elder';
+export type VideoVoiceTone = 'deep' | 'medium' | 'light';
+export type VideoVoiceEmotion =
+  | 'neutral'
+  | 'happy'
+  | 'laugh'
+  | 'sad'
+  | 'cry'
+  | 'excited'
+  | 'angry'
+  | 'whisper'
+  | 'sigh';
+
+export interface TranscriptSegment {
+  startSec: number;
+  endSec: number;
+  originalText: string;
+  translatedText: string;
+  gender?: VideoVoiceGender;
+  ageGroup?: VideoVoiceAgeGroup;
+  voiceTone?: VideoVoiceTone;
+  speakerId?: number;
+  emotion?: VideoVoiceEmotion;
+  breathBefore?: boolean;
+  wordsPerSec?: number;
+}
+
+export interface TranscriptPayload {
+  hasTimestampedCaptions: boolean;
+  sourceLang: string;
+  detectedSourceLang?: DetectedVideoSourceLang;
+  detectedGender?: VideoVoiceGender;
+  targetLang: 'bn' | 'hi';
+  segments: TranscriptSegment[];
+}
+
+interface LiveAcousticProfile {
+  gender: VideoVoiceGender;
+  ageGroup: VideoVoiceAgeGroup;
+  voiceTone: VideoVoiceTone;
+  speakerId: number;
+}
+
+const LANG_STORAGE_KEY = 'motherland_video_voice_lang_map_v1';
+const GENDER_STORAGE_KEY = 'motherland_video_voice_gender_map_v1';
+const LANGUAGE_CHANGE_EVENT = 'motherland:video-voice-lang';
+const SOURCE_LANG_CHANGE_EVENT = 'motherland:video-source-lang';
+const GENDER_CHANGE_EVENT = 'motherland:video-voice-gender';
+const MAX_STORED_PREFS = 250;
+
+// Runtime caches & registries
+const transcriptCache = new Map<string, TranscriptPayload>();
+const transcriptInflight = new Map<string, Promise<TranscriptPayload | null>>();
+const windowTranslateInflight = new Set<string>();
+const ttsBlobUrlCache = new Map<string, string>();
+const ttsDurationCache = new Map<string, number>();
+const ttsInflight = new Map<string, Promise<string | null>>();
+const ytAudioStreamCache = new Map<string, string | null>();
+const detectedSourceLangMap = new Map<string, DetectedVideoSourceLang>();
+const detectedGenderMap = new Map<string, VideoVoiceGender>();
+
+let cachedBrowserCorsHosts: { hosts: string[]; expiresAt: number } = {
+  hosts: [
+    'https://yt.chocolatemoo53.com',
+    'https://inv.nadeko.net',
+    'https://invidious.nerdvpn.de',
+    'https://inv.tux.pizza',
+  ],
+  expiresAt: 0,
+};
+
+// Global single-speaker audio coordinator (clean studio output — ZERO pumping compressor!)
+let activeOwnerId: string | null = null;
+let sharedAudioEl: HTMLAudioElement | null = null;
+let activeUtteranceToken = 0;
+
+function readStorageMap<T extends string>(key: string): Record<string, T> {
+  if (typeof window === 'undefined') return {};
+  try {
+    const raw = localStorage.getItem(key);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeStorageMap<T extends string>(key: string, map: Record<string, T>): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const keys = Object.keys(map);
+    if (keys.length > MAX_STORED_PREFS) {
+      const trimmed: Record<string, T> = {};
+      for (const k of keys.slice(keys.length - MAX_STORED_PREFS)) {
+        trimmed[k] = map[k];
+      }
+      localStorage.setItem(key, JSON.stringify(trimmed));
+      return;
+    }
+    localStorage.setItem(key, JSON.stringify(map));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+export function hasManualVideoVoiceGender(dubKey?: string | null): boolean {
+  const cleanKey = String(dubKey || '').trim();
+  if (!cleanKey) return false;
+  const manual = readStorageMap<VideoVoiceGender>(GENDER_STORAGE_KEY)[cleanKey];
+  return manual === 'male' || manual === 'female';
+}
+
+export function detectVideoSourceLanguageHint(opts: {
+  title?: string;
+  description?: string;
+  creatorName?: string;
+}): DetectedVideoSourceLang {
+  const combined = `${opts.title || ''} ${opts.description || ''} ${opts.creatorName || ''}`;
+  const bnChars = (combined.match(/[\u0980-\u09FF]/g) || []).length;
+  const hiChars = (combined.match(/[\u0900-\u097F]/g) || []).length;
+  if (bnChars >= 3 && bnChars >= hiChars) return 'bn';
+  if (hiChars >= 3 && hiChars > bnChars) return 'hi';
+
+  const titleOnly = String(opts.title || '');
+  if (/\b(bangla|bengali|natok|dhaka|kolkata|sylhet|tollywood|bangla vlog|bangla gaan|bangla news)\b/i.test(titleOnly)) {
+    return 'bn';
+  }
+  if (/\b(hindi|bollywood|bhojpuri|hindustani|hindi vlog|hindi song|hindi movie)\b/i.test(titleOnly)) {
+    return 'hi';
+  }
+  return 'other';
+}
+
+export function detectSpeakerGenderHint(opts: {
+  title?: string;
+  description?: string;
+  creatorName?: string;
+}): VideoVoiceGender {
+  const combined = `${opts.title || ''} ${opts.creatorName || ''} ${(opts.description || '').slice(0, 600)}`;
+  const lower = combined.toLowerCase();
+
+  let maleScore = 0;
+  let femaleScore = 0;
+
+  if (/\[(woman|female|girl|little girl)[^\]]*\]|\(woman|\bspeaker:\s*(woman|female)\b/i.test(lower)) femaleScore += 10;
+  if (/\[(man|male|boy|little boy)[^\]]*\]|\(man|\bspeaker:\s*(man|male)\b/i.test(lower)) maleScore += 10;
+
+  const hiFemMatches = (combined.match(/(?:रही\s*(?:हूँ|हूं|थी|है)|गई\s*(?:थी|हूँ|हूं)?|गयी\s*(?:थी|हूँ|हूं)?|बोली|करती\s*(?:हूँ|हूं|थी)|जाती\s*(?:हूँ|हूं|थी)|मेरे\s+पति|मेरी\s+बहन|लड़की\s+(?:हूँ|हूं))/g) || []).length;
+  const hiMaleMatches = (combined.match(/(?:रहा\s*(?:हूँ|हूं|था|है)|गया\s*(?:था|हूँ|हूं)?|बोला\s*(?:था)?|करता\s*(?:हूँ|हूं|था)|मेरी\s+बीवी|लड़का\s+(?:हूँ|हूं))/g) || []).length;
+  femaleScore += hiFemMatches * 3;
+  maleScore += hiMaleMatches * 3;
+
+  const femWordsRe = /\b(?:apu|didi|boudi|bhabhi|mrs|miss|sister|sis|mom|mummy|mommy|mother|actress|queen|girl|girls|girly|woman|women|lady|ladies|bride|bridal|makeup|skincare|lipstick|mehendi|mehndi|saree|lehenga|kurti|hijab|abaya|beauty|princess|diva|wifey|bestie|kitchen with|rasoi|ranna|rannaghor|grwm)\b/gi;
+  const maleWordsRe = /\b(?:bhai|dada|sir|mr|brother|father|dad|actor|king|boy|boys|man|men|gentleman|bro|dude|guy|guys|uncle|prince|prank|mrbeast|lamborghini|supercar|bodybuilder)\b/gi;
+  const bnFemRe = /(?<![\u0980-\u09FF])(?:আপু|দিদি|মেয়ে|মেয়ে|বোন|মা|ম্যাডাম|অভিনেত্রী|বউ|ভাবী|বৌদি|স্বামী|বর|শাড়ি|শাড়ি|সাজ|সাজগোজ|রান্নাঘর|লিপস্টিক|মেহেন্দি)(?![\u0980-\u09FF])/g;
+  const bnMaleRe = /(?<![\u0980-\u09FF])(?:ভাই|দাদা|স্যার|ছেলে|অভিনেতা|মামা|চাচা|বউকে|স্ত্রী)(?![\u0980-\u09FF])/g;
+
+  femaleScore += (lower.match(femWordsRe) || []).length * 2.2;
+  maleScore += (lower.match(maleWordsRe) || []).length * 2;
+  femaleScore += (combined.match(bnFemRe) || []).length * 2.4;
+  maleScore += (combined.match(bnMaleRe) || []).length * 2;
+
+  const femNames = /\b(nusrat|tanjin|mehazabien|tasnim|sadia|ayesha|fatema|faria|sabina|mithila|porimoni|bidya|puja|pooja|srabanti|subhashree|mimi|koel|alia|deepika|priyanka|katrina|kareena|anushka|shraddha|ananya|sara|janhvi|kriti|shreya|neha|sunidhi|riya|priya|nisha|tanvi|aditi|radhika|sneha|divya|anjali|megha|kiran|swati|pallavi|rashmi|aishwarya|jannat|tisha|moushumi|purnima|keya|sumaiya|mahira|hania|iqra|zara|nadia|farhana|samira|sharmin|nasrin|tania|sonia|kiara|palak|shilpa|madhuri|kajol|rani|vidya|kangana|taapsee|rashmika|samantha|tamanna|mouni|shehnaaz|taylor|selena|ariana|billie|emma|sophia|olivia|sarah|jessica|emily|rachel|maria|lisa|jennie|jisoo|sabrina|dua|zendaya|jennifer|charlotte|amelia|isabella|mia|harper|evelyn|abigail|ella|chloe|grace|lily|hannah|natalie|zoey|ava|bella|maya|naomi|elena|claire|lucy|anna|alice|julia|kate|laura|megan|ashley|nicole|kylie|kendall|hailey|gigi|adele|shakira|rihanna|beyonce|katy|diana|nastya)\b/i;
+  const maleNames = /\b(sakib|shakib|tamim|arafat|rafi|tanvir|farhan|tahsan|afran|nisho|mosharraf|chancal|salman|shahrukh|amir|aamir|hrithik|ranbir|ranveer|akshay|ajay|virat|rohit|dhoni|arijit|atif|sonu|jubin|dhruv|carryminati|ashish|bhuvan|harsh|mrbeast|pewdiepie|markiplier|linus|mkbhd|john|david|alex|michael|james|robert|daniel|chris|whistlindiesel|rahul|aman|arjun|varun|kartik|vicky|sidharth|ayushmann|rajkummar|pankaj|nawaz|manoj|kapil|elvish|fukra|triggered|techno|vlad|niki)\b/i;
+
+  if (femNames.test(lower)) femaleScore += 5;
+  if (maleNames.test(lower)) maleScore += 5;
+
+  if (femaleScore === maleScore && /\b(cricket|football|gaming|esports|coding|programming|robotics|tech review|gym|workout|durability|car|tactics|podcast)\b/i.test(lower)) {
+    maleScore += 1;
+  }
+
+  return femaleScore > maleScore ? 'female' : 'male';
+}
+
+export function getVideoDetectedSourceLang(
+  dubKey?: string | null,
+  hint?: { title?: string; description?: string; creatorName?: string }
+): DetectedVideoSourceLang {
+  const cleanKey = String(dubKey || '').trim();
+  if (cleanKey && detectedSourceLangMap.has(cleanKey)) {
+    return detectedSourceLangMap.get(cleanKey)!;
+  }
+  if (hint) {
+    return detectVideoSourceLanguageHint(hint);
+  }
+  return 'other';
+}
+
+export function setVideoDetectedSourceLang(
+  dubKey: string,
+  lang: DetectedVideoSourceLang
+): void {
+  const cleanKey = String(dubKey || '').trim();
+  if (!cleanKey) return;
+  if (detectedSourceLangMap.get(cleanKey) === lang) return;
+  detectedSourceLangMap.set(cleanKey, lang);
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(
+      new CustomEvent(SOURCE_LANG_CHANGE_EVENT, { detail: { dubKey: cleanKey, lang } })
+    );
+  }
+}
+
+export function useVideoDetectedSourceLang(
+  dubKey?: string | null,
+  hint?: { title?: string; description?: string; creatorName?: string }
+): DetectedVideoSourceLang {
+  const cleanKey = String(dubKey || '').trim();
+  const [sourceLang, setSourceLang] = useState<DetectedVideoSourceLang>(() =>
+    getVideoDetectedSourceLang(cleanKey, hint)
+  );
+
+  useEffect(() => {
+    setSourceLang(getVideoDetectedSourceLang(cleanKey, hint));
+  }, [cleanKey, hint?.title, hint?.description, hint?.creatorName]);
+
+  useEffect(() => {
+    if (!cleanKey) return;
+    const onEvt = (evt: Event) => {
+      const detail = (evt as CustomEvent<{ dubKey: string; lang: DetectedVideoSourceLang }>).detail;
+      if (detail?.dubKey === cleanKey) {
+        setSourceLang(detail.lang);
+      }
+    };
+    window.addEventListener(SOURCE_LANG_CHANGE_EVENT, onEvt);
+    return () => window.removeEventListener(SOURCE_LANG_CHANGE_EVENT, onEvt);
+  }, [cleanKey]);
+
+  return sourceLang;
+}
+
+export function getAllowedVoiceLanguagesForSource(
+  sourceLang: DetectedVideoSourceLang
+): VideoVoiceLanguage[] {
+  if (sourceLang === 'bn') return ['hi', 'original'];
+  if (sourceLang === 'hi') return ['bn', 'original'];
+  return ['bn', 'hi', 'original'];
+}
+
+export function resolveVoiceLanguageForSource(
+  desired: VideoVoiceLanguage | undefined,
+  sourceLang: DetectedVideoSourceLang
+): VideoVoiceLanguage {
+  if (sourceLang === 'bn') {
+    return desired === 'hi' ? 'hi' : 'original';
+  }
+  if (sourceLang === 'hi') {
+    return desired === 'original' ? 'original' : 'bn';
+  }
+  if (desired === 'hi' || desired === 'original' || desired === 'bn') {
+    return desired;
+  }
+  return 'bn';
+}
+
+export function getVideoVoiceLanguage(
+  dubKey?: string | null,
+  sourceLang: DetectedVideoSourceLang = 'other'
+): VideoVoiceLanguage {
+  const cleanKey = String(dubKey || '').trim();
+  if (!cleanKey) return resolveVoiceLanguageForSource(undefined, sourceLang);
+  const map = readStorageMap<VideoVoiceLanguage>(LANG_STORAGE_KEY);
+  return resolveVoiceLanguageForSource(map[cleanKey], sourceLang);
+}
+
+export function setVideoVoiceLanguage(dubKey: string, lang: VideoVoiceLanguage): void {
+  const cleanKey = String(dubKey || '').trim();
+  if (!cleanKey) return;
+  const map = readStorageMap<VideoVoiceLanguage>(LANG_STORAGE_KEY);
+  map[cleanKey] = lang;
+  writeStorageMap(LANG_STORAGE_KEY, map);
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(
+      new CustomEvent(LANGUAGE_CHANGE_EVENT, { detail: { dubKey: cleanKey, lang } })
+    );
+  }
+}
+
+export function useVideoVoiceLanguage(
+  dubKey?: string | null,
+  sourceLang: DetectedVideoSourceLang = 'other'
+): [VideoVoiceLanguage, (lang: VideoVoiceLanguage) => void] {
+  const cleanKey = String(dubKey || '').trim();
+  const [language, setLangState] = useState<VideoVoiceLanguage>(() =>
+    getVideoVoiceLanguage(cleanKey, sourceLang)
+  );
+
+  useEffect(() => {
+    setLangState(getVideoVoiceLanguage(cleanKey, sourceLang));
+  }, [cleanKey, sourceLang]);
+
+  useEffect(() => {
+    if (!cleanKey) return;
+    const onCustom = (evt: Event) => {
+      const detail = (evt as CustomEvent<{ dubKey: string; lang: VideoVoiceLanguage }>).detail;
+      if (detail?.dubKey === cleanKey) {
+        setLangState(resolveVoiceLanguageForSource(detail.lang, sourceLang));
+      }
+    };
+    const onStorage = (evt: StorageEvent) => {
+      if (evt.key === LANG_STORAGE_KEY) {
+        setLangState(getVideoVoiceLanguage(cleanKey, sourceLang));
+      }
+    };
+    window.addEventListener(LANGUAGE_CHANGE_EVENT, onCustom);
+    window.addEventListener('storage', onStorage);
+    return () => {
+      window.removeEventListener(LANGUAGE_CHANGE_EVENT, onCustom);
+      window.removeEventListener('storage', onStorage);
+    };
+  }, [cleanKey, sourceLang]);
+
+  const updateLanguage = useCallback(
+    (nextLang: VideoVoiceLanguage) => {
+      const resolved = resolveVoiceLanguageForSource(nextLang, sourceLang);
+      setLangState(resolved);
+      if (cleanKey) {
+        setVideoVoiceLanguage(cleanKey, resolved);
+      }
+    },
+    [cleanKey, sourceLang]
+  );
+
+  return [language, updateLanguage];
+}
+
+export function getVideoVoiceGender(
+  dubKey?: string | null,
+  hint?: { title?: string; description?: string; creatorName?: string }
+): VideoVoiceGender {
+  const cleanKey = String(dubKey || '').trim();
+  if (cleanKey) {
+    const manual = readStorageMap<VideoVoiceGender>(GENDER_STORAGE_KEY)[cleanKey];
+    if (manual === 'male' || manual === 'female') return manual;
+    if (detectedGenderMap.has(cleanKey)) return detectedGenderMap.get(cleanKey)!;
+  }
+  return hint ? detectSpeakerGenderHint(hint) : 'male';
+}
+
+export function setVideoVoiceGender(dubKey: string, gender: VideoVoiceGender): void {
+  const cleanKey = String(dubKey || '').trim();
+  if (!cleanKey) return;
+  const map = readStorageMap<VideoVoiceGender>(GENDER_STORAGE_KEY);
+  map[cleanKey] = gender;
+  writeStorageMap(GENDER_STORAGE_KEY, map);
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(
+      new CustomEvent(GENDER_CHANGE_EVENT, { detail: { dubKey: cleanKey, gender } })
+    );
+  }
+}
+
+export function setDetectedVideoVoiceGender(dubKey: string, gender: VideoVoiceGender): void {
+  const cleanKey = String(dubKey || '').trim();
+  if (!cleanKey) return;
+  detectedGenderMap.set(cleanKey, gender);
+  const manual = readStorageMap<VideoVoiceGender>(GENDER_STORAGE_KEY)[cleanKey];
+  if (!manual && typeof window !== 'undefined') {
+    window.dispatchEvent(
+      new CustomEvent(GENDER_CHANGE_EVENT, { detail: { dubKey: cleanKey, gender } })
+    );
+  }
+}
+
+export function useVideoVoiceGender(
+  dubKey?: string | null,
+  hint?: { title?: string; description?: string; creatorName?: string }
+): [VideoVoiceGender, (g: VideoVoiceGender) => void] {
+  const cleanKey = String(dubKey || '').trim();
+  const [gender, setGenderState] = useState<VideoVoiceGender>(() =>
+    getVideoVoiceGender(cleanKey, hint)
+  );
+
+  useEffect(() => {
+    setGenderState(getVideoVoiceGender(cleanKey, hint));
+  }, [cleanKey, hint?.title, hint?.description, hint?.creatorName]);
+
+  useEffect(() => {
+    if (!cleanKey) return;
+    const onEvt = (evt: Event) => {
+      const detail = (evt as CustomEvent<{ dubKey: string; gender: VideoVoiceGender }>).detail;
+      if (detail?.dubKey === cleanKey) {
+        setGenderState(getVideoVoiceGender(cleanKey, hint));
+      }
+    };
+    const onStorage = (evt: StorageEvent) => {
+      if (evt.key === GENDER_STORAGE_KEY) {
+        setGenderState(getVideoVoiceGender(cleanKey, hint));
+      }
+    };
+    window.addEventListener(GENDER_CHANGE_EVENT, onEvt);
+    window.addEventListener('storage', onStorage);
+    return () => {
+      window.removeEventListener(GENDER_CHANGE_EVENT, onEvt);
+      window.removeEventListener('storage', onStorage);
+    };
+  }, [cleanKey, hint?.title, hint?.description, hint?.creatorName]);
+
+  const updateGender = useCallback(
+    (next: VideoVoiceGender) => {
+      setGenderState(next);
+      if (cleanKey) setVideoVoiceGender(cleanKey, next);
+    },
+    [cleanKey]
+  );
+
+  return [gender, updateGender];
+}
+
+export function getVideoVoiceLabel(lang: VideoVoiceLanguage): string {
+  if (lang === 'hi') return 'हिन्दी';
+  if (lang === 'original') return 'Original';
+  return 'বাংলা';
+}
+
+// ==========================================
+// WEB AUDIO API STUDIO MULTI-BAND MID-SIDE VOCAL CANCELER + 100% CONSTANT BGM PRESERVER
+// Works on BOTH Native <video> AND CORS-separated YouTube <audio> tracks!
+// ==========================================
+interface NativeVocalCancelerGraph {
+  ctx: AudioContext;
+  source: MediaElementAudioSourceNode;
+  bypassGain: GainNode;
+  remixGain: GainNode;
+  sideSum: GainNode;
+  sideOut: GainNode;
+  centerSpeechGain: GainNode;
+  bassGain: GainNode;
+  airGain: GainNode;
+  sideAnalyser: AnalyserNode;
+  monoAnalyser: AnalyserNode;
+  preAnalyser: AnalyserNode;
+  timeBuf: Float32Array<ArrayBuffer>;
+  sideBuf: Float32Array<ArrayBuffer>;
+  monoBuf: Float32Array<ArrayBuffer>;
+  profileHistory: Array<Omit<LiveAcousticProfile, 'speakerId'>>;
+  recentF0s: number[];
+  f0Clusters: number[];
+  lastProfile?: LiveAcousticProfile;
+  lastRawF0: number;
+  lastF0SwitchMs: number;
+  liveSpeakerId: number;
+  isMonoTrack: boolean;
+  isSpeaking: boolean;
+  vocalRemovalActive: boolean;
+}
+
+const nativeVocalCancelerMap = new WeakMap<HTMLMediaElement, NativeVocalCancelerGraph>();
+
+export function canUseNativeVocalCanceler(mediaEl?: HTMLMediaElement | null): boolean {
+  if (typeof window === 'undefined' || !mediaEl) return false;
+  const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+  if (!AudioCtx) return false;
+  const src = String(mediaEl.currentSrc || mediaEl.getAttribute('src') || mediaEl.src || '').trim();
+  if (!src) return false;
+  if (src.startsWith('blob:') || src.startsWith('data:') || src.startsWith('/')) return true;
+  try {
+    const parsed = new URL(src, window.location.href);
+    if (parsed.origin === window.location.origin) return true;
+    const crossOrigin = mediaEl.getAttribute('crossorigin');
+    return Boolean(crossOrigin === 'anonymous' || crossOrigin === 'use-credentials');
+  } catch {
+    return false;
+  }
+}
+
+function getOrAttachNativeVocalCanceler(mediaEl: HTMLMediaElement): NativeVocalCancelerGraph | null {
+  const existing = nativeVocalCancelerMap.get(mediaEl);
+  if (existing) return existing;
+  if (!canUseNativeVocalCanceler(mediaEl)) return null;
+
+  try {
+    const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtx) return null;
+    const ctx = new AudioCtx();
+    const source = ctx.createMediaElementSource(mediaEl);
+
+    const preAnalyser = ctx.createAnalyser();
+    preAnalyser.fftSize = 2048;
+    source.connect(preAnalyser);
+
+    const bypassGain = ctx.createGain();
+    bypassGain.gain.value = 1;
+    source.connect(bypassGain);
+    bypassGain.connect(ctx.destination);
+
+    // Mode 2: Studio Mid-Side Spectral Vocal Canceler (cancels center spoken words, keeps BGM & SFX alive!)
+    const remixGain = ctx.createGain();
+    remixGain.gain.value = 0;
+    remixGain.connect(ctx.destination);
+
+    const splitter = ctx.createChannelSplitter(2);
+    source.connect(splitter);
+
+    // 2A: Stereo side signal (L - R) -> boosted gently during dubbing to keep music, lyrics, memes, and SFX crisp
+    const sideSum = ctx.createGain();
+    const leftPos = ctx.createGain();
+    const rightNeg = ctx.createGain();
+    leftPos.gain.value = 1;
+    rightNeg.gain.value = -1;
+    splitter.connect(leftPos, 0);
+    splitter.connect(rightNeg, 1);
+    leftPos.connect(sideSum);
+    rightNeg.connect(sideSum);
+
+    const sideHP = ctx.createBiquadFilter();
+    sideHP.type = 'highpass';
+    sideHP.frequency.value = 95;
+    sideSum.connect(sideHP);
+
+    const sideOut = ctx.createGain();
+    sideOut.gain.value = 1.25;
+    sideHP.connect(sideOut);
+    sideOut.connect(remixGain);
+
+    const sideAnalyser = ctx.createAnalyser();
+    sideAnalyser.fftSize = 512;
+    sideSum.connect(sideAnalyser);
+
+    // 2B: Center Sum (0.5 * L + 0.5 * R):
+    // Preserve warm Sub-Bass (<210Hz) and bright Air (>4400Hz) continuously,
+    // while surgically notching vocal formants (330Hz, 780Hz, 1480Hz, 2550Hz) at 0.22/0.16
+    // so instruments/SFX never drop to dead silence while original spoken words are erased!
+    const monoSum = ctx.createGain();
+    monoSum.gain.value = 0.5;
+    splitter.connect(monoSum, 0);
+    splitter.connect(monoSum, 1);
+
+    const bassLP = ctx.createBiquadFilter();
+    bassLP.type = 'lowpass';
+    bassLP.frequency.value = 210;
+    bassLP.Q.value = 0.75;
+    const bassGain = ctx.createGain();
+    bassGain.gain.value = 1.05;
+    monoSum.connect(bassLP);
+    bassLP.connect(bassGain);
+    bassGain.connect(remixGain);
+
+    const airHP = ctx.createBiquadFilter();
+    airHP.type = 'highpass';
+    airHP.frequency.value = 4400;
+    airHP.Q.value = 0.7;
+    const airGain = ctx.createGain();
+    airGain.gain.value = 1.0;
+    monoSum.connect(airHP);
+    airHP.connect(airGain);
+    airGain.connect(remixGain);
+
+    const notchFreqs = [330, 780, 1480, 2550];
+    let prevNode: AudioNode = monoSum;
+    for (const freq of notchFreqs) {
+      const notch = ctx.createBiquadFilter();
+      notch.type = 'peaking';
+      notch.frequency.value = freq;
+      notch.Q.value = 1.5;
+      notch.gain.value = -26;
+      prevNode.connect(notch);
+      prevNode = notch;
+    }
+
+    const centerSpeechGain = ctx.createGain();
+    centerSpeechGain.gain.value = 1.0;
+    prevNode.connect(centerSpeechGain);
+    centerSpeechGain.connect(remixGain);
+
+    const monoAnalyser = ctx.createAnalyser();
+    monoAnalyser.fftSize = 512;
+    monoSum.connect(monoAnalyser);
+
+    const graph: NativeVocalCancelerGraph = {
+      ctx,
+      source,
+      bypassGain,
+      remixGain,
+      sideSum,
+      sideOut,
+      centerSpeechGain,
+      bassGain,
+      airGain,
+      sideAnalyser,
+      monoAnalyser,
+      preAnalyser,
+      timeBuf: new Float32Array(new ArrayBuffer(preAnalyser.fftSize * 4)),
+      sideBuf: new Float32Array(new ArrayBuffer(sideAnalyser.fftSize * 4)),
+      monoBuf: new Float32Array(new ArrayBuffer(monoAnalyser.fftSize * 4)),
+      profileHistory: [],
+      recentF0s: [],
+      f0Clusters: [],
+      lastRawF0: 0,
+      lastF0SwitchMs: 0,
+      liveSpeakerId: 0,
+      isMonoTrack: false,
+      isSpeaking: false,
+      vocalRemovalActive: false,
+    };
+
+    nativeVocalCancelerMap.set(mediaEl, graph);
+    return graph;
+  } catch {
+    return null;
+  }
+}
+
+function updateNativeMixLevels(graph: NativeVocalCancelerGraph): void {
+  const now = graph.ctx.currentTime;
+  // Keep gentle non-vocal ambient bed (with 4 deep speech-formant notches) so music/memes stay present!
+  const speechCenterLevel = graph.isMonoTrack ? 0.16 : 0.20;
+  const targetCenter = graph.isSpeaking ? speechCenterLevel : 1.0;
+  const targetSide = graph.isSpeaking ? 1.38 : 1.15;
+  graph.centerSpeechGain.gain.setTargetAtTime(targetCenter, now, 0.035);
+  graph.sideOut.gain.setTargetAtTime(targetSide, now, 0.04);
+}
+
+function setNativeVocalSpeaking(mediaEl: HTMLMediaElement | null | undefined, speaking: boolean): void {
+  if (!mediaEl) return;
+  const graph = nativeVocalCancelerMap.get(mediaEl);
+  if (!graph || !graph.vocalRemovalActive) return;
+  if (graph.isSpeaking === speaking) return;
+  graph.isSpeaking = speaking;
+  updateNativeMixLevels(graph);
+}
+
+function setNativeVocalCancelerMode(
+  mediaEl: HTMLMediaElement | null | undefined,
+  enableVocalRemoval: boolean,
+  isUserMuted: boolean
+): boolean {
+  if (!mediaEl) return false;
+  const graph = getOrAttachNativeVocalCanceler(mediaEl);
+  if (!graph) return false;
+
+  graph.vocalRemovalActive = enableVocalRemoval;
+  if (!enableVocalRemoval) graph.isSpeaking = false;
+  if (graph.ctx.state === 'suspended' && !isUserMuted) {
+    void graph.ctx.resume().catch(() => {});
+  }
+  const now = graph.ctx.currentTime;
+  const targetBypass = isUserMuted || enableVocalRemoval ? 0 : 1;
+  const targetRemix = isUserMuted || !enableVocalRemoval ? 0 : 1.0;
+  graph.bypassGain.gain.setTargetAtTime(targetBypass, now, 0.03);
+  graph.remixGain.gain.setTargetAtTime(targetRemix, now, 0.03);
+  updateNativeMixLevels(graph);
+  return true;
+}
+
+function sampleNativeAcousticState(mediaEl: HTMLMediaElement | null | undefined): LiveAcousticProfile | null {
+  if (!mediaEl) return null;
+  const graph = nativeVocalCancelerMap.get(mediaEl);
+  if (!graph || graph.ctx.state !== 'running') return null;
+
+  graph.sideAnalyser.getFloatTimeDomainData(graph.sideBuf);
+  graph.monoAnalyser.getFloatTimeDomainData(graph.monoBuf);
+  let sideSq = 0;
+  let monoSq = 0;
+  for (let i = 0; i < graph.sideBuf.length; i++) {
+    sideSq += graph.sideBuf[i] * graph.sideBuf[i];
+    monoSq += graph.monoBuf[i] * graph.monoBuf[i];
+  }
+  const sideRms = Math.sqrt(sideSq / graph.sideBuf.length);
+  const monoRms = Math.sqrt(monoSq / graph.monoBuf.length);
+  const isMonoNow = graph.vocalRemovalActive && monoRms > 0.015 && sideRms < 0.004;
+  if (isMonoNow !== graph.isMonoTrack) {
+    graph.isMonoTrack = isMonoNow;
+    updateNativeMixLevels(graph);
+  }
+
+  graph.preAnalyser.getFloatTimeDomainData(graph.timeBuf);
+  const buf = graph.timeBuf;
+  const n = buf.length;
+  let rms = 0;
+  for (let i = 0; i < n; i++) rms += buf[i] * buf[i];
+  rms = Math.sqrt(rms / n);
+  if (rms < 0.015) return graph.lastProfile || null;
+
+  const sampleRate = graph.ctx.sampleRate || 48000;
+  const minLag = Math.floor(sampleRate / 390);
+  const maxLag = Math.min(Math.floor(sampleRate / 72), Math.floor(n / 2));
+
+  let bestLag = -1;
+  let bestCorr = 0;
+  for (let lag = minLag; lag <= maxLag; lag++) {
+    let cross = 0;
+    let normA = 0;
+    let normB = 0;
+    const limit = n - lag;
+    for (let i = 0; i < limit; i += 2) {
+      const a = buf[i];
+      const b = buf[i + lag];
+      cross += a * b;
+      normA += a * a;
+      normB += b * b;
+    }
+    const denom = Math.sqrt(normA * normB);
+    if (denom > 1e-6) {
+      const corr = cross / denom;
+      if (corr > bestCorr) {
+        bestCorr = corr;
+        bestLag = lag;
+      }
+    }
+  }
+
+  if (bestLag > 0 && bestCorr >= 0.48) {
+    const rawF0 = sampleRate / bestLag;
+    graph.recentF0s.push(rawF0);
+    if (graph.recentF0s.length > 3) graph.recentF0s.shift();
+    const sorted = [...graph.recentF0s].sort((a, b) => a - b);
+    const f0 = sorted[Math.floor(sorted.length / 2)] || rawF0;
+
+    // Match or allocate persistent F0 speaker cluster (Person A stays ID 0, Person B stays ID 1, Person C stays ID 2)
+    let matchedIdx = -1;
+    let closestDist = 999;
+    for (let c = 0; c < graph.f0Clusters.length; c++) {
+      const d = Math.abs(f0 - graph.f0Clusters[c]);
+      if (d < 28 && d < closestDist) {
+        closestDist = d;
+        matchedIdx = c;
+      }
+    }
+    const nowMs = performance.now();
+    if (matchedIdx !== -1) {
+      graph.f0Clusters[matchedIdx] = graph.f0Clusters[matchedIdx] * 0.78 + f0 * 0.22;
+      if (matchedIdx !== graph.liveSpeakerId && nowMs - graph.lastF0SwitchMs >= 160) {
+        graph.liveSpeakerId = matchedIdx;
+        graph.lastF0SwitchMs = nowMs;
+      }
+    } else if (graph.f0Clusters.length < 4 && (graph.f0Clusters.length === 0 || nowMs - graph.lastF0SwitchMs >= 200)) {
+      graph.f0Clusters.push(f0);
+      graph.liveSpeakerId = graph.f0Clusters.length - 1;
+      graph.lastF0SwitchMs = nowMs;
+    }
+    graph.lastRawF0 = f0;
+
+    let sample: Omit<LiveAcousticProfile, 'speakerId'>;
+    if (f0 >= 265) {
+      sample = { gender: 'female', ageGroup: 'child', voiceTone: 'light' };
+    } else if (f0 >= 168) {
+      sample = {
+        gender: 'female',
+        ageGroup: 'adult',
+        voiceTone: f0 > 198 ? 'light' : 'medium',
+      };
+    } else if (f0 >= 115) {
+      sample = {
+        gender: 'male',
+        ageGroup: 'adult',
+        voiceTone: f0 > 142 ? 'light' : 'medium',
+      };
+    } else {
+      sample = { gender: 'male', ageGroup: 'adult', voiceTone: 'deep' };
+    }
+
+    graph.profileHistory.push(sample);
+    if (graph.profileHistory.length > 4) graph.profileHistory.shift();
+
+    if (bestCorr >= 0.56 || graph.profileHistory.length >= 2) {
+      const femVotes = graph.profileHistory.filter((p) => p.gender === 'female').length;
+      const childVotes = graph.profileHistory.filter((p) => p.ageGroup === 'child').length;
+      const deepVotes = graph.profileHistory.filter((p) => p.voiceTone === 'deep').length;
+      const lightVotes = graph.profileHistory.filter((p) => p.voiceTone === 'light').length;
+
+      graph.lastProfile = {
+        gender: femVotes >= graph.profileHistory.length / 2 ? 'female' : 'male',
+        ageGroup: childVotes >= 2 && f0 >= 262 ? 'child' : 'adult',
+        voiceTone: deepVotes >= 2 ? 'deep' : lightVotes >= 2 ? 'light' : 'medium',
+        speakerId: graph.liveSpeakerId,
+      };
+    }
+  }
+
+  return graph.lastProfile || null;
+}
+
+// ==========================================
+// PURE SILKY NEURAL AUDIO PLAYBACK & EMOTION/BREATH ENGINE
+// ==========================================
+function getOrCreateSharedAudio(): HTMLAudioElement | null {
+  if (typeof window === 'undefined') return null;
+  if (!sharedAudioEl) {
+    sharedAudioEl = new Audio();
+    sharedAudioEl.preload = 'auto';
+  }
+  return sharedAudioEl;
+}
+
+function stopAllDubbingPlayback(): void {
+  activeUtteranceToken += 1;
+  if (sharedAudioEl) {
+    try {
+      sharedAudioEl.pause();
+      sharedAudioEl.currentTime = 0;
+      sharedAudioEl.onended = null;
+      sharedAudioEl.onerror = null;
+    } catch {
+      // ignore
+    }
+  }
+  if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+    try {
+      window.speechSynthesis.cancel();
+    } catch {
+      // ignore
+    }
+  }
+}
+
+export function stopDubbingForOwner(ownerId: string): void {
+  if (activeOwnerId === ownerId) {
+    activeOwnerId = null;
+    stopAllDubbingPlayback();
+  }
+}
+
+function cacheTtsBlobUrl(cacheKey: string, url: string): void {
+  if (ttsBlobUrlCache.size >= 300) {
+    const firstKey = ttsBlobUrlCache.keys().next().value;
+    if (firstKey) {
+      const oldUrl = ttsBlobUrlCache.get(firstKey);
+      ttsBlobUrlCache.delete(firstKey);
+      ttsDurationCache.delete(firstKey);
+      if (oldUrl) {
+        try {
+          URL.revokeObjectURL(oldUrl);
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+  ttsBlobUrlCache.set(cacheKey, url);
+}
+
+function measureBlobDuration(blobUrl: string, cacheKey: string): Promise<number | null> {
+  const existing = ttsDurationCache.get(cacheKey);
+  if (typeof existing === 'number' && existing > 0) return Promise.resolve(existing);
+
+  return new Promise((resolve) => {
+    if (typeof window === 'undefined') {
+      resolve(null);
+      return;
+    }
+    const probe = new Audio();
+    probe.preload = 'metadata';
+    const done = (dur: number | null) => {
+      probe.onloadedmetadata = null;
+      probe.onerror = null;
+      probe.src = '';
+      if (dur && Number.isFinite(dur) && dur > 0.1) {
+        ttsDurationCache.set(cacheKey, dur);
+        resolve(dur);
+      } else {
+        resolve(null);
+      }
+    };
+    probe.onloadedmetadata = () => done(probe.duration);
+    probe.onerror = () => done(null);
+    probe.src = blobUrl;
+    window.setTimeout(() => done(null), 900);
+  });
+}
+
+async function prefetchTtsAudioUrl(
+  text: string,
+  lang: 'bn' | 'hi',
+  gender: VideoVoiceGender,
+  ageGroup: VideoVoiceAgeGroup = 'adult',
+  voiceTone: VideoVoiceTone = 'medium',
+  speakerId = 0,
+  emotion: VideoVoiceEmotion = 'neutral',
+  breathBefore = false,
+  ratePctHint = 0
+): Promise<{ url: string; durationSec: number | null } | null> {
+  const cleanText = String(text || '').replace(/\s+/g, ' ').trim().slice(0, 220);
+  if (!cleanText) return null;
+  const spSlot = Math.max(0, Math.min(99, speakerId)) % 8;
+  const cleanRate = Math.max(-14, Math.min(20, Math.round(ratePctHint)));
+  const cacheKey = `v6:${lang}:${gender}:${ageGroup}:${voiceTone}:${emotion}:${breathBefore ? 1 : 0}:${cleanRate}:${spSlot}:${cleanText}`;
+  const cached = ttsBlobUrlCache.get(cacheKey);
+  if (cached) {
+    const dur = ttsDurationCache.get(cacheKey) ?? (await measureBlobDuration(cached, cacheKey));
+    return { url: cached, durationSec: dur };
+  }
+
+  let task = ttsInflight.get(cacheKey);
+  if (!task) {
+    task = (async () => {
+      const url = `/api/tts?lang=${encodeURIComponent(lang)}&gender=${encodeURIComponent(gender)}&age=${encodeURIComponent(ageGroup)}&tone=${encodeURIComponent(voiceTone)}&emotion=${encodeURIComponent(emotion)}&breath=${breathBefore ? '1' : '0'}&ratePct=${encodeURIComponent(String(cleanRate))}&speakerId=${encodeURIComponent(String(speakerId))}&q=${encodeURIComponent(cleanText)}`;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          const res = await fetch(url, { signal: AbortSignal.timeout(7000) });
+          if (res.ok) {
+            const blob = await res.blob();
+            if (blob && blob.size >= 128) {
+              const objUrl = URL.createObjectURL(blob);
+              cacheTtsBlobUrl(cacheKey, objUrl);
+              void measureBlobDuration(objUrl, cacheKey);
+              return objUrl;
+            }
+          }
+        } catch {
+          // retry once
+        }
+        if (attempt === 0) {
+          await new Promise((r) => window.setTimeout(r, 380));
+        }
+      }
+      return null;
+    })().finally(() => {
+      ttsInflight.delete(cacheKey);
+    });
+    ttsInflight.set(cacheKey, task);
+  }
+
+  const resolvedUrl = await task;
+  if (!resolvedUrl) return null;
+  const dur = ttsDurationCache.get(cacheKey) ?? (await measureBlobDuration(resolvedUrl, cacheKey));
+  return { url: resolvedUrl, durationSec: dur };
+}
+
+function speakViaWebSpeech(
+  text: string,
+  lang: 'bn' | 'hi',
+  gender: VideoVoiceGender,
+  ageGroup: VideoVoiceAgeGroup,
+  voiceTone: VideoVoiceTone,
+  rate: number,
+  token: number,
+  onDone: () => void
+): boolean {
+  if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
+    onDone();
+    return false;
+  }
+  try {
+    const utter = new SpeechSynthesisUtterance(text);
+    const voices = window.speechSynthesis.getVoices();
+    const targetPrefix = lang === 'hi' ? 'hi' : 'bn';
+    const langVoices = voices.filter((v) => v.lang.toLowerCase().startsWith(targetPrefix));
+    const genderRegex =
+      gender === 'male'
+        ? /\b(male|man|pradeep|bashkar|madhur|hemant|rishi|david|guy)\b/i
+        : /\b(female|woman|nabanita|tanishaa|swara|kalpana|lekha|heera)\b/i;
+
+    const pickedVoice =
+      langVoices.find((v) => genderRegex.test(v.name)) ||
+      langVoices.find((v) => v.lang.toLowerCase().startsWith(`${targetPrefix}-bd`)) ||
+      langVoices[0];
+
+    if (pickedVoice) {
+      utter.voice = pickedVoice;
+    }
+    utter.lang = lang === 'hi' ? 'hi-IN' : 'bn-BD';
+    let pitch = gender === 'male' ? 0.86 : 1.06;
+    if (ageGroup === 'child') pitch = 1.32;
+    else if (voiceTone === 'deep') pitch = gender === 'male' ? 0.74 : 0.96;
+    else if (voiceTone === 'light') pitch = gender === 'male' ? 0.96 : 1.15;
+    utter.pitch = pitch;
+    utter.rate = Math.min(1.16, Math.max(0.94, rate));
+    utter.onend = () => {
+      if (activeUtteranceToken === token) onDone();
+    };
+    utter.onerror = () => {
+      if (activeUtteranceToken === token) onDone();
+    };
+    window.speechSynthesis.cancel();
+    window.speechSynthesis.speak(utter);
+    return true;
+  } catch {
+    onDone();
+    return false;
+  }
+}
+
+function computeSegmentTiming(
+  seg: { startSec: number; endSec: number },
+  nextSeg: { startSec: number } | undefined,
+  phraseText: string
+): { targetWindowSec: number; ratePctHint: number } {
+  const segSpan = Math.max(0.6, seg.endSec - seg.startSec);
+  const untilNext = nextSeg ? Math.max(0.7, nextSeg.startSec - seg.startSec - 0.03) : segSpan;
+  const targetWindowSec = Math.min(Math.max(segSpan * 1.12, 0.75), untilNext);
+  const estCharsPerSec = 13.8;
+  const desiredRatio = (String(phraseText || '').length / estCharsPerSec) / targetWindowSec;
+  // Bucket to nearest 4% so prefetch & playback always share the exact same TTS cache key!
+  const rawPct = Math.max(-12, Math.min(18, (desiredRatio - 1) * 100));
+  const ratePctHint = Math.round(rawPct / 4) * 4;
+  return { targetWindowSec, ratePctHint };
+}
+
+async function playDubbedPhrase(opts: {
+  ownerId: string;
+  text: string;
+  lang: 'bn' | 'hi';
+  gender: VideoVoiceGender;
+  ageGroup: VideoVoiceAgeGroup;
+  voiceTone: VideoVoiceTone;
+  speakerId: number;
+  emotion: VideoVoiceEmotion;
+  breathBefore: boolean;
+  ratePctHint: number;
+  targetWindowSec?: number;
+  speakerWordsPerSec?: number;
+  segStartSec?: number;
+  segEndSec?: number;
+  getLiveTime?: () => number;
+  onStart?: () => void;
+  onFinish?: () => void;
+}): Promise<void> {
+  const {
+    ownerId,
+    text,
+    lang,
+    gender,
+    ageGroup,
+    voiceTone,
+    speakerId,
+    emotion,
+    breathBefore,
+    ratePctHint,
+    targetWindowSec,
+    speakerWordsPerSec,
+    segStartSec,
+    segEndSec,
+    getLiveTime,
+    onStart,
+    onFinish,
+  } = opts;
+  const cleanText = String(text || '').replace(/\s+/g, ' ').trim();
+  if (!cleanText) {
+    onFinish?.();
+    return;
+  }
+
+  activeOwnerId = ownerId;
+  stopAllDubbingPlayback();
+  const token = activeUtteranceToken;
+
+  let watchdogTimer: number | null = null;
+  const finishOnce = (() => {
+    let called = false;
+    return () => {
+      if (called) return;
+      called = true;
+      if (watchdogTimer !== null) {
+        window.clearTimeout(watchdogTimer);
+        watchdogTimer = null;
+      }
+      onFinish?.();
+    };
+  })();
+
+  const estimatedSec = Math.max(0.75, cleanText.length / 13.8);
+  watchdogTimer = window.setTimeout(() => {
+    if (activeUtteranceToken === token) {
+      finishOnce();
+    }
+  }, Math.max(5500, Math.round(estimatedSec * 1000) + 2800));
+
+  const fetched = await prefetchTtsAudioUrl(
+    cleanText,
+    lang,
+    gender,
+    ageGroup,
+    voiceTone,
+    speakerId,
+    emotion,
+    breathBefore,
+    ratePctHint
+  );
+  if (activeUtteranceToken !== token || activeOwnerId !== ownerId) {
+    finishOnce();
+    return;
+  }
+
+  // Lip-sync guard after network download: skip stale line if video moved past segEndSec!
+  const liveSec = getLiveTime ? getLiveTime() : null;
+  if (liveSec !== null && typeof segEndSec === 'number' && liveSec > segEndSec + 0.35) {
+    finishOnce();
+    return;
+  }
+
+  const actualDurationSec = fetched?.durationSec && fetched.durationSec > 0.25 ? fetched.durationSec : estimatedSec;
+  let windowSec =
+    typeof targetWindowSec === 'number' && targetWindowSec > 0.5
+      ? targetWindowSec
+      : actualDurationSec;
+
+  const lagSec =
+    liveSec !== null && typeof segStartSec === 'number' && liveSec > segStartSec + 0.18
+      ? liveSec - segStartSec
+      : 0;
+  if (lagSec > 0 && typeof segEndSec === 'number') {
+    windowSec = Math.max(0.55, Math.min(windowSec, segEndSec - liveSec! + 0.15));
+  }
+
+  // Keep browser playbackRate smooth within [0.95, 1.15] with preservesPitch enabled (prevents WSOLA metallic voice!)
+  let computedRate = actualDurationSec / windowSec;
+  if (typeof speakerWordsPerSec === 'number' && speakerWordsPerSec >= 3.2) {
+    computedRate = Math.max(computedRate, 1.07);
+  }
+  const gentleSyncRate = Math.min(1.15, Math.max(0.95, computedRate));
+
+  const audio = fetched?.url ? getOrCreateSharedAudio() : null;
+  if (audio && fetched?.url) {
+    try {
+      audio.src = fetched.url;
+      if (!(fetched.durationSec && fetched.durationSec > 0) && !(audio.duration > 0)) {
+        await new Promise<void>((res) => {
+          const onMeta = () => {
+            audio.removeEventListener('loadedmetadata', onMeta);
+            res();
+          };
+          audio.addEventListener('loadedmetadata', onMeta);
+          window.setTimeout(onMeta, 120);
+        });
+      }
+      if (activeUtteranceToken !== token || activeOwnerId !== ownerId) {
+        finishOnce();
+        return;
+      }
+
+      const finalDur =
+        fetched.durationSec && fetched.durationSec > 0.25
+          ? fetched.durationSec
+          : audio.duration > 0.25 && Number.isFinite(audio.duration)
+          ? audio.duration
+          : actualDurationSec;
+      const microRate = Math.min(1.15, Math.max(0.95, finalDur / windowSec));
+      const aAny = audio as HTMLAudioElement & {
+        preservesPitch?: boolean;
+        webkitPreservesPitch?: boolean;
+        mozPreservesPitch?: boolean;
+      };
+      aAny.preservesPitch = true;
+      aAny.webkitPreservesPitch = true;
+      aAny.mozPreservesPitch = true;
+
+      audio.playbackRate = Number.isFinite(microRate) ? microRate : gentleSyncRate;
+      audio.volume = 1;
+      audio.onended = () => {
+        if (activeUtteranceToken === token) finishOnce();
+      };
+      audio.onerror = () => {
+        if (activeUtteranceToken === token) {
+          speakViaWebSpeech(cleanText, lang, gender, ageGroup, voiceTone, gentleSyncRate, token, finishOnce);
+        } else {
+          finishOnce();
+        }
+      };
+      onStart?.();
+      await audio.play();
+      return;
+    } catch {
+      if (activeUtteranceToken !== token || activeOwnerId !== ownerId) {
+        finishOnce();
+        return;
+      }
+    }
+  }
+
+  onStart?.();
+  speakViaWebSpeech(cleanText, lang, gender, ageGroup, voiceTone, gentleSyncRate, token, finishOnce);
+}
+
+// ==========================================
+// CLIENT-SIDE WEBVTT / JSON3 PARSER + BROWSER-IP INVIDIOUS CORS CAPTIONS + AUDIO STREAM
+// ==========================================
+interface ClientRawCue {
+  startSec: number;
+  endSec: number;
+  text: string;
+  speakerChange?: boolean;
+  speakerLabel?: string;
+  explicitGender?: VideoVoiceGender;
+  explicitAge?: VideoVoiceAgeGroup;
+  explicitTone?: VideoVoiceTone;
+  emotion: VideoVoiceEmotion;
+  breathBefore: boolean;
+  wordsPerSec?: number;
+}
+
+function decodeHtmlEntitiesClient(input: string): string {
+  return String(input || '')
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;|&apos;/g, "'")
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&#(\d+);/g, (_, num) => {
+      const code = Number(num);
+      return Number.isFinite(code) ? String.fromCharCode(code) : '';
+    })
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function parseTimestampClient(raw: string): number {
+  const clean = String(raw || '').trim();
+  if (!clean) return 0;
+  if (/^\d+(\.\d+)?s$/i.test(clean)) return parseFloat(clean);
+  const parts = clean.replace(',', '.').split(':').map((p) => Number(p));
+  if (parts.some((n) => !Number.isFinite(n))) return 0;
+  if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
+  if (parts.length === 2) return parts[0] * 60 + parts[1];
+  return parts[0] || 0;
+}
+
+function cleanCaptionClient(raw: string): string {
+  const decoded = decodeHtmlEntitiesClient(raw)
+    .replace(/[\u200B-\u200D\uFEFF]/g, '')
+    .replace(/^>>+\s*/g, '')
+    .replace(/\[[^\]]*(?:music|applause|laughter|laughing|crying|sobbing|sighs?|gasps?|whisper(?:ing)?|singing|cheering|sound|inaudible|woman|man|female|male|girl|boy|child|kid|elder|deep|speaker[^\]]*)[^\]]*\]/gi, ' ')
+    .replace(/^\((?:woman|man|female|male|girl|boy|child|kid|elder|music|applause|laughter|crying|sobbing|sighs?|gasps?)\)\s*/gi, '')
+    .replace(/^([A-Z][a-zA-Z0-9 ._-]{1,22}|Speaker\s*\d+|SPEAKER_\d+)\s*:\s*/i, '')
+    .replace(/[♪♫♬]+/g, ' ')
+    .replace(/\[\s*\]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!decoded || !/[\p{L}\p{N}]/u.test(decoded)) return '';
+  return decoded;
+}
+
+function detectCueMarkersClient(rawLine: string): {
+  speakerChange: boolean;
+  speakerLabel?: string;
+  explicitGender?: VideoVoiceGender;
+  explicitAge?: VideoVoiceAgeGroup;
+  explicitTone?: VideoVoiceTone;
+  emotion: VideoVoiceEmotion;
+  breathBefore: boolean;
+} {
+  const s = String(rawLine || '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+  const speakerPrefixMatch = s.match(/^(?:>>+\s*)?(?:\[([^\]]{2,26})\]|\(([^)]{2,26})\)|([A-Z][a-zA-Z0-9 ._-]{1,22}|Speaker\s*\d+|SPEAKER_\d+)\s*:)/);
+  const rawTag = speakerPrefixMatch
+    ? (speakerPrefixMatch[1] || speakerPrefixMatch[2] || speakerPrefixMatch[3] || '').trim()
+    : '';
+  const speakerLabel =
+    rawTag && !/^(?:music|applause|laughter|laughing|crying|sobbing|sighs?|gasps?|whisper(?:ing)?|singing|cheering|sound|inaudible|groans)$/i.test(rawTag)
+      ? rawTag.toLowerCase()
+      : undefined;
+
+  const speakerChange = Boolean(
+    speakerLabel ||
+      /(?:^|\s)(?:>>|—\s*|- (?=[A-Z\u0980-\u09FF\u0900-\u097F])|\[(?:woman|female|girl|man|male|boy|child|kid|speaker)[^\]]*\]|\((?:woman|female|girl|man|male|boy|child|kid|little girl|little boy)\))/i.test(s)
+  );
+
+  let explicitGender: VideoVoiceGender | undefined;
+  let explicitAge: VideoVoiceAgeGroup | undefined;
+  let explicitTone: VideoVoiceTone | undefined;
+
+  if (/\[(?:child|kid|baby|toddler|little girl|little boy)[^\]]*\]|\((?:child|kid|baby|little girl|little boy)\)|\b(?:child's voice|kid says|mommy|mummy|daddy|বাচ্চা|শিশু|পিচ্চি|আম্মু|আব্বু|मम्मी|पापा|छोटा बच्चा|बच्ची)\b/i.test(s)) {
+    explicitAge = 'child';
+    explicitTone = 'light';
+    if (/\b(boy|ছেলে|लड़का)\b/i.test(s)) explicitGender = 'male';
+    else if (/\b(girl|মেয়ে|মেয়ে|लड़की|बच्ची)\b/i.test(s)) explicitGender = 'female';
+  } else if (/\[(?:elder|old man|old woman|grandpa|grandma|grandfather|grandmother)[^\]]*\]|\b(?:old man|old woman|দাদু|দাদি|নানা|নানি|চাচা|दादा|दादी)\b/i.test(s)) {
+    explicitAge = 'elder';
+    explicitTone = 'deep';
+    if (/\b(old woman|grandma|grandmother|দাদি|নানি|दादी)\b/i.test(s)) explicitGender = 'female';
+    if (/\b(old man|grandpa|grandfather|দাদু|নানা|दादा)\b/i.test(s)) explicitGender = 'male';
+  }
+
+  if (/\[(?:woman|female|girl|lady|she|her|বোন|মেয়ে|মেয়ে)[^\]]*\]|\((?:woman|female|girl|little girl|lady|mom|sister)\)|\b(?:she says|her voice|i'm a girl|i am a girl|i'm a woman|i am a woman|as a woman|my husband|my boyfriend|pregnant|মেয়ে বলছি|আপু বলছি)\b/i.test(s)) {
+    explicitGender = 'female';
+  } else if (/\[(?:man|male|boy|guy|he|him|ছেলে|ভাই)[^\]]*\]|\((?:man|male|boy|little boy|dad|brother)\)|\b(?:he says|his voice|i'm a guy|i am a guy|i'm a man|i am a man|my wife|my girlfriend|ছেলে বলছি|ভাই বলছি)\b/i.test(s)) {
+    explicitGender = 'male';
+  } else if (!explicitGender && /(?:मैं|हम)\s+[^.!?\n]{0,28}(?:रही\s*(?:हूँ|हूं|थी)|गई|गयी|बोली|करती|जाती|आती|समझती|चाहती|लड़की)/i.test(s)) {
+    explicitGender = 'female';
+  } else if (!explicitGender && /(?:मैं|हम)\s+[^.!?\n]{0,28}(?:रहा\s*(?:हूँ|हूं|था)|गया|बोला|करता|जाता|आता|समझता|चाहता|लड़का)/i.test(s)) {
+    explicitGender = 'male';
+  } else if (!explicitGender && speakerLabel) {
+    if (/^(priya|neha|sara|emma|olivia|sophia|alia|ayesha|fatema|tasnim|nusrat|sadia|faria|maria|lisa|jennie|riya|pooja|puja|ananya|shreya|divya|kiran|nadia|zara|tania|mom|mother|mommy|mummy|sister|girl|woman|lady|daughter|didi|apu|wife|girlfriend)$/.test(speakerLabel)) {
+      explicitGender = 'female';
+    } else if (/^(rahul|rohit|aman|arafat|sakib|rafi|john|alex|david|mike|james|chris|arjun|varun|dad|father|daddy|papa|brother|boy|man|guy|son|bhai|dada|husband|boyfriend)$/.test(speakerLabel)) {
+      explicitGender = 'male';
+    }
+  }
+
+  if (/\[(?:deep|bass|heavy|baritone|narrator|announcer)[^\]]*\]|\b(?:deep voice|ভারী কণ্ঠ|भारी आवाज़)\b/i.test(s)) {
+    explicitTone = 'deep';
+  } else if (/\[(?:soft|high|light|sweet|thin|gentle)[^\]]*\]|\b(?:soft voice|high pitch|পাতলা কণ্ঠ|চিকন|मीठी आवाज़)\b/i.test(s)) {
+    explicitTone = 'light';
+  }
+
+  let emotion: VideoVoiceEmotion = 'neutral';
+  let breathBefore = false;
+
+  if (/\[(?:crying|sobbing|weeping|tears|sniffles)[^\]]*\]|\((?:crying|sobbing|tears)\)|[😢😭💔]|\b(?:crying|sobbing|weeping|tears in my|don't leave me|can't take this|কান্না|কাঁদ|रो रही|रो रहा|आंसू)\b/i.test(s)) {
+    emotion = 'cry';
+    breathBefore = true;
+  } else if (/\[(?:laughter|laughing|chuckles?|giggles?)[^\]]*\]|\((?:laugh|laughter|chuckle)\)|[😂🤣😆]|\b(?:haha+|hehe+|hoho+|lol|lmao|হাসি|হাহা|हाहा|हंस)\b/i.test(s)) {
+    emotion = 'laugh';
+  } else if (/\[(?:sighs?|exhales?|inhales?|deep breath|gasps?|panting|breathing)[^\]]*\]|\((?:sighs?|gasps?|exhales?|inhales?)\)|\b(?:phew|sighs?|দীর্ঘশ্বাস|নিঃশ্বাস|सांस)\b/i.test(s)) {
+    emotion = 'sigh';
+    breathBefore = true;
+  } else if (/\[(?:whisper|whispers|whispering|softly)[^\]]*\]|\((?:whispering|softly)\)|\b(?:shh+|whisper|ফিসফিস|धीरे से)\b/i.test(s)) {
+    emotion = 'whisper';
+    breathBefore = true;
+  } else if (/\[(?:angry|shouting|yelling|screaming|furious)[^\]]*\]|\((?:shouting|angry|yelling)\)|[😡🤬]|\b(?:shut up|get out|stupid|damn it|রাগ|চুপ কর|गुस्सा)\b/i.test(s)) {
+    emotion = 'angry';
+  } else if (/\[(?:sad|sorrow|heartbreak)[^\]]*\]|\b(?:sorry|miss you|unfortunately|heartbroken|broken|pain|দুঃখ|মন খারাপ|কষ্ট|মাফ|दुख|दर्द)\b/i.test(s)) {
+    emotion = 'sad';
+  } else if (/\[(?:excited|cheering|happy|joy)[^\]]*\]|[😍🔥🥳✨]|\b(?:wow|amazing|awesome|incredible|unbelievable|yay|oh my god|omg|অসাধারণ|দারুণ|वाह|कमाल)\b/i.test(s) || /!{2,}/.test(s)) {
+    emotion = 'excited';
+  } else if (/\.\.\./.test(s)) {
+    breathBefore = true;
+  }
+
+  return { speakerChange, speakerLabel, explicitGender, explicitAge, explicitTone, emotion, breathBefore };
+}
+
+function parseClientVttOrJson3(rawBody: string): ClientRawCue[] {
+  const body = String(rawBody || '').trim();
+  if (!body) return [];
+
+  if (body.startsWith('{')) {
+    try {
+      const json = JSON.parse(body);
+      const events = Array.isArray(json?.events) ? json.events : [];
+      const out: ClientRawCue[] = [];
+      for (const ev of events) {
+        const segs = Array.isArray(ev?.segs) ? ev.segs : [];
+        const rawCombined = segs.map((s: { utf8?: string }) => String(s?.utf8 || '')).join('');
+        const text = cleanCaptionClient(rawCombined);
+        if (!text) continue;
+        const baseStart = Number(ev?.tStartMs || 0) / 1000;
+        const durMs = Number(ev?.dDurationMs || 0);
+        if (durMs > 0 && durMs < 80) continue;
+        const firstOff = Number(segs.find((s: { utf8?: string }) => cleanCaptionClient(String(s?.utf8 || '')))?.tOffsetMs || 0);
+        const lastOff = Number(segs[segs.length - 1]?.tOffsetMs || 0);
+        const startSec = baseStart + (firstOff > 0 ? firstOff / 1000 : 0);
+        const endSec = Math.max(startSec + 0.45, lastOff > 0 ? baseStart + lastOff / 1000 + 0.35 : baseStart + Math.max(1.0, durMs / 1000));
+        const markers = detectCueMarkersClient(rawCombined);
+        const wc = text.split(/\s+/).filter(Boolean).length;
+        out.push({
+          startSec,
+          endSec,
+          text,
+          speakerChange: markers.speakerChange,
+          speakerLabel: markers.speakerLabel,
+          explicitGender: markers.explicitGender,
+          explicitAge: markers.explicitAge,
+          explicitTone: markers.explicitTone,
+          emotion: markers.emotion,
+          breathBefore: markers.breathBefore,
+          wordsPerSec: Number((wc / Math.max(0.35, endSec - startSec)).toFixed(2)),
+        });
+      }
+      if (out.length > 0) return out;
+    } catch {
+      // fall through
+    }
+  }
+
+  if (body.includes('-->')) {
+    const out: ClientRawCue[] = [];
+    const blocks = body.split(/\r?\n\r?\n/);
+    let lastAddedPlain = '';
+    for (const block of blocks) {
+      const lines = block.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+      const timeIdx = lines.findIndex((l) => l.includes('-->'));
+      if (timeIdx === -1) continue;
+      const [sStr, eStrRaw] = lines[timeIdx].split('-->').map((s) => s.trim());
+      const eStr = eStrRaw.split(/\s+/)[0] || eStrRaw;
+      const cueStart = parseTimestampClient(sStr);
+      const cueEnd = parseTimestampClient(eStr);
+      if (cueEnd - cueStart < 0.08) continue;
+
+      const payloadLines = lines.slice(timeIdx + 1);
+      if (payloadLines.length === 0) continue;
+      let targetLines = payloadLines;
+      if (payloadLines.length >= 2 && lastAddedPlain) {
+        const firstClean = cleanCaptionClient(payloadLines[0]).toLowerCase();
+        if (firstClean && (firstClean === lastAddedPlain || lastAddedPlain.endsWith(firstClean) || firstClean.endsWith(lastAddedPlain))) {
+          targetLines = payloadLines.slice(1);
+        }
+      }
+      const rawTargeted = targetLines.join(' ');
+      const cleaned = cleanCaptionClient(rawTargeted);
+      if (!cleaned) continue;
+      const norm = cleaned.toLowerCase();
+      if (norm === lastAddedPlain) continue;
+      lastAddedPlain = norm;
+
+      const tsMatches = [...rawTargeted.matchAll(/<(\d{1,2}:\d{2}(?::\d{2})?\.\d{2,3})>/g)];
+      let wordStart = cueStart;
+      let wordEnd = cueEnd;
+      if (tsMatches.length > 0) {
+        const firstTag = parseTimestampClient(tsMatches[0][1]);
+        const lastTag = parseTimestampClient(tsMatches[tsMatches.length - 1][1]);
+        const prefix = cleanCaptionClient(rawTargeted.slice(0, tsMatches[0].index ?? 0));
+        wordStart = prefix.length >= 2 ? cueStart : Math.max(cueStart, firstTag);
+        wordEnd = Math.min(Math.max(wordStart + 0.4, lastTag + 0.35), Math.max(cueEnd, wordStart + 0.45));
+      }
+      const markers = detectCueMarkersClient(rawTargeted);
+      const wc = cleaned.split(/\s+/).filter(Boolean).length;
+      out.push({
+        startSec: wordStart,
+        endSec: wordEnd,
+        text: cleaned,
+        speakerChange: markers.speakerChange,
+        speakerLabel: markers.speakerLabel,
+        explicitGender: markers.explicitGender,
+        explicitAge: markers.explicitAge,
+        explicitTone: markers.explicitTone,
+        emotion: markers.emotion,
+        breathBefore: markers.breathBefore,
+        wordsPerSec: Number((wc / Math.max(0.35, wordEnd - wordStart)).toFixed(2)),
+      });
+    }
+    return out;
+  }
+  return [];
+}
+
+function mergeClientCuesToSegments(
+  rawCues: ClientRawCue[],
+  fallbackGender: VideoVoiceGender,
+  metaContext?: { title?: string; description?: string }
+): TranscriptSegment[] {
+  if (rawCues.length === 0) return [];
+  const merged: TranscriptSegment[] = [];
+
+  const fullContext = `${metaContext?.title || ''} ${(metaContext?.description || '').slice(0, 400)}`;
+  const explicitTurnsCount = rawCues.filter((r) => r.speakerChange || r.speakerLabel || r.explicitGender).length;
+  const questionTurnCount = rawCues.filter((r, idx) => {
+    if (!/\?$/.test(r.text.trim()) || !rawCues[idx + 1]) return false;
+    const gap = rawCues[idx + 1].startSec - r.endSec;
+    return gap >= 0.25 || /^(?:yes|yeah|no|wait|well|actually|i\s|it's|sure|maybe|okay|হ্যাঁ|না|আরে|আসলে|हाँ|नहीं|अरे)/i.test(rawCues[idx + 1].text.trim());
+  }).length;
+  const hasCoedHint = /\b(couple|husband|wife|boyfriend|girlfriend|brother and sister|he and she|mom and|dad and|interview|podcast|skit|drama|natok|friends|family|react|debate|dialogue|conversation|vs|&|ft\.|feat|episode)\b/i.test(fullContext);
+  const isMultiSpeakerScene = explicitTurnsCount >= 2 || questionTurnCount >= 2 || hasCoedHint;
+  const hasChildInScene = /\b(kid|kids|child|children|baby|toddler|little boy|little girl|mommy|mummy|daddy|বাচ্চা|শিশু|बच्चा|बच्ची)\b/i.test(
+    `${fullContext} ${rawCues.slice(0, 50).map((r) => r.text).join(' ')}`
+  );
+  const sceneCastSize = isMultiSpeakerScene
+    ? /\b(friends|family|squad|group|boys|girls|debate|panel|react|team|kids)\b/i.test(fullContext) || explicitTurnsCount >= 4
+      ? 3
+      : 2
+    : 1;
+
+  interface CastSlot {
+    speakerId: number;
+    gender: VideoVoiceGender;
+    ageGroup: VideoVoiceAgeGroup;
+    voiceTone: VideoVoiceTone;
+  }
+
+  const speakerDirectory = new Map<string, CastSlot>();
+  const castSlots: CastSlot[] = [];
+  const otherGender: VideoVoiceGender = fallbackGender === 'male' ? 'female' : 'male';
+  const tonesCycle: VideoVoiceTone[] = ['medium', 'light', 'deep'];
+
+  for (let i = 0; i < sceneCastSize; i++) {
+    const slotGender: VideoVoiceGender =
+      i === 0
+        ? fallbackGender
+        : hasCoedHint || /\b(couple|husband|wife|boyfriend|girlfriend|mom|mother|girl|woman|lady|sister|didi|apu)\b/i.test(fullContext)
+        ? i % 2 === 1
+          ? otherGender
+          : fallbackGender
+        : fallbackGender;
+    const slotAge: VideoVoiceAgeGroup = i === sceneCastSize - 1 && hasChildInScene && i > 0 ? 'child' : 'adult';
+    castSlots.push({
+      speakerId: i,
+      gender: slotGender,
+      ageGroup: slotAge,
+      voiceTone: slotAge === 'child' ? 'light' : tonesCycle[i % tonesCycle.length],
+    });
+  }
+
+  let nextCustomId = castSlots.length;
+  let activeCastCursor = 0;
+
+  const allocProfile = (cue: ClientRawCue, prevText: string, prevEnd: number, curSpeaker: CastSlot): CastSlot => {
+    if (cue.speakerLabel) {
+      const existing = speakerDirectory.get(cue.speakerLabel);
+      if (existing) return existing;
+      const idx = speakerDirectory.size;
+      const base = castSlots[idx % castSlots.length];
+      const prof: CastSlot = {
+        speakerId: idx < castSlots.length ? base.speakerId : nextCustomId++,
+        gender: cue.explicitGender || (idx === 0 ? fallbackGender : idx % 2 === 1 ? otherGender : fallbackGender),
+        ageGroup: cue.explicitAge || 'adult',
+        voiceTone: cue.explicitTone || tonesCycle[idx % tonesCycle.length],
+      };
+      speakerDirectory.set(cue.speakerLabel, prof);
+      return prof;
+    }
+
+    if (cue.explicitGender && cue.explicitGender !== curSpeaker.gender) {
+      const matching = castSlots.find((c) => c.gender === cue.explicitGender && (!cue.explicitAge || c.ageGroup === cue.explicitAge));
+      if (matching) {
+        activeCastCursor = matching.speakerId;
+        return matching;
+      }
+      const created: CastSlot = {
+        speakerId: nextCustomId++,
+        gender: cue.explicitGender,
+        ageGroup: cue.explicitAge || 'adult',
+        voiceTone: cue.explicitTone || 'medium',
+      };
+      castSlots.push(created);
+      activeCastCursor = created.speakerId;
+      return created;
+    }
+
+    if (cue.explicitAge && cue.explicitAge !== curSpeaker.ageGroup) {
+      const matching = castSlots.find((c) => c.ageGroup === cue.explicitAge);
+      if (matching) {
+        activeCastCursor = matching.speakerId;
+        return matching;
+      }
+      return {
+        speakerId: nextCustomId++,
+        gender: cue.explicitGender || curSpeaker.gender,
+        ageGroup: cue.explicitAge,
+        voiceTone: cue.explicitAge === 'child' ? 'light' : 'deep',
+      };
+    }
+
+    const gap = cue.startSec - prevEnd;
+    const prevEndedQuestion = /\?$/.test(prevText.trim());
+    const prevEndedSentence = /[.?!।]$/.test(prevText.trim());
+    const looksLikeReplyOpening = /^(?:yes|yeah|yep|no|nope|nah|wait|hold on|hey|bro|dude|listen|well|actually|seriously|really|what\?|why\?|excuse me|হ্যাঁ|না|আরে|শোনো|আসলে|সত্যি|हाँ|नहीं|अरे|सुनो|सच में|क्या बात)/i.test(cue.text.trim());
+
+    const implicitTurn =
+      isMultiSpeakerScene &&
+      castSlots.length > 1 &&
+      ((prevEndedQuestion && gap >= 0.22) ||
+        (prevEndedSentence && looksLikeReplyOpening && gap >= 0.25) ||
+        (prevEndedSentence && gap >= 0.92));
+
+    if (cue.speakerChange || implicitTurn) {
+      activeCastCursor = (activeCastCursor + 1) % castSlots.length;
+      const nextSlot = castSlots[activeCastCursor];
+      return {
+        ...nextSlot,
+        gender: cue.explicitGender || nextSlot.gender,
+        ageGroup: cue.explicitAge || nextSlot.ageGroup,
+        voiceTone: cue.explicitTone || nextSlot.voiceTone,
+      };
+    }
+
+    return {
+      ...curSpeaker,
+      gender: cue.explicitGender || curSpeaker.gender,
+      ageGroup: cue.explicitAge || curSpeaker.ageGroup,
+      voiceTone: cue.explicitTone || curSpeaker.voiceTone,
+    };
+  };
+
+  let active = allocProfile(rawCues[0], '', 0, castSlots[0]);
+  let curStart = rawCues[0].startSec;
+  let curEnd = rawCues[0].endSec;
+  let curEmotion: VideoVoiceEmotion = rawCues[0].emotion || 'neutral';
+  let curBreath = Boolean(rawCues[0].breathBefore);
+  let curBuf: string[] = [];
+
+  const flush = () => {
+    if (curBuf.length === 0) return;
+    const text = curBuf.join(' ').trim();
+    const safeEnd = Math.max(curStart + 0.45, curEnd);
+    const wc = text.split(/\s+/).filter(Boolean).length;
+    merged.push({
+      startSec: Number(curStart.toFixed(2)),
+      endSec: Number(safeEnd.toFixed(2)),
+      originalText: text,
+      translatedText: '',
+      gender: active.gender,
+      ageGroup: active.ageGroup,
+      voiceTone: active.voiceTone,
+      speakerId: active.speakerId,
+      emotion: curEmotion,
+      breathBefore: curBreath,
+      wordsPerSec: Number((wc / Math.max(0.4, safeEnd - curStart)).toFixed(2)),
+    });
+  };
+
+  for (const seg of rawCues) {
+    const clean = seg.text.trim();
+    if (!clean) continue;
+
+    if (curBuf.length === 0) {
+      active = allocProfile(seg, '', 0, active);
+      curStart = seg.startSec;
+      curEnd = seg.endSec;
+      curEmotion = seg.emotion || 'neutral';
+      curBreath = Boolean(seg.breathBefore);
+      curBuf.push(clean);
+      continue;
+    }
+
+    const prevLine = curBuf[curBuf.length - 1] || '';
+    const candidate = allocProfile(seg, prevLine, curEnd, active);
+    const preview = `${curBuf.join(' ')} ${clean}`;
+    const gap = seg.startSec - curEnd;
+    const span = seg.endSec - curStart;
+    const ended = /[.?!।]$/.test(prevLine);
+    const flipped =
+      seg.speakerChange ||
+      candidate.speakerId !== active.speakerId ||
+      candidate.gender !== active.gender ||
+      candidate.ageGroup !== active.ageGroup ||
+      (seg.emotion && seg.emotion !== 'neutral' && seg.emotion !== curEmotion);
+    if (flipped || gap > 0.52 || ended || preview.length > 62 || span > 3.1) {
+      flush();
+      active = candidate;
+      curStart = seg.startSec;
+      curEnd = seg.endSec;
+      curEmotion = seg.emotion || 'neutral';
+      curBreath = Boolean(seg.breathBefore);
+      curBuf = [clean];
+    } else {
+      curBuf.push(clean);
+      curEnd = Math.max(curEnd, seg.endSec);
+    }
+  }
+  flush();
+  return merged.slice(0, 8000);
+}
+
+async function getBrowserCorsInvidiousHosts(): Promise<string[]> {
+  const now = Date.now();
+  if (now < cachedBrowserCorsHosts.expiresAt) return cachedBrowserCorsHosts.hosts;
+  const defaults = [
+    'https://yt.chocolatemoo53.com',
+    'https://inv.nadeko.net',
+    'https://invidious.nerdvpn.de',
+    'https://inv.tux.pizza',
+  ];
+  try {
+    const res = await fetch('https://api.invidious.io/instances.json?sort_by=health', {
+      signal: AbortSignal.timeout(2000),
+    });
+    if (res.ok) {
+      const list = (await res.json()) as Array<[string, { type?: string; cors?: boolean; api?: boolean; uri?: string }]>;
+      const dynamic: string[] = [];
+      for (const item of list) {
+        const domain = item?.[0] || '';
+        const meta = item?.[1];
+        if (meta?.type === 'https' && meta?.cors === true && meta?.api === true && meta?.uri && !domain.includes('.onion')) {
+          dynamic.push(meta.uri.replace(/\/+$/, ''));
+        }
+        if (dynamic.length >= 6) break;
+      }
+      const combined = Array.from(new Set([...dynamic, ...defaults])).slice(0, 8);
+      cachedBrowserCorsHosts = { hosts: combined, expiresAt: now + 10 * 60 * 1000 };
+      return combined;
+    }
+  } catch {
+    // keep defaults
+  }
+  cachedBrowserCorsHosts = { hosts: defaults, expiresAt: now + 2 * 60 * 1000 };
+  return defaults;
+}
+
+const ytAudioStreamInflight = new Map<string, Promise<string | null>>();
+
+async function fetchBrowserYoutubeAudioStream(youtubeId: string): Promise<string | null> {
+  if (!youtubeId || !/^[A-Za-z0-9_-]{6,20}$/.test(youtubeId)) return null;
+  if (ytAudioStreamCache.has(youtubeId)) return ytAudioStreamCache.get(youtubeId) || null;
+  const inflight = ytAudioStreamInflight.get(youtubeId);
+  if (inflight) return inflight;
+
+  const job = (async () => {
+    const hosts = await getBrowserCorsInvidiousHosts();
+    const tryInvidiousAudio = async (host: string): Promise<string> => {
+      // Prefer CORS-safe proxied m4a (`local=true`) first so Web Audio API never hits cross-origin rejection!
+      const localUrl = `${host}/latest_version?id=${youtubeId}&itag=140&local=true`;
+      try {
+        const probe = await fetch(localUrl, {
+          headers: { Range: 'bytes=0-1024' },
+          signal: AbortSignal.timeout(2600),
+        });
+        if (probe.ok || probe.status === 206) {
+          return localUrl;
+        }
+      } catch {
+        // try JSON adaptiveFormats next
+      }
+
+      const res = await fetch(`${host}/api/v1/videos/${youtubeId}`, {
+        signal: AbortSignal.timeout(2600),
+      });
+      if (!res.ok) throw new Error('invidious audio fail');
+      const json = (await res.json()) as {
+        adaptiveFormats?: Array<{ type?: string; url?: string; bitrate?: string | number }>;
+      };
+      const audios = (json?.adaptiveFormats || [])
+        .filter((f) => String(f?.type || '').startsWith('audio/') && f?.url)
+        .sort((a, b) => Number(b.bitrate || 0) - Number(a.bitrate || 0));
+      const pickedUrl = audios[0]?.url ? String(audios[0].url) : '';
+      if (!pickedUrl) throw new Error('no audio url');
+      return pickedUrl;
+    };
+
+    try {
+      const winner = await Promise.any(hosts.slice(0, 4).map((h) => tryInvidiousAudio(h)));
+      ytAudioStreamCache.set(youtubeId, winner);
+      return winner;
+    } catch {
+      return null;
+    }
+  })().finally(() => {
+    ytAudioStreamInflight.delete(youtubeId);
+  });
+
+  ytAudioStreamInflight.set(youtubeId, job);
+  return job;
+}
+
+async function tryClientDirectYouTubeCaptions(opts: {
+  youtubeId: string;
+  targetLang: 'bn' | 'hi';
+  fallbackGender: VideoVoiceGender;
+  title?: string;
+  description?: string;
+}): Promise<TranscriptPayload | null> {
+  const hosts = await getBrowserCorsInvidiousHosts();
+
+  const tryOneHost = async (host: string): Promise<TranscriptPayload> => {
+    const capRes = await fetch(`${host}/api/v1/captions/${opts.youtubeId}`, {
+      signal: AbortSignal.timeout(2200),
+    });
+    if (!capRes.ok) throw new Error('cap list fail');
+    const capJson = (await capRes.json()) as {
+      captions?: Array<{ label?: string; languageCode?: string; language_code?: string; url?: string }>;
+    };
+    const captions = Array.isArray(capJson?.captions) ? capJson.captions : [];
+    if (captions.length === 0) throw new Error('no captions');
+
+    const origTrack =
+      captions.find((c) => /auto-generated|\(auto\)/i.test(String(c?.label || ''))) ||
+      (captions.length > 3
+        ? captions.find((c) => /^en/i.test(String(c?.languageCode || c?.language_code || '')))
+        : undefined) ||
+      captions.find((c) => !c?.label?.toLowerCase?.().includes('translated')) ||
+      captions[0];
+    const targetTrack = captions.find((c) =>
+      String(c?.languageCode || c?.language_code || '').toLowerCase().startsWith(opts.targetLang)
+    );
+    const enTrack = captions.find((c) =>
+      String(c?.languageCode || c?.language_code || '').toLowerCase().startsWith('en')
+    );
+    const candidates = Array.from(new Set([targetTrack, origTrack, enTrack, captions[0]].filter(Boolean))).slice(0, 3);
+
+    for (const picked of candidates) {
+      const relUrl = String(picked?.url || '').trim();
+      if (!relUrl) continue;
+      const fullUrl = relUrl.startsWith('http') ? relUrl : `${host}${relUrl.startsWith('/') ? '' : '/'}${relUrl}`;
+      const vttRes = await fetch(fullUrl, { signal: AbortSignal.timeout(2400) });
+      if (!vttRes.ok) continue;
+      const rawCues = parseClientVttOrJson3(await vttRes.text());
+      if (rawCues.length === 0) continue;
+
+      const segments = mergeClientCuesToSegments(rawCues, opts.fallbackGender, {
+        title: opts.title,
+        description: opts.description,
+      });
+      const translatedFirst = await translateSegmentRange(
+        segments,
+        0,
+        Math.min(6, segments.length),
+        opts.targetLang
+      );
+      const origCode = String(origTrack?.languageCode || origTrack?.language_code || '').toLowerCase();
+      const detectedSourceLang: DetectedVideoSourceLang = origCode.startsWith('bn')
+        ? 'bn'
+        : origCode.startsWith('hi')
+        ? 'hi'
+        : detectVideoSourceLanguageHint({ title: opts.title, description: opts.description });
+
+      return {
+        hasTimestampedCaptions: translatedFirst.length > 0,
+        sourceLang: String(picked?.languageCode || picked?.language_code || origCode || 'auto'),
+        detectedSourceLang,
+        detectedGender: opts.fallbackGender,
+        targetLang: opts.targetLang,
+        segments: translatedFirst,
+      };
+    }
+    throw new Error('empty vtt');
+  };
+
+  try {
+    return await Promise.any(hosts.slice(0, 4).map((h) => tryOneHost(h)));
+  } catch {
+    return null;
+  }
+}
+
+async function translateSegmentRange(
+  segments: TranscriptSegment[],
+  startIdx: number,
+  count: number,
+  targetLang: 'bn' | 'hi'
+): Promise<TranscriptSegment[]> {
+  const endIdx = Math.min(segments.length, startIdx + count);
+  const needsIdx: number[] = [];
+  for (let i = startIdx; i < endIdx; i++) {
+    const seg = segments[i];
+    if (!seg.translatedText || !isAlreadyTargetScript(seg.translatedText, targetLang)) {
+      needsIdx.push(i);
+    }
+  }
+  if (needsIdx.length === 0) return segments;
+
+  const updated = segments.map((s) => ({ ...s }));
+  const joined = needsIdx
+    .map((idx) => updated[idx].originalText.replace(/\r?\n/g, ' ').trim())
+    .join('\n');
+
+  let translatedBlock: string | null = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    translatedBlock = await translateSingleDirect(joined, targetLang).catch(() => null);
+    if (translatedBlock) break;
+    if (attempt === 0) await new Promise((r) => window.setTimeout(r, 380));
+  }
+
+  const splitLines = translatedBlock
+    ? translatedBlock
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter(Boolean)
+    : [];
+
+  if (splitLines.length === needsIdx.length) {
+    needsIdx.forEach((segIdx, j) => {
+      updated[segIdx].translatedText = splitLines[j];
+    });
+  } else {
+    const missingForServer: number[] = [];
+    await Promise.all(
+      needsIdx.map(async (segIdx) => {
+        const single = await translateSingleDirect(
+          updated[segIdx].originalText,
+          targetLang
+        ).catch(() => null);
+        if (single) {
+          updated[segIdx].translatedText = single;
+        } else {
+          missingForServer.push(segIdx);
+        }
+      })
+    );
+    if (missingForServer.length > 0) {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          const res = await fetch('/api/translate/batch', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              targetLang,
+              items: missingForServer.map((segIdx) => ({
+                id: String(segIdx),
+                text: updated[segIdx].originalText,
+              })),
+            }),
+          });
+          if (res.ok) {
+            const batchJson = (await res.json()) as {
+              results?: Array<{ id?: string; translatedText?: string }>;
+            };
+            for (const item of batchJson.results || []) {
+              const idx = Number(item.id);
+              if (Number.isInteger(idx) && item.translatedText && updated[idx]) {
+                updated[idx].translatedText = item.translatedText;
+              }
+            }
+            break;
+          }
+        } catch {
+          if (attempt === 0) await new Promise((r) => window.setTimeout(r, 450));
+        }
+      }
+    }
+    for (const segIdx of needsIdx) {
+      if (!updated[segIdx].translatedText) {
+        updated[segIdx].translatedText = updated[segIdx].originalText;
+      }
+    }
+  }
+  return updated;
+}
+
+export async function fetchVideoTranscript(opts: {
+  dubKey: string;
+  videoId?: string | null;
+  youtubeId?: string | null;
+  targetLang: 'bn' | 'hi';
+  title?: string;
+  description?: string;
+  creatorName?: string;
+}): Promise<TranscriptPayload | null> {
+  const cleanKey = String(opts.dubKey || '').trim();
+  if (!cleanKey) return null;
+  const cacheKey = `v6:${cleanKey}:${opts.targetLang}`;
+  const cached = transcriptCache.get(cacheKey);
+  if (cached) {
+    if (cached.detectedSourceLang) setVideoDetectedSourceLang(cleanKey, cached.detectedSourceLang);
+    if (cached.detectedGender) setDetectedVideoVoiceGender(cleanKey, cached.detectedGender);
+    return cached;
+  }
+
+  const pending = transcriptInflight.get(cacheKey);
+  if (pending) return pending;
+
+  const task = (async () => {
+    const hintGender = detectSpeakerGenderHint(opts);
+
+    // Run Server + Browser-IP Invidious Caption Fetch IN PARALLEL for instant zero-lag startup!
+    const serverPromise = (async (): Promise<TranscriptPayload | null> => {
+      try {
+        const res = await fetch('/api/video/transcript', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            videoId: opts.videoId || cleanKey,
+            youtubeId: opts.youtubeId || undefined,
+            targetLang: opts.targetLang,
+            title: opts.title || undefined,
+            description: opts.description || undefined,
+            creatorName: opts.creatorName || undefined,
+          }),
+        });
+        if (!res.ok) return null;
+        const data = (await res.json()) as TranscriptPayload;
+        if (data.detectedSourceLang) setVideoDetectedSourceLang(cleanKey, data.detectedSourceLang);
+        if (data.detectedGender) setDetectedVideoVoiceGender(cleanKey, data.detectedGender);
+        if (data?.hasTimestampedCaptions && Array.isArray(data.segments) && data.segments.length > 0) {
+          const translatedFirst = await translateSegmentRange(
+            data.segments,
+            0,
+            Math.min(8, data.segments.length),
+            opts.targetLang
+          );
+          return { ...data, segments: translatedFirst };
+        }
+        return data;
+      } catch {
+        return null;
+      }
+    })();
+
+    const ytId = opts.youtubeId && /^[A-Za-z0-9_-]{6,20}$/.test(opts.youtubeId.trim()) ? opts.youtubeId.trim() : '';
+    const clientPromise = ytId
+      ? tryClientDirectYouTubeCaptions({
+          youtubeId: ytId,
+          targetLang: opts.targetLang,
+          fallbackGender: hintGender,
+          title: opts.title,
+          description: opts.description,
+        })
+      : Promise.resolve(null);
+
+    // Pick whichever returns real captioned segments FIRST!
+    const firstValid = await new Promise<TranscriptPayload | null>((resolve) => {
+      let settledCount = 0;
+      let resolved = false;
+      const finish = (val: TranscriptPayload | null) => {
+        if (!resolved && val && val.hasTimestampedCaptions && val.segments.length > 0) {
+          resolved = true;
+          resolve(val);
+        } else {
+          settledCount += 1;
+          if (!resolved && settledCount >= 2) {
+            resolved = true;
+            resolve(null);
+          }
+        }
+      };
+      void serverPromise.then(finish);
+      void clientPromise.then(finish);
+    });
+
+    if (firstValid && firstValid.segments.length > 0) {
+      if (firstValid.detectedSourceLang) setVideoDetectedSourceLang(cleanKey, firstValid.detectedSourceLang);
+      if (firstValid.detectedGender) setDetectedVideoVoiceGender(cleanKey, firstValid.detectedGender);
+      if (transcriptCache.size >= 300) transcriptCache.clear();
+      transcriptCache.set(cacheKey, firstValid);
+      return firstValid;
+    }
+
+    const serverMeta = await serverPromise.catch(() => null);
+    const emptyPayload: TranscriptPayload = {
+      hasTimestampedCaptions: false,
+      sourceLang: 'auto',
+      detectedSourceLang: serverMeta?.detectedSourceLang || detectVideoSourceLanguageHint(opts),
+      detectedGender: serverMeta?.detectedGender || hintGender,
+      targetLang: opts.targetLang,
+      segments: [],
+    };
+    return emptyPayload;
+  })().finally(() => {
+    transcriptInflight.delete(cacheKey);
+  });
+
+  transcriptInflight.set(cacheKey, task);
+  return task;
+}
+
+/**
+ * Pre-warms upcoming Short / Up-Next video captions, BGM stream, + first 3 Neural TTS MP3s in background.
+ */
+export function prefetchVideoDubbing(opts: {
+  dubKey?: string | null;
+  videoId?: string | null;
+  youtubeId?: string | null;
+  title?: string;
+  description?: string;
+  creatorName?: string;
+}): void {
+  const cleanKey = String(opts.dubKey || opts.youtubeId || opts.videoId || '').trim();
+  if (!cleanKey) return;
+  const sourceLang = getVideoDetectedSourceLang(cleanKey, {
+    title: opts.title,
+    description: opts.description,
+    creatorName: opts.creatorName,
+  });
+  const targetLang = getVideoVoiceLanguage(cleanKey, sourceLang);
+  if (targetLang === 'original') return;
+
+  const fallbackGender = getVideoVoiceGender(cleanKey, {
+    title: opts.title,
+    description: opts.description,
+    creatorName: opts.creatorName,
+  });
+  const manual = hasManualVideoVoiceGender(cleanKey);
+
+  if (opts.youtubeId && /^[A-Za-z0-9_-]{6,20}$/.test(opts.youtubeId.trim())) {
+    void fetchBrowserYoutubeAudioStream(opts.youtubeId.trim());
+  }
+
+  void fetchVideoTranscript({
+    dubKey: cleanKey,
+    videoId: opts.videoId,
+    youtubeId: opts.youtubeId,
+    targetLang,
+    title: opts.title,
+    description: opts.description,
+    creatorName: opts.creatorName,
+  }).then((payload) => {
+    if (!payload?.segments?.length) return;
+    payload.segments.slice(0, 3).forEach((seg, idx) => {
+      if (seg.translatedText) {
+        const timing = computeSegmentTiming(seg, payload.segments[idx + 1], seg.translatedText);
+        void prefetchTtsAudioUrl(
+          seg.translatedText,
+          targetLang,
+          manual ? fallbackGender : seg.gender || fallbackGender,
+          seg.ageGroup || 'adult',
+          seg.voiceTone || 'medium',
+          seg.speakerId ?? 0,
+          seg.emotion || 'neutral',
+          Boolean(seg.breathBefore),
+          timing.ratePctHint
+        );
+      }
+    });
+  });
+}
+
+export interface UseVideoVoiceDubbingOptions {
+  dubKey?: string | null;
+  videoId?: string | null;
+  youtubeId?: string | null;
+  title?: string;
+  description?: string;
+  creatorName?: string;
+  isPlaying: boolean;
+  isMuted: boolean;
+  currentTime?: number;
+  nativeVideoEl?: HTMLVideoElement | null;
+  onDuckVideoAudio?: (silenceOriginal: boolean, volumeLevel?: number) => void;
+}
+
+export interface UseVideoVoiceDubbingResult {
+  language: VideoVoiceLanguage;
+  setLanguage: (lang: VideoVoiceLanguage) => void;
+  sourceLang: DetectedVideoSourceLang;
+  gender: VideoVoiceGender;
+  setGender: (gender: VideoVoiceGender) => void;
+  silenceOriginalAudio: boolean;
+  hardMuteOriginalVideo: boolean;
+  duckVolume: number;
+  activeSubtitle: string;
+  isLoading: boolean;
+  isSpeaking: boolean;
+}
+
+export function useVideoVoiceDubbing(
+  options: UseVideoVoiceDubbingOptions
+): UseVideoVoiceDubbingResult {
+  const {
+    dubKey,
+    videoId,
+    youtubeId,
+    title,
+    description,
+    creatorName,
+    isPlaying,
+    isMuted,
+    currentTime = 0,
+    nativeVideoEl,
+    onDuckVideoAudio,
+  } = options;
+
+  const cleanKey = String(dubKey || youtubeId || videoId || '').trim();
+  const ownerId = useId();
+  const sourceLang = useVideoDetectedSourceLang(cleanKey, { title, description, creatorName });
+  const [language, setLanguage] = useVideoVoiceLanguage(cleanKey, sourceLang);
+  const [gender, setGender] = useVideoVoiceGender(cleanKey, { title, description, creatorName });
+  const [transcript, setTranscript] = useState<TranscriptPayload | null>(null);
+  const [isLoading, setIsLoading] = useState(false);
+  const [isSpeaking, setIsSpeaking] = useState(false);
+  const [activeSubtitle, setActiveSubtitle] = useState('');
+
+  // Optional browser-CORS separated YouTube BGM audio element (lets YouTube get 0% voice + 100% BGM!)
+  const ytBgmAudioRef = useRef<HTMLAudioElement | null>(null);
+  const [ytBgmSeparatedActive, setYtBgmSeparatedActive] = useState(false);
+
+  const noCaptionsFound = Boolean(transcript && !transcript.hasTimestampedCaptions && transcript.segments.length === 0);
+  const dubModeRequested = Boolean(cleanKey && language !== 'original' && !isMuted && !noCaptionsFound);
+  const activeMediaEl: HTMLMediaElement | null = nativeVideoEl || (ytBgmSeparatedActive ? ytBgmAudioRef.current : null);
+  const usingWebAudioCanceler = canUseNativeVocalCanceler(activeMediaEl);
+
+  // When Web Audio separator is active, original BGM plays continuously via Web Audio (`silenceOriginal = false`)!
+  // Otherwise on cross-origin YouTube during speech, mute iframe (`true, 0`) so foreign voice NEVER leaks,
+  // and immediately restore `100%` (`false, 100`) on pauses/gaps!
+  const silenceOriginalAudio = Boolean(dubModeRequested && !usingWebAudioCanceler && isSpeaking);
+  const hardMuteOriginalVideo = false;
+  const duckVolume = isMuted ? 0 : !dubModeRequested ? 100 : usingWebAudioCanceler ? 0 : isSpeaking ? 0 : 100;
+
+  const transcriptRef = useRef<TranscriptPayload | null>(null);
+  transcriptRef.current = transcript;
+  const onSilenceRef = useRef(onDuckVideoAudio);
+  onSilenceRef.current = onDuckVideoAudio;
+  const currentTimeRef = useRef(currentTime);
+  currentTimeRef.current = currentTime;
+  const isPlayingRef = useRef(isPlaying);
+  isPlayingRef.current = isPlaying;
+  const isMutedRef = useRef(isMuted);
+  isMutedRef.current = isMuted;
+  const genderRef = useRef(gender);
+  genderRef.current = gender;
+  const cleanKeyRef = useRef(cleanKey);
+  cleanKeyRef.current = cleanKey;
+  const activeMediaElRef = useRef<HTMLMediaElement | null>(activeMediaEl);
+  activeMediaElRef.current = activeMediaEl;
+  const usingWebAudioRef = useRef<boolean>(usingWebAudioCanceler);
+  usingWebAudioRef.current = usingWebAudioCanceler;
+  const liveAcousticRef = useRef<LiveAcousticProfile | null>(null);
+  const lastAudioStateKeyRef = useRef<string>('');
+
+  const spokenIndicesRef = useRef<Set<number>>(new Set());
+  const lastTrackedTimeRef = useRef(0);
+  const busySpeakingRef = useRef(false);
+  const busyUntilMsRef = useRef(0);
+  const localClockAnchorRef = useRef<{ baseTime: number; startedAt: number }>({
+    baseTime: 0,
+    startedAt: 0,
+  });
+
+  useEffect(() => {
+    localClockAnchorRef.current = {
+      baseTime: Number.isFinite(currentTime) ? currentTime : 0,
+      startedAt: performance.now(),
+    };
+  }, [currentTime, cleanKey]);
+
+  // Reset per-video/language playback tracking cleanly
+  useEffect(() => {
+    spokenIndicesRef.current.clear();
+    lastTrackedTimeRef.current = 0;
+    busySpeakingRef.current = false;
+    busyUntilMsRef.current = 0;
+    lastAudioStateKeyRef.current = '';
+    liveAcousticRef.current = null;
+    setActiveSubtitle('');
+    setIsSpeaking(false);
+    stopDubbingForOwner(ownerId);
+  }, [cleanKey, language, ownerId]);
+
+  // Keep video screen clean if captions are unavailable on a silent/music clip (never show error banners)
+  useEffect(() => {
+    if (noCaptionsFound) {
+      setActiveSubtitle('');
+    }
+  }, [noCaptionsFound]);
+
+  // Optional: If YouTube is playing in dub mode, attempt CORS audio stream separation so YouTube keeps 100% BGM with 0% speech leak
+  useEffect(() => {
+    setYtBgmSeparatedActive(false);
+    if (nativeVideoEl || !youtubeId || !dubModeRequested || !isPlaying) {
+      if (ytBgmAudioRef.current) {
+        ytBgmAudioRef.current.pause();
+        ytBgmAudioRef.current.src = '';
+      }
+      return;
+    }
+
+    let cancelled = false;
+    void fetchBrowserYoutubeAudioStream(youtubeId).then((streamUrl) => {
+      if (cancelled || !streamUrl) return;
+      if (!ytBgmAudioRef.current) {
+        const el = new Audio();
+        el.crossOrigin = 'anonymous';
+        el.preload = 'auto';
+        ytBgmAudioRef.current = el;
+      }
+      const el = ytBgmAudioRef.current;
+      el.src = streamUrl;
+      el.currentTime = currentTimeRef.current || 0;
+      el.oncanplay = () => {
+        if (cancelled) return;
+        setYtBgmSeparatedActive(true);
+        if (isPlayingRef.current && !isMutedRef.current) {
+          el.play().catch(() => {
+            setYtBgmSeparatedActive(false);
+          });
+        }
+      };
+      el.onerror = () => {
+        if (!cancelled) setYtBgmSeparatedActive(false);
+      };
+    });
+
+    return () => {
+      cancelled = true;
+      if (ytBgmAudioRef.current) {
+        ytBgmAudioRef.current.pause();
+      }
+    };
+  }, [nativeVideoEl, youtubeId, dubModeRequested, isPlaying]);
+
+  // Sync optional separated YouTube BGM audio clock cleanly to YouTube player time
+  useEffect(() => {
+    if (!ytBgmSeparatedActive || !ytBgmAudioRef.current) return;
+    const el = ytBgmAudioRef.current;
+    if (isPlaying && !isMuted) {
+      if (el.paused) el.play().catch(() => {});
+      if (Math.abs(el.currentTime - currentTime) > 0.25) {
+        try {
+          el.currentTime = currentTime;
+        } catch {
+          // ignore
+        }
+      }
+    } else {
+      el.pause();
+    }
+  }, [ytBgmSeparatedActive, isPlaying, isMuted, currentTime]);
+
+  // Attach/switch Web Audio vocal canceler on active media element (native <video> OR separated YouTube BGM <audio>)
+  useEffect(() => {
+    const active = Boolean(dubModeRequested && isPlaying);
+    const attached = setNativeVocalCancelerMode(activeMediaEl, active, isMuted);
+
+    if (attached && activeMediaEl) {
+      activeMediaEl.muted = isMuted;
+      activeMediaEl.volume = 1;
+    }
+
+    if (ytBgmSeparatedActive && !nativeVideoEl && active) {
+      // Separated CORS audio provides 100% BGM -> keep YouTube iframe permanently muted!
+      onSilenceRef.current?.(true, 0);
+    } else if (nativeVideoEl) {
+      onSilenceRef.current?.(isMuted, isMuted ? 0 : 100);
+    } else {
+      const shouldSilenceYt = Boolean(isMuted || (active && busySpeakingRef.current));
+      onSilenceRef.current?.(shouldSilenceYt, shouldSilenceYt ? 0 : 100);
+    }
+
+    if (!active) {
+      busySpeakingRef.current = false;
+      busyUntilMsRef.current = 0;
+      setIsSpeaking(false);
+      if (!noCaptionsFound) setActiveSubtitle('');
+      stopDubbingForOwner(ownerId);
+    }
+
+    return () => {
+      if (!active) return;
+      stopDubbingForOwner(ownerId);
+      setNativeVocalCancelerMode(activeMediaEl, false, isMutedRef.current);
+      onSilenceRef.current?.(isMutedRef.current, isMutedRef.current ? 0 : 100);
+    };
+  }, [activeMediaEl, nativeVideoEl, ytBgmSeparatedActive, dubModeRequested, isPlaying, isMuted, ownerId, noCaptionsFound]);
+
+  // 50ms Live F0 pitch & speaker classifier on active audio (immediate voice match on frame #1!)
+  useEffect(() => {
+    if (!activeMediaEl || !dubModeRequested || !isPlaying) return;
+    const id = window.setInterval(() => {
+      const sampled = sampleNativeAcousticState(activeMediaEl);
+      if (sampled) {
+        liveAcousticRef.current = sampled;
+      }
+    }, 50);
+    return () => window.clearInterval(id);
+  }, [activeMediaEl, dubModeRequested, isPlaying]);
+
+  // ZERO-DELAY STARTUP: Fetch transcript & pre-warm first 4 Neural MP3s immediately on mount!
+  useEffect(() => {
+    if (!cleanKey || language === 'original') {
+      if (language === 'original') setTranscript(null);
+      setIsLoading(false);
+      return;
+    }
+
+    let cancelled = false;
+    setIsLoading(true);
+    void fetchVideoTranscript({
+      dubKey: cleanKey,
+      videoId,
+      youtubeId,
+      targetLang: language,
+      title,
+      description,
+      creatorName,
+    }).then((payload) => {
+      if (cancelled) return;
+      setIsLoading(false);
+      setTranscript(payload);
+      if (payload?.segments?.length) {
+        const userManual = hasManualVideoVoiceGender(cleanKey);
+        payload.segments.slice(0, 4).forEach((seg, idx) => {
+          if (seg.translatedText) {
+            const timing = computeSegmentTiming(seg, payload.segments[idx + 1], seg.translatedText);
+            void prefetchTtsAudioUrl(
+              seg.translatedText,
+              language,
+              userManual ? genderRef.current : seg.gender || genderRef.current,
+              seg.ageGroup || 'adult',
+              seg.voiceTone || 'medium',
+              seg.speakerId ?? 0,
+              seg.emotion || 'neutral',
+              Boolean(seg.breathBefore),
+              timing.ratePctHint
+            );
+          }
+        });
+      }
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [cleanKey, videoId, youtubeId, language, title, description, creatorName]);
+
+  // Precision 25ms lip-sync + multi-speaker + emotion/breath + zero-leak BGM preserver loop
+  const readyTranscriptKey =
+    transcript && transcript.hasTimestampedCaptions && transcript.segments.length > 0
+      ? `v6:${cleanKey}:${language}:${transcript.segments.length}`
+      : '';
+
+  useEffect(() => {
+    const initialTranscript = transcriptRef.current;
+    if (!cleanKey || language === 'original' || !isPlaying || isMuted || !readyTranscriptKey || !initialTranscript?.segments?.length) {
+      return;
+    }
+
+    const cacheKey = `v6:${cleanKey}:${language}`;
+    let cancelled = false;
+    let nextLookaheadTimer: number | null = null;
+
+    const resolveSpeakerVoice = (seg: TranscriptSegment) => {
+      const manual = hasManualVideoVoiceGender(cleanKeyRef.current);
+      const live = liveAcousticRef.current;
+      // Live acoustic F0 pitch & F0-cluster speaker ID override flat captions so females always stay female and 2-3+ people sound distinct!
+      const g: VideoVoiceGender = manual ? genderRef.current : live?.gender || seg.gender || genderRef.current;
+      const age: VideoVoiceAgeGroup = seg.ageGroup && seg.ageGroup !== 'adult' ? seg.ageGroup : live?.ageGroup || seg.ageGroup || 'adult';
+      const tone: VideoVoiceTone = seg.voiceTone && seg.voiceTone !== 'medium' ? seg.voiceTone : live?.voiceTone || seg.voiceTone || 'medium';
+      const spId: number = live && live.speakerId > 0 ? live.speakerId : seg.speakerId ?? live?.speakerId ?? 0;
+      const emotion: VideoVoiceEmotion = seg.emotion || 'neutral';
+      const breathBefore = Boolean(seg.breathBefore);
+      return { g, age, tone, spId, emotion, breathBefore };
+    };
+
+    const pushYtAudioGate = (silence: boolean, vol: number) => {
+      if (isMutedRef.current) return;
+      if (usingWebAudioRef.current) return;
+      const key = `${silence ? 1 : 0}:${vol}`;
+      if (lastAudioStateKeyRef.current === key) return;
+      lastAudioStateKeyRef.current = key;
+      onSilenceRef.current?.(silence, vol);
+    };
+
+    const ensureWindowTranslated = (segs: TranscriptSegment[], aroundIdx: number) => {
+      const windowStart = Math.max(0, aroundIdx);
+      const lookaheadEnd = Math.min(segs.length, windowStart + 16);
+      let firstUntranslated = -1;
+      for (let i = windowStart; i < lookaheadEnd; i++) {
+        const t = segs[i]?.translatedText;
+        if (!t || !isAlreadyTargetScript(t, language)) {
+          firstUntranslated = i;
+          break;
+        }
+      }
+      if (firstUntranslated === -1) return;
+
+      const batchKey = `${cacheKey}:${Math.floor(firstUntranslated / 12)}`;
+      if (windowTranslateInflight.has(batchKey)) return;
+      windowTranslateInflight.add(batchKey);
+
+      void translateSegmentRange(segs, firstUntranslated, 12, language)
+        .then((nextSegs) => {
+          if (cancelled) return;
+          const base = transcriptRef.current || initialTranscript;
+          const nextPayload: TranscriptPayload = {
+            ...base,
+            segments: nextSegs,
+          };
+          transcriptRef.current = nextPayload;
+          transcriptCache.set(cacheKey, nextPayload);
+          nextSegs.slice(firstUntranslated, firstUntranslated + 4).forEach((s, offsetIdx) => {
+            if (s.translatedText) {
+              const v = resolveSpeakerVoice(s);
+              const t = computeSegmentTiming(s, nextSegs[firstUntranslated + offsetIdx + 1], s.translatedText);
+              void prefetchTtsAudioUrl(s.translatedText, language, v.g, v.age, v.tone, v.spId, v.emotion, v.breathBefore, t.ratePctHint);
+            }
+          });
+        })
+        .finally(() => {
+          windowTranslateInflight.delete(batchKey);
+        });
+    };
+
+    const getEstimatedPlaybackSec = (): number => {
+      const elapsedSinceAnchor = (performance.now() - localClockAnchorRef.current.startedAt) / 1000;
+      return currentTimeRef.current > 0
+        ? localClockAnchorRef.current.baseTime + Math.min(elapsedSinceAnchor, 2.5)
+        : Math.min(elapsedSinceAnchor, 120);
+    };
+
+    const tickSync = () => {
+      if (cancelled || !isPlayingRef.current || isMutedRef.current) return;
+      const segments = transcriptRef.current?.segments || initialTranscript.segments;
+      if (!segments.length) return;
+
+      const estimatedTime = getEstimatedPlaybackSec();
+
+      if (estimatedTime < lastTrackedTimeRef.current - 2.0) {
+        spokenIndicesRef.current.clear();
+        busySpeakingRef.current = false;
+        setNativeVocalSpeaking(activeMediaElRef.current, false);
+        pushYtAudioGate(false, 100);
+      }
+      lastTrackedTimeRef.current = estimatedTime;
+
+      let targetIdx = -1;
+      let nextUpcomingIdx = -1;
+      for (let i = 0; i < segments.length; i++) {
+        const s = segments[i];
+        if (s.startSec > estimatedTime + 0.12 && nextUpcomingIdx === -1) {
+          nextUpcomingIdx = i;
+        }
+        if (estimatedTime + 0.14 >= s.startSec && estimatedTime <= s.endSec + 0.25) {
+          targetIdx = i;
+        }
+      }
+
+      if (targetIdx === -1 && estimatedTime < 1.2 && segments[0] && segments[0].startSec <= 1.2) {
+        targetIdx = 0;
+      }
+
+      if (!busySpeakingRef.current) {
+        const nextCue = nextUpcomingIdx !== -1 ? segments[nextUpcomingIdx] : null;
+        const timeUntilNext = nextCue ? nextCue.startSec - estimatedTime : 999;
+        // Tightened gate: background sound pops right back whenever >= 0.14s gap, never stays silenced unnecessarily!
+        if (targetIdx === -1 && timeUntilNext >= 0.14) {
+          pushYtAudioGate(false, 100);
+        } else if (timeUntilNext < 0.06 || targetIdx !== -1) {
+          pushYtAudioGate(true, 0);
+        }
+      }
+
+      if (targetIdx === -1) {
+        if (nextUpcomingIdx !== -1 && nextLookaheadTimer === null) {
+          const waitMs = Math.max(12, (segments[nextUpcomingIdx].startSec - estimatedTime - 0.12) * 1000);
+          if (waitMs <= 1200) {
+            nextLookaheadTimer = window.setTimeout(() => {
+              nextLookaheadTimer = null;
+              if (!cancelled) tickSync();
+            }, waitMs);
+          }
+        }
+        return;
+      }
+
+      ensureWindowTranslated(segments, targetIdx);
+
+      if (spokenIndicesRef.current.has(targetIdx)) return;
+      if (busySpeakingRef.current && performance.now() < busyUntilMsRef.current) return;
+
+      const seg = segments[targetIdx];
+      const phraseToSpeak = seg.translatedText || seg.originalText;
+      if (!phraseToSpeak) return;
+
+      const voice = resolveSpeakerVoice(seg);
+      spokenIndicesRef.current.add(targetIdx);
+      busySpeakingRef.current = true;
+      busyUntilMsRef.current = performance.now() + 8500;
+      setActiveSubtitle(phraseToSpeak);
+
+      const nextSeg = segments[targetIdx + 1];
+      const { targetWindowSec, ratePctHint } = computeSegmentTiming(seg, nextSeg, phraseToSpeak);
+
+      for (let k = 1; k <= 4; k++) {
+        const upcoming = segments[targetIdx + k];
+        if (upcoming?.translatedText) {
+          const upV = resolveSpeakerVoice(upcoming);
+          const upT = computeSegmentTiming(upcoming, segments[targetIdx + k + 1], upcoming.translatedText);
+          void prefetchTtsAudioUrl(upcoming.translatedText, language, upV.g, upV.age, upV.tone, upV.spId, upV.emotion, upV.breathBefore, upT.ratePctHint);
+        }
+      }
+
+      void playDubbedPhrase({
+        ownerId,
+        text: phraseToSpeak,
+        lang: language,
+        gender: voice.g,
+        ageGroup: voice.age,
+        voiceTone: voice.tone,
+        speakerId: voice.spId,
+        emotion: voice.emotion,
+        breathBefore: voice.breathBefore,
+        ratePctHint,
+        targetWindowSec,
+        speakerWordsPerSec: seg.wordsPerSec,
+        segStartSec: seg.startSec,
+        segEndSec: seg.endSec,
+        getLiveTime: getEstimatedPlaybackSec,
+        onStart: () => {
+          if (cancelled) return;
+          setIsSpeaking(true);
+          setNativeVocalSpeaking(activeMediaElRef.current, true);
+          pushYtAudioGate(true, 0);
+        },
+        onFinish: () => {
+          busySpeakingRef.current = false;
+          busyUntilMsRef.current = 0;
+          setNativeVocalSpeaking(activeMediaElRef.current, false);
+          if (!cancelled) {
+            setIsSpeaking(false);
+            const curT = getEstimatedPlaybackSec();
+            const curSegs = transcriptRef.current?.segments || segments;
+            const gapBeforeNext = curSegs[targetIdx + 1] ? curSegs[targetIdx + 1].startSec - curT >= 0.14 : true;
+            if (gapBeforeNext) {
+              pushYtAudioGate(false, 100);
+            }
+            window.setTimeout(() => {
+              if (!cancelled) tickSync();
+            }, 10);
+          }
+        },
+      });
+    };
+
+    tickSync();
+    const timer = window.setInterval(tickSync, 25);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+      if (nextLookaheadTimer !== null) {
+        window.clearTimeout(nextLookaheadTimer);
+      }
+      setNativeVocalSpeaking(activeMediaElRef.current, false);
+      stopDubbingForOwner(ownerId);
+    };
+  }, [cleanKey, language, gender, isPlaying, isMuted, readyTranscriptKey, ownerId]);
+
+  return {
+    language,
+    setLanguage,
+    sourceLang,
+    gender,
+    setGender,
+    silenceOriginalAudio,
+    hardMuteOriginalVideo,
+    duckVolume,
+    activeSubtitle,
+    isLoading,
+    isSpeaking,
+  };
+}

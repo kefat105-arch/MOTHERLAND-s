@@ -48,6 +48,15 @@ import { FireRichText } from './fire/FireRichText';
 import type { CreatorProfileTarget } from './CreatorProfileModal';
 import { CollapsibleDescription } from './common/ExpandableTranslatableText';
 import { VideoBrandOverlay } from './common/VideoBrandOverlay';
+import {
+  canUseNativeVocalCanceler,
+  prefetchVideoDubbing,
+  useVideoVoiceDubbing,
+} from '../services/videoVoiceDubbingService';
+import {
+  VideoVoiceLanguageMenuItem,
+  VideoDubbingSubtitleBar,
+} from './video/VideoVoiceMenuSection';
 
 interface ShortsPlayerModalProps {
   isOpen: boolean;
@@ -147,6 +156,11 @@ export const ShortsPlayerModal: React.FC<ShortsPlayerModalProps> = ({
   useBackHandler('shorts-player-modal', isOpen, onClose, 70);
 
   const wasOpenRef = useRef(false);
+  const silenceOriginalRef = useRef(false);
+  const hardMuteOriginalRef = useRef(false);
+  const duckVolumeRef = useRef(100);
+  const isMutedRef = useRef(isMuted);
+  isMutedRef.current = isMuted;
 
   useEffect(() => {
     const strictIncoming = filterStrictShorts(shorts);
@@ -360,7 +374,7 @@ export const ShortsPlayerModal: React.FC<ShortsPlayerModalProps> = ({
           autoplay: true,
           controls: false,
           loop: !currentShort.isLive,
-          mute: isMuted,
+          mute: isMutedRef.current || silenceOriginalRef.current,
         });
         ytSlotInitialSrcRef.current[activeSlot] = url;
         ytSlotBoundVideoIdRef.current[activeSlot] = targetYtId;
@@ -374,20 +388,37 @@ export const ShortsPlayerModal: React.FC<ShortsPlayerModalProps> = ({
         if (ytSlotBoundVideoIdRef.current[activeSlot] === targetYtId) {
           // Pre-cued slot! Instant unmute/play/restart without network re-bootstrap
           sendYTCommand(iframe, 'seekTo', [0, true]);
-          sendYTCommand(iframe, isMuted ? 'mute' : 'unMute');
+          if (isMutedRef.current || silenceOriginalRef.current) {
+            sendYTCommand(iframe, 'setVolume', [0]);
+            sendYTCommand(iframe, 'mute');
+          } else {
+            sendYTCommand(iframe, 'setVolume', [duckVolumeRef.current]);
+            sendYTCommand(iframe, 'unMute');
+          }
           sendYTCommand(iframe, 'playVideo');
         } else {
           ytSlotBoundVideoIdRef.current[activeSlot] = targetYtId;
           ytSlotReadyIdRef.current[activeSlot] = '';
           sendYTCommand(iframe, 'loadVideoById', [{ videoId: targetYtId, startSeconds: 0 }]);
-          sendYTCommand(iframe, isMuted ? 'mute' : 'unMute');
+          if (isMutedRef.current || silenceOriginalRef.current) {
+            sendYTCommand(iframe, 'setVolume', [0]);
+            sendYTCommand(iframe, 'mute');
+          } else {
+            sendYTCommand(iframe, 'setVolume', [duckVolumeRef.current]);
+            sendYTCommand(iframe, 'unMute');
+          }
         }
       }
     } else if (!isYouTube && videoSlotRefs.current[activeSlot]) {
       const vid = videoSlotRefs.current[activeSlot];
       if (vid) {
         vid.playbackRate = playbackRate;
-        vid.muted = isMuted;
+        vid.muted = isMutedRef.current || hardMuteOriginalRef.current;
+        vid.volume = canUseNativeVocalCanceler(vid)
+          ? 1
+          : hardMuteOriginalRef.current
+          ? 0
+          : duckVolumeRef.current / 100;
         vid.currentTime = 0;
         vid.play().catch(() => {});
       }
@@ -402,9 +433,17 @@ export const ShortsPlayerModal: React.FC<ShortsPlayerModalProps> = ({
       videoSlotRefs.current[preloadSlot]!.pause();
     }
 
-    // 2) After short settle delay (220ms) so active video gets full startup bandwidth, pre-cue nextShort!
+    // 2) After short settle delay (220ms) so active video gets full startup bandwidth, pre-cue nextShort + dubbing!
     const preloadTimer = window.setTimeout(() => {
       if (!nextShortItem) return;
+      prefetchVideoDubbing({
+        dubKey: nextShortItem.youtubeId || nextShortItem.id,
+        videoId: nextShortItem.id,
+        youtubeId: nextShortItem.youtubeId,
+        title: nextShortItem.title,
+        description: nextShortItem.caption,
+        creatorName: nextShortItem.creator.name,
+      });
       if (nextShortItem.source === 'youtube' && nextShortItem.youtubeId && isOnline) {
         const nextYtId = nextShortItem.youtubeId;
         if (!ytSlotInitialSrcRef.current[preloadSlot]) {
@@ -466,9 +505,21 @@ export const ShortsPlayerModal: React.FC<ShortsPlayerModalProps> = ({
   useEffect(() => {
     if (!isOpen || !currentShort) return;
     if (isYouTube) {
-      sendYTCommand(ytSlotRefs.current[activeSlot], isMuted ? 'mute' : 'unMute');
+      if (isMuted || silenceOriginalRef.current) {
+        sendYTCommand(ytSlotRefs.current[activeSlot], 'setVolume', [0]);
+        sendYTCommand(ytSlotRefs.current[activeSlot], 'mute');
+      } else {
+        sendYTCommand(ytSlotRefs.current[activeSlot], 'setVolume', [duckVolumeRef.current]);
+        sendYTCommand(ytSlotRefs.current[activeSlot], 'unMute');
+      }
     } else if (videoSlotRefs.current[activeSlot]) {
-      videoSlotRefs.current[activeSlot]!.muted = isMuted;
+      const vid = videoSlotRefs.current[activeSlot]!;
+      vid.muted = isMuted || hardMuteOriginalRef.current;
+      vid.volume = canUseNativeVocalCanceler(vid)
+        ? 1
+        : hardMuteOriginalRef.current
+        ? 0
+        : duckVolumeRef.current / 100;
     }
   }, [isOpen, isMuted, activeSlot, isYouTube, currentShort?.id]);
 
@@ -489,6 +540,13 @@ export const ShortsPlayerModal: React.FC<ShortsPlayerModalProps> = ({
               setIsPlaying(true);
               setIsBuffering(false);
               setFrameReady(true);
+              if (silenceOriginalRef.current || isMutedRef.current) {
+                sendYTCommand(ytSlotRefs.current[activeSlot], 'setVolume', [0]);
+                sendYTCommand(ytSlotRefs.current[activeSlot], 'mute');
+              } else if (duckVolumeRef.current < 100) {
+                sendYTCommand(ytSlotRefs.current[activeSlot], 'setVolume', [duckVolumeRef.current]);
+                sendYTCommand(ytSlotRefs.current[activeSlot], 'unMute');
+              }
               if (targetYtId) ytSlotReadyIdRef.current[activeSlot] = targetYtId;
               if (currentShort && metricLoggedKeyRef.current !== currentShort.id) {
                 metricLoggedKeyRef.current = currentShort.id;
@@ -509,7 +567,9 @@ export const ShortsPlayerModal: React.FC<ShortsPlayerModalProps> = ({
               ytSlotReadyIdRef.current[activeSlot] = targetYtId;
             }
           }
-          if (typeof activeParsed.muted === 'boolean') setIsMuted(activeParsed.muted);
+          if (typeof activeParsed.muted === 'boolean' && !silenceOriginalRef.current) {
+            setIsMuted(activeParsed.muted);
+          }
         }
         return;
       }
@@ -526,6 +586,44 @@ export const ShortsPlayerModal: React.FC<ShortsPlayerModalProps> = ({
     window.addEventListener('message', onMessage);
     return () => window.removeEventListener('message', onMessage);
   }, [isOpen, activeSlot, preloadSlot, currentIndex, currentShort?.id, currentShort?.youtubeId, nextShortItem?.youtubeId]);
+
+  const shortDubKey = currentShort ? currentShort.youtubeId || currentShort.id : null;
+  const { language: shortVoiceLang, silenceOriginalAudio, hardMuteOriginalVideo, activeSubtitle: shortActiveSubtitle } = useVideoVoiceDubbing({
+    dubKey: isOpen ? shortDubKey : null,
+    videoId: currentShort?.id,
+    youtubeId: currentShort?.youtubeId,
+    title: currentShort?.title,
+    description: currentShort?.caption,
+    creatorName: currentShort?.creator.name,
+    isPlaying: Boolean(isOpen && currentShort && isPlaying && (!isYouTube || isOnline)),
+    isMuted,
+    currentTime,
+    nativeVideoEl: isOpen && !isYouTube ? videoSlotRefs.current[activeSlot] : null,
+    onDuckVideoAudio: (silence, volumeLevel) => {
+      silenceOriginalRef.current = silence;
+      const vol = silence ? 0 : volumeLevel ?? 100;
+      duckVolumeRef.current = vol;
+      const ytFrame = ytSlotRefs.current[activeSlot];
+      if (isYouTube && ytFrame) {
+        if (silence || isMutedRef.current) {
+          sendYTCommand(ytFrame, 'setVolume', [0]);
+          sendYTCommand(ytFrame, 'mute');
+        } else {
+          sendYTCommand(ytFrame, 'setVolume', [vol]);
+          sendYTCommand(ytFrame, 'unMute');
+        }
+      }
+      const vidEl = videoSlotRefs.current[activeSlot];
+      if (vidEl && !canUseNativeVocalCanceler(vidEl)) {
+        vidEl.volume = vol / 100;
+        vidEl.muted = isMutedRef.current || silence;
+      }
+    },
+  });
+  useEffect(() => {
+    silenceOriginalRef.current = silenceOriginalAudio;
+    hardMuteOriginalRef.current = hardMuteOriginalVideo;
+  }, [silenceOriginalAudio, hardMuteOriginalVideo]);
 
   const goNext = useCallback(() => {
     if (currentIndex < items.length - 1) {
@@ -1108,6 +1206,13 @@ export const ShortsPlayerModal: React.FC<ShortsPlayerModalProps> = ({
                           [{ videoId: slotShort.youtubeId, startSeconds: 0 }]
                         );
                       }
+                      if (isActive && (silenceOriginalRef.current || isMutedRef.current)) {
+                        sendYTCommand(ytSlotRefs.current[slot], 'setVolume', [0]);
+                        sendYTCommand(ytSlotRefs.current[slot], 'mute');
+                      } else if (isActive && duckVolumeRef.current < 100) {
+                        sendYTCommand(ytSlotRefs.current[slot], 'setVolume', [duckVolumeRef.current]);
+                        sendYTCommand(ytSlotRefs.current[slot], 'unMute');
+                      }
                     }}
                     title={slotShort?.title || 'Small Video'}
                     allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
@@ -1127,7 +1232,7 @@ export const ShortsPlayerModal: React.FC<ShortsPlayerModalProps> = ({
                     preload="auto"
                     loop
                     playsInline
-                    muted={!isActive || isMuted}
+                    muted={!isActive || isMuted || hardMuteOriginalVideo}
                     onError={() => {
                       if (slotShort.videoUrl) {
                         void resolveOfflineMediaUrl(slotShort.videoUrl, true).then((blobUrl) => {
@@ -1240,6 +1345,12 @@ export const ShortsPlayerModal: React.FC<ShortsPlayerModalProps> = ({
               />
             </div>
           ))}
+
+          <VideoDubbingSubtitleBar
+            text={shortActiveSubtitle}
+            language={shortVoiceLang}
+            className="bottom-28 inset-x-4 z-30"
+          />
 
           {/* Honest Quota / Feed Exhaustion Notice ONLY when genuine */}
           {atFeedBoundary && exhaustedNotice && (
@@ -1585,6 +1696,40 @@ export const ShortsPlayerModal: React.FC<ShortsPlayerModalProps> = ({
 
             {moreMenuOpen && (
               <div className="absolute right-12 bottom-0 w-48 rounded-2xl ml-glass-elevated py-1.5 text-xs text-[var(--text-primary)] z-40">
+                <VideoVoiceLanguageMenuItem
+                  dubKey={shortDubKey}
+                  title={currentShort.title}
+                  description={currentShort.caption}
+                  creatorName={currentShort.creator.name}
+                  variant="glass"
+                  onAfterSelect={(lang) => {
+                    if (lang !== 'original') {
+                      if (isMuted) setIsMuted(false);
+                      const ytFrame = ytSlotRefs.current[activeSlot];
+                      if (isYouTube && ytFrame) {
+                        sendYTCommand(ytFrame, 'setVolume', [0]);
+                        sendYTCommand(ytFrame, 'mute');
+                      }
+                      const vidEl = videoSlotRefs.current[activeSlot];
+                      if (vidEl) {
+                        vidEl.volume = 0;
+                        vidEl.muted = true;
+                      }
+                    } else {
+                      const ytFrame = ytSlotRefs.current[activeSlot];
+                      if (isYouTube && ytFrame) {
+                        sendYTCommand(ytFrame, 'setVolume', [100]);
+                        if (!isMutedRef.current) sendYTCommand(ytFrame, 'unMute');
+                      }
+                      const vidEl = videoSlotRefs.current[activeSlot];
+                      if (vidEl) {
+                        vidEl.volume = 1;
+                        vidEl.muted = isMutedRef.current;
+                      }
+                    }
+                  }}
+                  onDone={() => setMoreMenuOpen(false)}
+                />
                 <button
                   type="button"
                   data-testid={`short-offline-save-${currentShort.id}`}
