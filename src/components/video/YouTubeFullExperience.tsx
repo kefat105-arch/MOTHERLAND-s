@@ -371,7 +371,7 @@ export const YouTubeFullExperience: React.FC<YouTubeFullExperienceProps> = ({
     ytMetricLoggedIdRef.current = '';
     setYtFrameReady(false);
     setYtIsPlaying(true);
-    setYtIsBuffering(true);
+    setYtIsBuffering(false);
     setYtCurrentTime(0);
     setWatchMoreMenuOpen(false);
     if (activeVideo.thumbnailUrl) warmVideoThumbnail(activeVideo.thumbnailUrl);
@@ -431,7 +431,7 @@ export const YouTubeFullExperience: React.FC<YouTubeFullExperienceProps> = ({
     const revealTimer = window.setTimeout(() => {
       setYtFrameReady(true);
       setYtIsBuffering(false);
-    }, 2400);
+    }, 90);
 
     setActionNotice(null);
     getYouTubeVideoComments(activeVideo.videoId, 15).then((cmts) => {
@@ -1384,8 +1384,11 @@ export const YouTubeFullExperience: React.FC<YouTubeFullExperienceProps> = ({
                       ref={ytWatchIframeRef}
                       key="yt-experience-persistent-watch-iframe"
                       src={ytBaseWatchSrc}
+                      loading="eager"
                       onLoad={() => {
                         registerYTListeningHandshake(ytWatchIframeRef.current, 200);
+                        setYtFrameReady(true);
+                        setYtIsBuffering(false);
                         if (
                           activeVideo.videoId &&
                           ytWatchBoundIdRef.current &&
@@ -1411,11 +1414,8 @@ export const YouTubeFullExperience: React.FC<YouTubeFullExperienceProps> = ({
                     />
                   ) : null}
                   <VideoBrandOverlay
-                    mode={ytIsPlaying && ytIsBuffering ? 'buffering' : 'paused'}
-                    visible={
-                      isOnline &&
-                      ((!ytIsPlaying && ytFrameReady) || (ytIsPlaying && ytIsBuffering && !ytFrameReady))
-                    }
+                    mode="paused"
+                    visible={isOnline && !ytIsPlaying && ytFrameReady}
                     interactive={!ytIsPlaying}
                     onResume={() => sendYTCommand(ytWatchIframeRef.current, 'playVideo')}
                   />
@@ -1612,10 +1612,6 @@ export const YouTubeFullExperience: React.FC<YouTubeFullExperienceProps> = ({
                               onAfterSelect={(lang) => {
                                 if (lang !== 'original') {
                                   if (ytIsMuted) setYtIsMuted(false);
-                                  if (ytWatchIframeRef.current) {
-                                    sendYTCommand(ytWatchIframeRef.current, 'setVolume', [0]);
-                                    sendYTCommand(ytWatchIframeRef.current, 'mute');
-                                  }
                                 } else if (ytWatchIframeRef.current) {
                                   sendYTCommand(ytWatchIframeRef.current, 'setVolume', [100]);
                                   if (!ytIsMutedRef.current) {

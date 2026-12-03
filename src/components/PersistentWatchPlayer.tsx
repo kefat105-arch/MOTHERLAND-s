@@ -10,6 +10,7 @@ import {
   recordVideoSwitchMetric,
 } from '../utils/youtubePlayerBridge';
 import { warmVideoThumbnail } from '../utils/videoShareLinks';
+import { warmVideoStreamFast } from '../utils/instantVideoPreloader';
 import { recordWatchedSuppression } from '../services/watchSuppression';
 import { VideoBrandOverlay } from './common/VideoBrandOverlay';
 import {
@@ -122,8 +123,9 @@ export const PersistentWatchPlayer: React.FC<PersistentWatchPlayerProps> = ({
     }
 
     setFrameReady(false);
-    setIsBuffering(true);
+    setIsBuffering(false);
     if (video.thumbnailUrl) warmVideoThumbnail(video.thumbnailUrl);
+    if (!isYouTube && video.videoUrl) warmVideoStreamFast(video.videoUrl);
 
     if (isYouTube && video.youtubeId) {
       if (!ytBaseEmbedUrl) {
@@ -159,11 +161,11 @@ export const PersistentWatchPlayer: React.FC<PersistentWatchPlayerProps> = ({
       setYtBaseEmbedUrl('');
     }
 
-    // Safety reveal fallback if a sandboxed iframe blocks postMessage infoDelivery
+    // Immediate frame reveal fallback (90ms) so thumbnail poster never delays active video display
     const revealTimer = window.setTimeout(() => {
       setFrameReady(true);
       setIsBuffering(false);
-    }, 2400);
+    }, 90);
 
     return () => window.clearTimeout(revealTimer);
   }, [video?.id, video?.youtubeId, isYouTube]);
@@ -177,19 +179,23 @@ export const PersistentWatchPlayer: React.FC<PersistentWatchPlayerProps> = ({
     }
   }, [video?.id, isYouTube, isOnline]);
 
-  // Preload upNextVideo thumbnail + speech captions & TTS for zero-delay transition
+  // Preload upNextVideo thumbnail + native stream + speech captions & TTS for zero-delay transition
   useEffect(() => {
     if (!upNextVideo) return;
     warmVideoThumbnail(upNextVideo.thumbnailUrl);
+    if (upNextVideo.source !== 'youtube' && upNextVideo.videoUrl) {
+      warmVideoStreamFast(upNextVideo.videoUrl);
+    }
     prefetchVideoDubbing({
       dubKey: upNextVideo.youtubeId || upNextVideo.id,
       videoId: upNextVideo.id,
       youtubeId: upNextVideo.youtubeId,
+      mediaUrl: upNextVideo.source !== 'youtube' ? upNextVideo.videoUrl : undefined,
       title: upNextVideo.title,
       description: upNextVideo.description,
       creatorName: upNextVideo.channel.title,
     });
-  }, [upNextVideo?.id, upNextVideo?.youtubeId, upNextVideo?.thumbnailUrl]);
+  }, [upNextVideo?.id, upNextVideo?.youtubeId, upNextVideo?.thumbnailUrl, upNextVideo?.videoUrl, upNextVideo?.source]);
 
   // Accurate meaningful watch progress reporting (>= 8s or >= 25%) for both guests & signed-in users
   useEffect(() => {
@@ -363,6 +369,7 @@ export const PersistentWatchPlayer: React.FC<PersistentWatchPlayerProps> = ({
     dubKey,
     videoId: video?.id,
     youtubeId: video?.youtubeId,
+    mediaUrl: video && !isYouTube ? video.videoUrl : undefined,
     title: video?.title,
     description: video?.description,
     creatorName: video?.channel.title,
@@ -463,8 +470,7 @@ export const PersistentWatchPlayer: React.FC<PersistentWatchPlayerProps> = ({
         zIndex: 35,
       };
 
-  const showBrandOverlay =
-    !showFloatingMiniBar && ((!isPlaying && frameReady) || (isPlaying && isBuffering && !frameReady));
+  const showBrandOverlay = !showFloatingMiniBar && !isPlaying && frameReady;
 
   return (
     <>
@@ -577,8 +583,11 @@ export const PersistentWatchPlayer: React.FC<PersistentWatchPlayerProps> = ({
             ref={ytIframeRef}
             key="yt-watch-persistent-iframe"
             src={ytBaseEmbedUrl}
+            loading="eager"
             onLoad={() => {
               registerYTListeningHandshake(ytIframeRef.current, 100);
+              setFrameReady(true);
+              setIsBuffering(false);
               if (video.youtubeId && ytBoundVideoIdRef.current && ytBoundVideoIdRef.current !== video.youtubeId) {
                 sendYTCommand(ytIframeRef.current, 'loadVideoById', [
                   { videoId: video.youtubeId, startSeconds: 0 },
@@ -621,11 +630,14 @@ export const PersistentWatchPlayer: React.FC<PersistentWatchPlayerProps> = ({
               if (showFloatingMiniBar) onExpand();
               else togglePlayPause();
             }}
+            onLoadedData={() => {
+              setFrameReady(true);
+              setIsBuffering(false);
+            }}
             onCanPlay={() => {
               setFrameReady(true);
               setIsBuffering(false);
             }}
-            onWaiting={() => setIsBuffering(true)}
             onPlaying={() => {
               setIsPlaying(true);
               setIsBuffering(false);
@@ -655,9 +667,9 @@ export const PersistentWatchPlayer: React.FC<PersistentWatchPlayerProps> = ({
           />
         ) : null}
 
-        {/* MOTHERLAND Branded Pause (Smooth Rotating Logo Ring) & Buffering Overlay */}
+        {/* MOTHERLAND Branded Pause Overlay (Zero buffering spinners) */}
         <VideoBrandOverlay
-          mode={!isPlaying ? 'paused' : 'buffering'}
+          mode="paused"
           visible={showBrandOverlay}
           interactive={!showFloatingMiniBar && !isPlaying}
           onResume={togglePlayPause}

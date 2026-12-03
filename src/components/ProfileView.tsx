@@ -39,6 +39,7 @@ import {
 } from '../utils/motherlandSoundEngine';
 import type {
   UserProfile,
+  PlatformSource,
   Post,
   ShortVideo,
   LongVideo,
@@ -65,7 +66,14 @@ interface ProfileViewProps {
   onEditPost?: (postId: string, content: string, audience?: Post['audience']) => Promise<void> | void;
   onReportPost?: (postId: string, reason: string) => Promise<void> | void;
   onBlockUser?: (userId: string) => Promise<void> | void;
-  onOpenCreator?: (creator: { id: string; name: string; username?: string; avatar?: string; source?: 'motherland' | 'youtube' }) => void;
+  onOpenCreator?: (creator: {
+    id: string;
+    name: string;
+    username?: string;
+    avatar?: string;
+    source?: PlatformSource;
+    channelId?: string;
+  }) => void;
   onOpenAuthModal?: () => void;
   onLogout?: () => void;
   onAccountDeleted?: () => void;
@@ -110,9 +118,6 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
 }) => {
   const [activeTab, setActiveTab] = useState<ProfileTab>('posts');
   const [isEditing, setIsEditing] = useState(false);
-  const [ownerSecretInput, setOwnerSecretInput] = useState('');
-  const [ownerClaimNotice, setOwnerClaimNotice] = useState('');
-  const [isClaimingOwner, setIsClaimingOwner] = useState(false);
   const [accountNotice, setAccountNotice] = useState('');
   const [activeSessions, setActiveSessions] = useState<DeviceSessionInfo[]>([]);
   const [loadingSessions, setLoadingSessions] = useState(false);
@@ -349,25 +354,6 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       setEditError(err?.message || 'Profile update failed.');
     } finally {
       setIsSaving(false);
-    }
-  };
-
-  const handleClaimOwner = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setIsClaimingOwner(true);
-    setOwnerClaimNotice('');
-    try {
-      const res = await api.claimOwner(ownerSecretInput);
-      if (res.success && res.user) {
-        setOwnerClaimNotice('Official Founder & Owner role successfully activated!');
-        onProfileUpdated(res.user);
-      } else {
-        setOwnerClaimNotice(res.message || 'Secret did not match');
-      }
-    } catch (err: any) {
-      setOwnerClaimNotice(err.message || 'Claim error');
-    } finally {
-      setIsClaimingOwner(false);
     }
   };
 
@@ -790,7 +776,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
               ? 'No confirmed friends yet.'
               : activeTab === 'followers'
               ? 'No supporters yet.'
-              : 'You are not supporting any MOTHERLAND creators yet.';
+              : 'You are not supporting any creators yet.';
           if (loadingNetwork) {
             return (
               <div className="py-10 flex justify-center text-[var(--accent-primary)]">
@@ -807,41 +793,69 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
           }
           return (
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              {list.map((person) => (
-                <button
-                  key={person.id}
-                  type="button"
-                  onClick={() =>
-                    onOpenCreator?.({
-                      id: person.id,
-                      name: person.displayName,
-                      username: person.username,
-                      avatar: person.avatar,
-                      source: 'motherland',
-                    })
-                  }
-                  className="ml-glass rounded-2xl p-3 flex items-center gap-3 text-left hover:border-[var(--accent-primary-border)] transition-colors cursor-pointer"
-                >
-                  {person.avatar ? (
-                    <img
-                      src={person.avatar}
-                      alt={person.displayName}
-                      className="w-11 h-11 rounded-xl object-cover border border-[var(--border-subtle)] shrink-0"
-                    />
-                  ) : (
-                    <div className="w-11 h-11 rounded-xl bg-[var(--bg-surface-alt)] border border-[var(--border-subtle)] shrink-0 flex items-center justify-center text-xs font-bold text-[var(--text-primary)]">
-                      {(person.displayName || 'M').slice(0, 1).toUpperCase()}
+              {list.map((person) => {
+                const personSource: PlatformSource = person.followedSource || 'motherland';
+                const sourceLabel =
+                  personSource === 'youtube'
+                    ? 'YouTube'
+                    : personSource === 'tiktok'
+                      ? 'TikTok'
+                      : personSource === 'instagram'
+                        ? 'Instagram'
+                        : personSource === 'facebook'
+                          ? 'Facebook'
+                          : 'MOTHERLAND';
+                return (
+                  <button
+                    key={`${personSource}:${person.id}`}
+                    type="button"
+                    onClick={() =>
+                      onOpenCreator?.({
+                        id: person.followedChannelId || person.id,
+                        name: person.displayName,
+                        username: person.username,
+                        avatar: person.avatar,
+                        source: personSource,
+                        channelId: person.followedChannelId || person.id,
+                      })
+                    }
+                    className="ml-glass rounded-2xl p-3 flex items-center gap-3 text-left hover:border-[var(--accent-primary-border)] transition-colors cursor-pointer"
+                  >
+                    {person.avatar ? (
+                      <img
+                        src={person.avatar}
+                        alt={person.displayName}
+                        referrerPolicy="no-referrer"
+                        className="w-11 h-11 rounded-xl object-cover border border-[var(--border-subtle)] shrink-0"
+                      />
+                    ) : (
+                      <div className="w-11 h-11 rounded-xl bg-[var(--bg-surface-alt)] border border-[var(--border-subtle)] shrink-0 flex items-center justify-center text-xs font-bold text-[var(--text-primary)]">
+                        {(person.displayName || 'M').slice(0, 1).toUpperCase()}
+                      </div>
+                    )}
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-1.5">
+                        <p className="text-xs font-bold text-[var(--text-primary)] truncate">{person.displayName}</p>
+                        {personSource !== 'motherland' && (
+                          <span className="px-1.5 py-0.5 rounded bg-[var(--bg-surface-alt)] border border-[var(--border-subtle)] text-[9px] font-bold text-[var(--text-secondary)] shrink-0">
+                            {sourceLabel}
+                          </span>
+                        )}
+                      </div>
+                      {person.username && (
+                        <p className="text-[11px] text-[var(--text-secondary)] truncate">
+                          @{person.username.replace(/^@+/, '')}
+                        </p>
+                      )}
+                      <p className="text-[10px] text-[var(--text-muted)] mt-0.5 tabular-nums">
+                        {personSource === 'motherland'
+                          ? `${person.followersCount.toLocaleString()} Supporters`
+                          : `${sourceLabel} Creator`}
+                      </p>
                     </div>
-                  )}
-                  <div className="min-w-0 flex-1">
-                    <p className="text-xs font-bold text-[var(--text-primary)] truncate">{person.displayName}</p>
-                    <p className="text-[11px] text-[var(--text-secondary)] truncate">@{person.username}</p>
-                    <p className="text-[10px] text-[var(--text-muted)] mt-0.5 tabular-nums">
-                      {person.followersCount.toLocaleString()} Supporters
-                    </p>
-                  </div>
-                </button>
-              ))}
+                  </button>
+                );
+              })}
             </div>
           );
         })()}
@@ -1181,38 +1195,6 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                 </div>
               </div>
             </div>
-
-            {currentUser.role !== 'owner' && (
-              <div className="bg-[var(--accent-gold-soft)] border border-[var(--accent-gold-border)] rounded-2xl p-5 space-y-3">
-                <h3 className="text-sm font-bold text-[var(--text-primary)] flex items-center gap-2">
-                  <Crown className="w-4 h-4 text-[var(--accent-gold)]" />
-                  Claim MOTHERLAND Founder &amp; Owner Account
-                </h3>
-                <p className="text-xs text-[var(--text-secondary)]">
-                  Enter your authorization secret key to activate the official Owner role and badge.
-                </p>
-                <form onSubmit={handleClaimOwner} className="flex gap-2">
-                  <input
-                    type="password"
-                    value={ownerSecretInput}
-                    onChange={(e) => setOwnerSecretInput(e.target.value)}
-                    placeholder="Enter Owner Authorization Secret"
-                    required
-                    className="flex-1 bg-[var(--bg-surface)] border border-[var(--accent-gold-border)] rounded-xl px-4 py-2 text-xs text-[var(--text-primary)] placeholder-[var(--text-muted)] focus:outline-none focus:border-[var(--accent-gold)]"
-                  />
-                  <button
-                    type="submit"
-                    disabled={isClaimingOwner}
-                    className="px-4 py-2 bg-[var(--accent-gold)] text-[#111827] font-bold text-xs rounded-xl hover:opacity-90 transition-all cursor-pointer whitespace-nowrap"
-                  >
-                    {isClaimingOwner ? 'Verifying...' : 'Claim Owner Badge'}
-                  </button>
-                </form>
-                {ownerClaimNotice && (
-                  <p className="text-xs font-semibold text-[var(--accent-gold)]">{ownerClaimNotice}</p>
-                )}
-              </div>
-            )}
 
             <div className="ml-glass rounded-2xl p-5 space-y-3">
               <div className="flex items-center justify-between gap-2 flex-wrap">

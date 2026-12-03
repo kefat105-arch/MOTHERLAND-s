@@ -443,12 +443,13 @@ export function scoreAndDistributeFeedPosts(
       0
     );
     if (totalLangSignals < 10) {
-      if (classification.language === 'bn') score += 14;
-      else if (classification.language === 'hi') score += 9;
-      else if (classification.language === 'en') score += 1;
+      if (classification.language === 'bn') score += 15;
+      else if (classification.language === 'hi') score += 12;
+      else if (classification.language === 'en') score += 2;
+      else score += 1;
     } else {
-      if (classification.language === 'bn') score += 5;
-      else if (classification.language === 'hi') score += 3;
+      if (classification.language === 'bn') score += 6;
+      else if (classification.language === 'hi') score += 4;
     }
     score += Math.max(-6, Math.min(18, langAffinity * 0.75));
 
@@ -482,6 +483,16 @@ export function scoreAndDistributeFeedPosts(
     if (!isPopular && enrichedPost.mediaType === 'video') {
       // Emerging creator discovery boost so smaller creators surface too
       score += 4.5;
+    }
+
+    // 6b. Dampen repetitive TV drama serial episodes so Home mixes diverse creators, music, food, comedy, and vlogs
+    const postHead = `${enrichedPost.content || ''} ${enrichedPost.author?.displayName || ''}`;
+    const isSoapDramaSerial =
+      /\b(ep(?:isode)?\s*\d+|mega\s*ep|ost|teaser|promo|drama\s*serial|har pal geo|hum tv|ary digital|green tv|natok)\b/i.test(
+        postHead
+      ) && !profile?.searchInterests?.some((q) => postHead.toLowerCase().includes(q.toLowerCase()));
+    if (isSoapDramaSerial) {
+      score -= 22;
     }
 
     // 7. Freshness preference (soft recency curve + refresh jitter for novelty)

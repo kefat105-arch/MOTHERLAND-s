@@ -29,6 +29,9 @@ import {
   Download,
   CheckCircle2,
   WifiOff,
+  Music2,
+  Camera,
+  Globe,
 } from 'lucide-react';
 import {
   saveVideoOffline,
@@ -158,6 +161,7 @@ interface VideoSectionProps {
   onOpenUploadVideo: () => void;
   onOpenWatchHistory?: () => void;
   onOpenCreator?: (target: CreatorProfileTarget) => void;
+  onSupportChanged?: () => void;
   refreshSignal?: number;
 }
 
@@ -231,6 +235,7 @@ export const VideoSection: React.FC<VideoSectionProps> = ({
   onOpenUploadVideo,
   onOpenWatchHistory,
   onOpenCreator,
+  onSupportChanged,
   refreshSignal = 0,
 }) => {
   // Search & Category State
@@ -272,6 +277,8 @@ export const VideoSection: React.FC<VideoSectionProps> = ({
 
   // Watch Page Action States (scoped cleanly per video ID)
   const [likedMap, setLikedMap] = useState<Record<string, boolean>>({});
+  const [likeCountOverrideMap, setLikeCountOverrideMap] = useState<Record<string, number>>({});
+  const [commentCountOverrideMap, setCommentCountOverrideMap] = useState<Record<string, number>>({});
   const [dislikedMap, setDislikedMap] = useState<Record<string, boolean>>({});
   const [savedMap, setSavedMap] = useState<Record<string, boolean>>({});
   const [subscribedMap, setSubscribedMap] = useState<Record<string, boolean>>({});
@@ -385,20 +392,63 @@ export const VideoSection: React.FC<VideoSectionProps> = ({
     return () => window.removeEventListener(WATCH_SUPPRESSED_EVENT, onSuppressed);
   }, [watchingVideo]);
 
-  // Reset per-video UI toggles when switching watching video
+  // Reset & hydrate per-video persistent MOTHERLAND interactions when switching watching video
   useEffect(() => {
     setMoreMenuOpen(false);
     setWatchActionNotice(null);
-    if (watchingVideo?.source === 'youtube' && watchingVideo.channel?.id && api.getToken()) {
+    if (!watchingVideo) return;
+    let active = true;
+    const canonicalId = watchingVideo.youtubeId ? `yt_${watchingVideo.youtubeId}` : watchingVideo.id;
+
+    api
+      .getVideoInteractions([canonicalId, watchingVideo.id])
+      .then((res) => {
+        if (!active) return;
+        const entry = res.interactions?.[canonicalId] || res.interactions?.[watchingVideo.id];
+        if (!entry) return;
+        setLikedMap((m) => ({ ...m, [watchingVideo.id]: Boolean(entry.liked) }));
+        setSavedMap((m) => ({ ...m, [watchingVideo.id]: Boolean(entry.saved) }));
+        if (typeof entry.likes === 'number') {
+          setLikeCountOverrideMap((m) => ({ ...m, [watchingVideo.id]: entry.likes }));
+        }
+        if (typeof entry.comments === 'number') {
+          setCommentCountOverrideMap((m) => ({ ...m, [watchingVideo.id]: entry.comments }));
+        }
+      })
+      .catch(() => {});
+
+    if (api.getToken()) {
       api
-        .getYouTubeSubscriptionStatus(watchingVideo.channel.id)
+        .getFollowedCreators()
         .then((res) => {
-          if (res.connected && res.hasScope) {
-            setSubscribedMap((m) => ({ ...m, [watchingVideo.channel.id]: Boolean(res.subscribed) }));
+          if (!active) return;
+          const isFollowed = (res.creators || []).some(
+            (c) =>
+              (c.creatorId && watchingVideo.channel?.id && c.creatorId.toLowerCase() === watchingVideo.channel.id.toLowerCase()) ||
+              (c.displayName && watchingVideo.channel?.title && c.displayName.toLowerCase() === watchingVideo.channel.title.toLowerCase())
+          );
+          if (isFollowed) {
+            setSubscribedMap((m) => ({ ...m, [watchingVideo.channel.id]: true }));
           }
         })
         .catch(() => {});
+
+      if (watchingVideo.source === 'youtube' && watchingVideo.channel?.id) {
+        api
+          .getYouTubeSubscriptionStatus(watchingVideo.channel.id)
+          .then((res) => {
+            if (!active) return;
+            if (res.connected && res.hasScope && res.subscribed) {
+              setSubscribedMap((m) => ({ ...m, [watchingVideo.channel.id]: true }));
+            }
+          })
+          .catch(() => {});
+      }
     }
+
+    return () => {
+      active = false;
+    };
   }, [watchingVideo?.id]);
 
   const [isRefreshingFeed, setIsRefreshingFeed] = useState(false);
@@ -407,10 +457,10 @@ export const VideoSection: React.FC<VideoSectionProps> = ({
     setIsRefreshingFeed(true);
     rotateSessionSeed();
     try {
-      const [localLong, ytLong, ytShorts] = await Promise.all([
+      const [localLong, ytLong, mixedShorts] = await Promise.all([
         api.getLongVideos(false).catch(() => ({ videos: initialLongVideos })),
         api.getYouTubeFeed({ type: 'long', category: selectedCategory, page: 1, pageSize: 16 }).catch(() => ({ items: [] })),
-        api.getYouTubeFeed({ type: 'shorts', category: 'shorts', page: 1, pageSize: 12 }).catch(() => ({ items: [] })),
+        api.getShorts(false, 1, 14).catch(() => ({ shorts: [] as ShortVideo[] })),
       ]);
       const merged =
         selectedCategory === 'all'
@@ -426,22 +476,11 @@ export const VideoSection: React.FC<VideoSectionProps> = ({
         setHasMoreVideos(Boolean((ytLong as any).nextPageToken) || (ytLong as any).hasMore !== false);
         recordShownFeedIds('video', cleaned.map((v) => v.youtubeId || v.id));
       }
-      if (Array.isArray(ytShorts.items) && ytShorts.items.length > 0) {
-        const nextShorts: ShortVideo[] = ytShorts.items
-          .filter(
-            (item: any) =>
-              item?.source === 'motherland' ||
-              Boolean(item?.videoUrl) ||
-              (typeof item.durationSeconds === 'number' &&
-                item.durationSeconds > 0 &&
-                item.durationSeconds <= 180)
-          )
-          .map(mapFeedItemToShort);
-        setShortsCarousel((prev) => {
-          const localOnly = filterEligibleShorts(prev.filter((s) => s.source !== 'youtube'));
-          const sSeen = new Set(localOnly.map((s) => s.youtubeId || s.id));
-          return [...localOnly, ...filterEligibleShorts(nextShorts).filter((s) => !sSeen.has(s.youtubeId || s.id))];
-        });
+      if (Array.isArray(mixedShorts.shorts) && mixedShorts.shorts.length > 0) {
+        const freshMixed = filterEligibleShorts(mixedShorts.shorts);
+        if (freshMixed.length > 0) {
+          setShortsCarousel(freshMixed);
+        }
       }
     } finally {
       setIsRefreshingFeed(false);
@@ -517,29 +556,15 @@ export const VideoSection: React.FC<VideoSectionProps> = ({
       }
 
       try {
-        const shortsRes = await api.getYouTubeFeed({
-          type: 'shorts',
-          category: 'shorts',
-          page: 1,
-          pageSize: 12,
-        });
-        if (mounted && shortsRes.items && shortsRes.items.length > 0) {
-          const nextShorts: ShortVideo[] = shortsRes.items
-            .filter(
-              (item: any) =>
-                item?.source === 'motherland' ||
-                Boolean(item?.videoUrl) ||
-                (typeof item.durationSeconds === 'number' &&
-                  item.durationSeconds > 0 &&
-                  item.durationSeconds <= 180)
-            )
-            .map(mapFeedItemToShort);
-
+        const shortsRes = await api.getShorts(false, 1, 14);
+        if (mounted && Array.isArray(shortsRes.shorts) && shortsRes.shorts.length > 0) {
+          const freshShorts = filterEligibleShorts(shortsRes.shorts);
           setShortsCarousel((prev) => {
-            const seen = new Set(prev.map((s) => s.youtubeId || s.id));
+            if (freshShorts.length >= 6) return freshShorts;
+            const seen = new Set(freshShorts.map((s) => s.youtubeId || s.id));
             return [
-              ...filterEligibleShorts(prev),
-              ...filterEligibleShorts(nextShorts).filter((s) => !seen.has(s.youtubeId || s.id)),
+              ...freshShorts,
+              ...filterEligibleShorts(prev).filter((s) => !seen.has(s.youtubeId || s.id)),
             ];
           });
         }
@@ -777,38 +802,34 @@ export const VideoSection: React.FC<VideoSectionProps> = ({
 
   const handleToggleWatchSupport = async (video: LongVideo, currentlySubscribed: boolean) => {
     setWatchActionNotice(null);
-    if (video.source === 'youtube') {
-      if (!api.getToken()) {
-        setWatchActionNotice({
-          text: 'Sign in and connect Google YouTube permission to Support this channel on YouTube.',
-          url: `https://www.youtube.com/channel/${encodeURIComponent(video.channel.id)}`,
-        });
-        return;
-      }
-      try {
-        const res = await api.subscribeYouTubeChannel(
-          video.channel.id,
-          currentlySubscribed ? 'unsubscribe' : 'subscribe'
-        );
-        if (res.success) {
-          setSubscribedMap((m) => ({ ...m, [video.channel.id]: Boolean(res.subscribed) }));
-        }
-      } catch (err: any) {
-        setWatchActionNotice({
-          text: err?.message || 'YouTube OAuth authorization required to Support this channel.',
-          url: `https://www.youtube.com/channel/${encodeURIComponent(video.channel.id)}`,
-        });
-      }
-      return;
-    }
-
     if (!api.getToken()) {
-      setWatchActionNotice({ text: 'Sign in to Support MOTHERLAND creators.' });
+      setWatchActionNotice({ text: 'Sign in to Support creators on MOTHERLAND.' });
       return;
     }
     try {
-      const res = await api.toggleFollow(video.channel.id);
-      setSubscribedMap((m) => ({ ...m, [video.channel.id]: Boolean(res.isFollowing) }));
+      if (video.source === 'motherland') {
+        const res = await api.toggleFollow(video.channel.id);
+        setSubscribedMap((m) => ({ ...m, [video.channel.id]: Boolean(res.isFollowing) }));
+        onSupportChanged?.();
+      } else {
+        const res = await api.toggleFollowCreator({
+          creatorId: video.channel.id,
+          source: video.source,
+          displayName: video.channel.title,
+          avatar: video.channel.avatar,
+          channelId: video.source === 'youtube' ? video.channel.id : undefined,
+        });
+        setSubscribedMap((m) => ({ ...m, [video.channel.id]: Boolean(res.isFollowing) }));
+        onSupportChanged?.();
+        if (video.source === 'youtube') {
+          api
+            .subscribeYouTubeChannel(
+              video.channel.id,
+              res.isFollowing ? 'subscribe' : 'unsubscribe'
+            )
+            .catch(() => {});
+        }
+      }
     } catch (err: any) {
       setWatchActionNotice({ text: err?.message || 'Unable to update Support status.' });
     }
@@ -816,7 +837,14 @@ export const VideoSection: React.FC<VideoSectionProps> = ({
 
   const handleToggleWatchLike = async (video: LongVideo, currentlyLiked: boolean, currentlyDisliked: boolean) => {
     setWatchActionNotice(null);
-    if (!currentlyLiked) {
+    if (!api.getToken()) {
+      setWatchActionNotice({ text: 'Sign in on MOTHERLAND to like and save reactions.' });
+      return;
+    }
+    const nextLiked = !currentlyLiked;
+    setLikedMap((m) => ({ ...m, [video.id]: nextLiked }));
+    if (nextLiked && currentlyDisliked) setDislikedMap((m) => ({ ...m, [video.id]: false }));
+    if (nextLiked) {
       recordFeedSignal({
         signalType: 'like',
         videoId: video.youtubeId || video.id,
@@ -825,30 +853,23 @@ export const VideoSection: React.FC<VideoSectionProps> = ({
         title: video.title,
       });
     }
-    if (video.source === 'youtube') {
-      if (!api.getToken()) {
-        setWatchActionNotice({
-          text: 'Sign in and connect Google YouTube permission to like videos on YouTube.',
-          url: video.youtubeId ? `https://www.youtube.com/watch?v=${encodeURIComponent(video.youtubeId)}` : undefined,
-        });
-        return;
+    const canonicalId = video.youtubeId ? `yt_${video.youtubeId}` : video.id;
+    try {
+      const res = await api.reactToPost(canonicalId, 'like', {
+        creatorId: video.channel?.id,
+        creatorName: video.channel?.title,
+        title: video.title,
+      });
+      setLikedMap((m) => ({ ...m, [video.id]: Boolean(res.userInteractions?.isLiked ?? nextLiked) }));
+      if (typeof res.likes === 'number') {
+        setLikeCountOverrideMap((m) => ({ ...m, [video.id]: res.likes }));
       }
-      const nextLiked = !currentlyLiked;
-      try {
-        await api.rateYouTubeVideo(video.youtubeId || video.id, nextLiked ? 'like' : 'none');
-        setLikedMap((m) => ({ ...m, [video.id]: nextLiked }));
-      } catch (err: any) {
-        setWatchActionNotice({
-          text: err?.message || 'YouTube OAuth authorization required to like on YouTube.',
-          url: video.youtubeId ? `https://www.youtube.com/watch?v=${encodeURIComponent(video.youtubeId)}` : undefined,
-        });
+      if (video.source === 'youtube' && video.youtubeId) {
+        api.rateYouTubeVideo(video.youtubeId, nextLiked ? 'like' : 'none').catch(() => {});
       }
-      return;
+    } catch {
+      // Keep optimistic toggle cleanly
     }
-
-    const next = !currentlyLiked;
-    setLikedMap((m) => ({ ...m, [video.id]: next }));
-    if (next && currentlyDisliked) setDislikedMap((m) => ({ ...m, [video.id]: false }));
   };
 
   const handleShareVideo = async (video: LongVideo) => {
@@ -900,6 +921,18 @@ export const VideoSection: React.FC<VideoSectionProps> = ({
           {video.source === 'youtube' ? (
             <>
               <Youtube className="w-3 h-3 text-red-400" /> YouTube
+            </>
+          ) : video.source === 'tiktok' ? (
+            <>
+              <Music2 className="w-3 h-3 text-pink-400" /> TikTok
+            </>
+          ) : video.source === 'instagram' ? (
+            <>
+              <Camera className="w-3 h-3 text-amber-400" /> Instagram
+            </>
+          ) : video.source === 'facebook' ? (
+            <>
+              <Globe className="w-3 h-3 text-blue-400" /> Facebook
             </>
           ) : (
             <>
@@ -1046,7 +1079,14 @@ export const VideoSection: React.FC<VideoSectionProps> = ({
     const isSubscribed = Boolean(
       subscribedMap[watchingVideo.channel.id] ?? watchingVideo.userInteractions?.isSubscribed
     );
-    const displayLikes = watchingVideo.stats.likes + (isLiked ? 1 : 0);
+    const displayLikes = Math.max(
+      watchingVideo.stats.likes,
+      likeCountOverrideMap[watchingVideo.id] ?? 0
+    );
+    const displayComments = Math.max(
+      watchingVideo.stats.comments,
+      commentCountOverrideMap[watchingVideo.id] ?? 0
+    );
 
     return (
       <div
@@ -1183,6 +1223,18 @@ export const VideoSection: React.FC<VideoSectionProps> = ({
                     <>
                       <Youtube className="w-3.5 h-3.5 text-red-500" /> YouTube
                     </>
+                  ) : watchingVideo.source === 'tiktok' ? (
+                    <>
+                      <Music2 className="w-3.5 h-3.5 text-pink-400" /> TikTok
+                    </>
+                  ) : watchingVideo.source === 'instagram' ? (
+                    <>
+                      <Camera className="w-3.5 h-3.5 text-amber-400" /> Instagram
+                    </>
+                  ) : watchingVideo.source === 'facebook' ? (
+                    <>
+                      <Globe className="w-3.5 h-3.5 text-blue-400" /> Facebook
+                    </>
                   ) : (
                     <>
                       <Shield className="w-3.5 h-3.5 text-[var(--accent-primary)]" /> MOTHERLAND
@@ -1244,7 +1296,7 @@ export const VideoSection: React.FC<VideoSectionProps> = ({
                 className={`min-h-[40px] px-4 rounded-xl text-xs font-bold flex items-center gap-1.5 flex-shrink-0 ${FIRE_ACTION_BOX_CLASS}`}
               >
                 <TalkIcon size={18} />
-                <span className="tabular-nums">{watchingVideo.stats.comments.toLocaleString()} Talk</span>
+                <span className="tabular-nums">{displayComments.toLocaleString()} Talk</span>
               </button>
 
               <button
@@ -1295,7 +1347,18 @@ export const VideoSection: React.FC<VideoSectionProps> = ({
             </div>
 
             {moreMenuOpen && (
-              <div className="p-2 rounded-2xl ml-glass-elevated flex flex-wrap gap-2 text-xs">
+              <div className="p-2 rounded-2xl ml-glass-elevated flex flex-wrap items-center gap-2 text-xs">
+                <div className="w-full rounded-xl bg-[var(--bg-surface-alt)] overflow-hidden">
+                  <VideoVoiceLanguageMenuItem
+                    dubKey={watchingVideo.youtubeId || watchingVideo.id}
+                    title={watchingVideo.title}
+                    description={watchingVideo.description}
+                    creatorName={watchingVideo.channel.title}
+                    variant="glass"
+                    defaultExpanded
+                    onDone={() => setMoreMenuOpen(false)}
+                  />
+                </div>
                 <button
                   type="button"
                   onClick={async () => {
@@ -1447,6 +1510,18 @@ export const VideoSection: React.FC<VideoSectionProps> = ({
                     <>
                       <Youtube className="w-3.5 h-3.5 text-red-500" /> YouTube
                     </>
+                  ) : watchingVideo.source === 'tiktok' ? (
+                    <>
+                      <Music2 className="w-3.5 h-3.5 text-pink-400" /> TikTok
+                    </>
+                  ) : watchingVideo.source === 'instagram' ? (
+                    <>
+                      <Camera className="w-3.5 h-3.5 text-amber-400" /> Instagram
+                    </>
+                  ) : watchingVideo.source === 'facebook' ? (
+                    <>
+                      <Globe className="w-3.5 h-3.5 text-blue-400" /> Facebook
+                    </>
                   ) : (
                     <>
                       <Shield className="w-3.5 h-3.5 text-[var(--accent-primary)]" /> MOTHERLAND
@@ -1508,7 +1583,7 @@ export const VideoSection: React.FC<VideoSectionProps> = ({
                 className={`min-h-[40px] px-4 rounded-xl text-xs font-bold flex items-center gap-1.5 flex-shrink-0 ${FIRE_ACTION_BOX_CLASS}`}
               >
                 <TalkIcon size={18} />
-                <span className="tabular-nums">{watchingVideo.stats.comments.toLocaleString()} Talk</span>
+                <span className="tabular-nums">{displayComments.toLocaleString()} Talk</span>
               </button>
 
               <button
@@ -2088,7 +2163,7 @@ export const VideoSection: React.FC<VideoSectionProps> = ({
           </div>
 
           <div className="flex gap-3 overflow-x-auto no-scrollbar touch-pan-xy pb-1">
-            {displayedShorts.slice(0, 12).map((short, idx) => (
+            {displayedShorts.slice(0, 14).map((short, idx) => (
               <div
                 key={short.id}
                 onClick={() => onOpenShortsPlayer(displayedShorts, idx)}
@@ -2103,6 +2178,29 @@ export const VideoSection: React.FC<VideoSectionProps> = ({
                       loading="lazy"
                     />
                   ) : null}
+                  <span className="absolute top-2 right-2 px-1.5 py-0.5 rounded-md bg-black/65 backdrop-blur-md border border-white/15 text-white text-[9px] font-semibold inline-flex items-center gap-1">
+                    {short.source === 'youtube' ? (
+                      <>
+                        <Youtube className="w-2.5 h-2.5 text-red-400" /> YouTube
+                      </>
+                    ) : short.source === 'tiktok' ? (
+                      <>
+                        <Music2 className="w-2.5 h-2.5 text-pink-400" /> TikTok
+                      </>
+                    ) : short.source === 'instagram' ? (
+                      <>
+                        <Camera className="w-2.5 h-2.5 text-amber-400" /> Instagram
+                      </>
+                    ) : short.source === 'facebook' ? (
+                      <>
+                        <Globe className="w-2.5 h-2.5 text-blue-400" /> Facebook
+                      </>
+                    ) : (
+                      <>
+                        <Shield className="w-2.5 h-2.5 text-[#D0AF72]" /> MOTHERLAND
+                      </>
+                    )}
+                  </span>
                   {short.source !== 'youtube' &&
                     short.videoUrl &&
                     offlineVault.playableBlobKeys.has(normalizeMediaKey(short.videoUrl)) && (

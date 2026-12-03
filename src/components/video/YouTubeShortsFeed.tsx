@@ -310,7 +310,7 @@ export const YouTubeShortsFeed: React.FC<YouTubeShortsFeedProps> = ({
     const activeId = activeShortForTrack.videoId;
     const isPreCued = ytSlotReadyIdRef.current[activeYtSlot] === activeId;
     setYtFrameReady(isPreCued);
-    setYtBuffering(!isPreCued);
+    setYtBuffering(false);
 
     if (!ytSlotInitialSrcRef.current[activeYtSlot]) {
       const url = buildYouTubeEmbedUrl(activeId, {
@@ -393,12 +393,12 @@ export const YouTubeShortsFeed: React.FC<YouTubeShortsFeedProps> = ({
         sendYTCommand(ytSlotRefs.current[preloadYtSlot], 'mute');
         sendYTCommand(ytSlotRefs.current[preloadYtSlot], 'cueVideoById', [{ videoId: nextId, startSeconds: 0 }]);
       }
-    }, 240);
+    }, 0);
 
     const revealTimer = window.setTimeout(() => {
       setYtFrameReady(true);
       setYtBuffering(false);
-    }, 1800);
+    }, 90);
 
     return () => {
       window.clearTimeout(cueTimer);
@@ -859,6 +859,7 @@ export const YouTubeShortsFeed: React.FC<YouTubeShortsFeedProps> = ({
                     ytSlotRefs.current[slot] = el;
                   }}
                   src={ytSlotUrls[slot]}
+                  loading="eager"
                   onLoad={() => {
                     registerYTListeningHandshake(ytSlotRefs.current[slot], slot + 10);
                     if (
@@ -872,6 +873,10 @@ export const YouTubeShortsFeed: React.FC<YouTubeShortsFeedProps> = ({
                         isActive ? 'loadVideoById' : 'cueVideoById',
                         [{ videoId: slotShort.videoId, startSeconds: 0 }]
                       );
+                    }
+                    if (isActive) {
+                      setYtFrameReady(true);
+                      setYtBuffering(false);
                     }
                     if (isActive && (silenceOriginalRef.current || isMutedRef.current)) {
                       sendYTCommand(ytSlotRefs.current[slot], 'setVolume', [0]);
@@ -909,8 +914,8 @@ export const YouTubeShortsFeed: React.FC<YouTubeShortsFeedProps> = ({
           className="absolute inset-0 z-10 cursor-pointer flex items-center justify-center bg-transparent"
         >
           <VideoBrandOverlay
-            mode={isPlaying && ytBuffering ? 'buffering' : 'paused'}
-            visible={!isPlaying || (isPlaying && ytBuffering && !ytFrameReady)}
+            mode="paused"
+            visible={!isPlaying}
           />
         </div>
 
@@ -1003,10 +1008,6 @@ export const YouTubeShortsFeed: React.FC<YouTubeShortsFeedProps> = ({
                   const frame = ytSlotRefs.current[activeYtSlot];
                   if (lang !== 'original') {
                     if (isMuted) setIsMuted(false);
-                    if (frame) {
-                      sendYTCommand(frame, 'setVolume', [0]);
-                      sendYTCommand(frame, 'mute');
-                    }
                   } else if (frame) {
                     sendYTCommand(frame, 'setVolume', [100]);
                     if (!isMutedRef.current) sendYTCommand(frame, 'unMute');

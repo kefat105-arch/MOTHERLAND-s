@@ -6,12 +6,15 @@ import fs from 'fs';
 import os from 'os';
 import crypto from 'crypto';
 import http from 'http';
+import https from 'https';
+import { Readable } from 'node:stream';
 import { execFile } from 'child_process';
 import { promisify } from 'util';
 import { WebSocketServer, WebSocket } from 'ws';
 import { EdgeTTS } from 'node-edge-tts';
 import { createRequire } from 'module';
 import { createServer as createViteServer } from 'vite';
+import { GoogleGenAI, Type } from '@google/genai';
 
 const requireFromHere = createRequire(import.meta.url);
 const edgeDrm = requireFromHere('node-edge-tts/dist/drm.js') as {
@@ -34,6 +37,7 @@ import type {
   PlatformAdapterInfo,
   PublishingJob,
   ReactionType,
+  PlatformSource,
 } from './src/types';
 import {
   db,
@@ -108,7 +112,12 @@ import {
   searchHelperBdCatalog,
   resolveSocialMediaVideo,
   proxyHelperBdStream,
+  streamResolvedSocialVideo,
   looksLikeUrl,
+  fetchMixedSocialDiscoveryFeed,
+  fetchSocialCreatorProfileAndVideos,
+  findSocialPostById,
+  type SocialDiscoveryCreator,
 } from './src/server/helperBdEngine.ts';
 
 dotenv.config();
@@ -598,6 +607,8 @@ function parseIsoDurationToSeconds(isoDuration: string): number {
 // BACKEND API ROUTES
 // ==========================================
 
+let lastGeminiStatus = 'untested';
+
 // Health & System Information
 app.get('/api/health', ah(async (req: Request, res: Response) => {
   const dbHealth = await db.healthCheck();
@@ -656,6 +667,10 @@ app.get('/api/status', ah(async (req: Request, res: Response) => {
       keyLength: apiKey ? apiKey.length : 0,
       maskedKey: apiKey ? `${apiKey.substring(0, 4)}...${apiKey.substring(apiKey.length - 4)}` : null,
       source: runtimeYouTubeApiKey ? 'Runtime Session' : (process.env.YOUTUBE_API_KEY ? 'Server ENV (YOUTUBE_API_KEY)' : (process.env.VITE_YOUTUBE_API_KEY ? 'VITE_YOUTUBE_API_KEY' : 'Not configured')),
+    },
+    aiFeatures: {
+      geminiConfigured: Boolean((process.env.GEMINI_API_KEY || '').trim()),
+      geminiStatus: lastGeminiStatus,
     },
     platformAdapters: [
       { platform: 'motherland', status: 'Connected' },
@@ -963,13 +978,16 @@ function decodeFeedCursor(raw: string): FeedCursor | null {
   }
 }
 
-const POPULAR_REGION_CODES = ['BD', 'IN', 'NP', 'US', 'GB', 'PK', 'AE', 'SA', 'MY', 'SG', 'KR', 'JP', 'ID', 'BR', 'CA', 'AU', 'DE', 'FR'];
+const PRIMARY_SOUTH_ASIA_REGIONS = ['BD', 'IN', 'PK', 'NP'];
+const POPULAR_REGION_CODES = ['BD', 'IN', 'PK', 'BD', 'US', 'IN', 'PK', 'GB', 'BD', 'IN', 'PK', 'ID', 'AE', 'NP', 'MY', 'SG', 'CA', 'AU'];
 
 const SHORTS_DISCOVERY_QUERIES = [
   'Bangladesh travel nature #shorts',
   'Bangla song status Bangladesh #shorts',
   'Kolkata Bengali vlog comedy #shorts',
+  'Pakistan cricket viral moments #shorts',
   'Hindi trending Bollywood song India #shorts',
+  'Pakistani street food Karachi Lahore #shorts',
   'Nepal Himalayas Kathmandu scenic #shorts',
   'science experiment amazing #shorts',
   'technology AI gadgets #shorts',
@@ -1008,13 +1026,16 @@ const CATEGORY_DISCOVERY_QUERIES: Record<string, string[]> = {
   all: [
     'Bangladesh documentary travel 4K',
     'Coke Studio Bangla live song',
+    'Pakistan Coke Studio Pasoori acoustic song',
     'Kolkata Bengali music travel vlog',
     'Hindi trending song Bollywood acoustic India',
+    'Pakistan Northern Areas Hunza Skardu 4K',
     'Nepal Himalayas Kathmandu travel documentary 4K',
     '4K nature documentary',
     'Dhaka city life street food vlog',
+    'Karachi Lahore street food documentary 4K',
     'technology engineering explained',
-    'Bangladesh cricket highlights',
+    'Bangladesh Pakistan India cricket highlights',
     'India ISRO space science technology',
     'live acoustic concert session',
     'Sajek Valley Bangladesh travel',
@@ -1559,7 +1580,7 @@ app.get('/api/youtube/feed', async (req: Request, res: Response) => {
 
   try {
     const startChartIdx = Math.abs(hashSeedNumber(`${seed}_${category}_${type}_chart`)) % YOUTUBE_CHART_CATEGORY_IDS.length;
-    const startRegionIdx = Math.abs(hashSeedNumber(`${seed}_${category}_${type}_reg`)) % POPULAR_REGION_CODES.length;
+    const startRegionIdx = Math.abs(hashSeedNumber(`${seed}_${category}_${type}_reg`)) % 3;
     let cursor: FeedCursor = decodeFeedCursor(rawToken) || {
       mode: category === 'all' && type !== 'shorts' ? 'api_chart' : 'api_search',
       qIdx: 0,
@@ -1587,11 +1608,11 @@ app.get('/api/youtube/feed', async (req: Request, res: Response) => {
     let quotaExceeded = false;
     let exhaustedReason: string | undefined;
     const shouldMixGlobalCategories = category === 'all' || category === 'trending' || type === 'shorts';
-    const targetPoolSize = shouldMixGlobalCategories ? Math.max(pageSize * 2, 20) : pageSize;
+    const targetPoolSize = shouldMixGlobalCategories ? Math.max(pageSize * 2, 22) : pageSize;
     const maxAttempts = type === 'shorts' ? 8 : 6;
     let attempts = 0;
 
-    const regionOrder = category === 'bangla' ? ['BD', 'IN', 'GB', 'US', 'SG', 'MY'] : POPULAR_REGION_CODES;
+    const regionOrder = category === 'bangla' ? ['BD', 'IN', 'PK', 'GB', 'US', 'SG'] : POPULAR_REGION_CODES;
 
     const pushEligibleItem = (rawItem: any) => {
       const mapped = mapYouTubeVideoDetailsToItem(rawItem);
@@ -1626,31 +1647,55 @@ app.get('/api/youtube/feed', async (req: Request, res: Response) => {
     };
 
     const countDistinctFeedCats = () => new Set(items.map((it) => String(it.categoryId || 'knowledge_facts'))).size;
-    while ((items.length < targetPoolSize || (shouldMixGlobalCategories && countDistinctFeedCats() < 4)) && attempts < maxAttempts) {
+    while ((items.length < targetPoolSize || (shouldMixGlobalCategories && countDistinctFeedCats() < 5)) && attempts < maxAttempts) {
       attempts++;
       const prevCount = items.length;
       const step = cursor.stepsDone || 0;
 
-      // 0. Multi-category YouTube mostPopular charts (1 quota unit per batch, great for broad category mixing)
+      // 0. Multi-region + Multi-category YouTube mostPopular charts (blends BD/IN/PK + Global across 3 distinct categories simultaneously!)
       if (cursor.mode === 'api_chart') {
         const cIdx = Math.max(0, Number(cursor.chartIdx || 0)) % YOUTUBE_CHART_CATEGORY_IDS.length;
         const rIdx = Math.max(0, Number(cursor.rIdx || 0)) % regionOrder.length;
-        const ytCatId = YOUTUBE_CHART_CATEGORY_IDS[cIdx];
-        const activeRegion = regionOrder[rIdx] || 'US';
+        const globalPick = rIdx % 2 === 0 ? 'US' : 'GB';
+        const batchPairs = shouldMixGlobalCategories
+          ? [
+              { reg: PRIMARY_SOUTH_ASIA_REGIONS[rIdx % 3], cat: YOUTUBE_CHART_CATEGORY_IDS[cIdx] },
+              { reg: PRIMARY_SOUTH_ASIA_REGIONS[(rIdx + 1) % 3], cat: YOUTUBE_CHART_CATEGORY_IDS[(cIdx + 3) % YOUTUBE_CHART_CATEGORY_IDS.length] },
+              { reg: rIdx % 3 === 2 ? globalPick : PRIMARY_SOUTH_ASIA_REGIONS[(rIdx + 2) % 3], cat: YOUTUBE_CHART_CATEGORY_IDS[(cIdx + 6) % YOUTUBE_CHART_CATEGORY_IDS.length] },
+            ]
+          : [{ reg: regionOrder[rIdx] || 'BD', cat: YOUTUBE_CHART_CATEGORY_IDS[cIdx] }];
         try {
-          const popParams: Record<string, string> = {
-            part: 'snippet,contentDetails,statistics',
-            chart: 'mostPopular',
-            videoCategoryId: ytCatId,
-            maxResults: '15',
-            regionCode: activeRegion,
-          };
-          if (cursor.pageToken) popParams.pageToken = cursor.pageToken;
-
-          const popData = await fetchFromYouTubeApi('videos', popParams);
-          for (const rawItem of popData?.items || []) {
-            pushEligibleItem(rawItem);
+          const settled = await Promise.allSettled(
+            batchPairs.map((pair, idx) =>
+              fetchFromYouTubeApi('videos', {
+                part: 'snippet,contentDetails,statistics',
+                chart: 'mostPopular',
+                videoCategoryId: pair.cat,
+                maxResults: shouldMixGlobalCategories ? '8' : '15',
+                regionCode: pair.reg,
+                ...(idx === 0 && cursor.pageToken ? { pageToken: cursor.pageToken } : {}),
+              })
+            )
+          );
+          let anySuccess = false;
+          let firstQuotaErr: any = null;
+          // Interleave results round-robin across BD/IN/PK/Global so no single country dominates
+          const lists: any[][] = [];
+          for (const resItem of settled) {
+            if (resItem.status === 'fulfilled') {
+              anySuccess = true;
+              lists.push(resItem.value?.items || []);
+            } else if (!firstQuotaErr && (resItem.reason?.reason === 'quotaExceeded' || resItem.reason?.reason === 'dailyLimitExceeded')) {
+              firstQuotaErr = resItem.reason;
+            }
           }
+          const maxLen = lists.reduce((m, l) => Math.max(m, l.length), 0);
+          for (let li = 0; li < maxLen; li++) {
+            for (const list of lists) {
+              if (li < list.length) pushEligibleItem(list[li]);
+            }
+          }
+          if (!anySuccess && firstQuotaErr) throw firstQuotaErr;
 
           const nextChartIdx = (cIdx + 1) % YOUTUBE_CHART_CATEGORY_IDS.length;
           const nextRegIdx = (rIdx + 1) % regionOrder.length;
@@ -1778,31 +1823,45 @@ app.get('/api/youtube/feed', async (req: Request, res: Response) => {
           nextCursor = { mode: 'api_popular', qIdx: 0, rIdx: 0, stepsDone: step + 1, pageToken: '', offset: 0 };
         }
       } else if (cursor.mode === 'api_popular') {
-        // 2. Multi-region chart=mostPopular pagination across global regions
+        // 2. Multi-region chart=mostPopular blending BD, IN, PK + Top Global nations simultaneously
         const rIdx = Math.max(0, Number(cursor.rIdx) || 0) % regionOrder.length;
-        const activeRegion = regionOrder[rIdx] || 'US';
+        const activeRegion = regionOrder[rIdx] || 'BD';
+        const batchRegions = shouldMixGlobalCategories
+          ? Array.from(new Set(['BD', 'IN', 'PK', activeRegion])).slice(0, 3)
+          : [activeRegion];
         try {
-          const popParams: Record<string, string> = {
-            part: 'snippet,contentDetails,statistics',
-            chart: 'mostPopular',
-            maxResults: String(Math.min(25, fetchSize + (type === 'shorts' ? 10 : 0))),
-            regionCode: activeRegion,
-          };
-          if (cursor.pageToken) popParams.pageToken = cursor.pageToken;
-
-          const popData = await fetchFromYouTubeApi('videos', popParams);
-          if (Array.isArray(popData?.items) && popData.items.length > 0) {
-            for (const rawItem of popData.items) {
-              pushEligibleItem(rawItem);
+          const popSettled = await Promise.allSettled(
+            batchRegions.map((reg, idx) =>
+              fetchFromYouTubeApi('videos', {
+                part: 'snippet,contentDetails,statistics',
+                chart: 'mostPopular',
+                maxResults: shouldMixGlobalCategories ? '9' : String(Math.min(25, fetchSize + (type === 'shorts' ? 10 : 0))),
+                regionCode: reg,
+                ...(idx === 0 && cursor.pageToken ? { pageToken: cursor.pageToken } : {}),
+              })
+            )
+          );
+          let firstNextToken = '';
+          const lists: any[][] = [];
+          for (const r of popSettled) {
+            if (r.status === 'fulfilled') {
+              if (!firstNextToken && r.value?.nextPageToken) firstNextToken = r.value.nextPageToken;
+              lists.push(r.value?.items || []);
             }
           }
-          if (popData?.nextPageToken && !shouldMixGlobalCategories) {
+          const maxL = lists.reduce((m, l) => Math.max(m, l.length), 0);
+          for (let li = 0; li < maxL; li++) {
+            for (const l of lists) {
+              if (li < l.length) pushEligibleItem(l[li]);
+            }
+          }
+          if (firstNextToken && !shouldMixGlobalCategories) {
             nextCursor = {
               mode: 'api_popular',
               qIdx: 0,
               rIdx,
               stepsDone: step + 1,
-              pageToken: popData.nextPageToken,
+              pageToken: firstNextToken,
               offset: 0,
             };
           } else if (rIdx + 1 < regionOrder.length) {
@@ -2140,7 +2199,7 @@ app.get('/api/youtube/channel/:channelId', async (req: Request, res: Response) =
       const plParams: Record<string, string> = {
         part: 'snippet,contentDetails',
         playlistId: uploadsPlaylistId,
-        maxResults: '25',
+        maxResults: '50',
       };
       if (pageToken) plParams.pageToken = pageToken;
       const plData = await fetchFromYouTubeApi('playlistItems', plParams);
@@ -4028,12 +4087,12 @@ app.delete('/api/media/:idOrFilename', ah(async (req: Request, res: Response) =>
 
 // Current User & Auth Endpoints
 app.post('/api/auth/register', registerRateLimiter, ah(async (req: Request, res: Response) => {
-  const fullName = (req.body.fullName || req.body.displayName || '').trim();
-  const phoneNumber = (req.body.phoneNumber || req.body.phone || '').trim();
+  const body = req.body || {};
+  const rawFullName = String(body.fullName || body.displayName || '').trim();
+  const rawIdentifier = String(body.identifier || body.email || body.phoneNumber || body.phone || '').trim();
+  const rawPassword = String(body.password || '');
   const {
     username,
-    email,
-    password,
     dateOfBirth,
     gender,
     address,
@@ -4041,64 +4100,145 @@ app.post('/api/auth/register', registerRateLimiter, ah(async (req: Request, res:
     website,
     avatar,
     coverImage,
-  } = req.body;
+  } = body;
 
-  if (!fullName) {
-    return res.status(400).json({ error: 'Full Name is required' });
+  if (!rawIdentifier) {
+    return res.status(400).json({ error: 'Phone number or Gmail/email is required' });
   }
-  if (!username || !username.trim()) {
-    return res.status(400).json({ error: 'Username is required' });
-  }
-  const cleanUsername = username.trim().toLowerCase().replace(/[^a-z0-9_]/g, '');
-  if (cleanUsername.length < 3) {
-    return res.status(400).json({ error: 'Username must be at least 3 alphanumeric characters' });
-  }
-  if (!email || !email.includes('@')) {
-    return res.status(400).json({ error: 'Valid email address is required' });
-  }
-  if (!password || password.length < 6) {
+  if (!rawPassword || rawPassword.length < 6) {
     return res.status(400).json({ error: 'Password must be at least 6 characters' });
   }
-  if (!dateOfBirth) {
-    return res.status(400).json({ error: 'Date of Birth is required' });
+
+  let cleanEmail = '';
+  let cleanPhone: string | undefined;
+  let digitsOnly = '';
+
+  if (rawIdentifier.includes('@')) {
+    const candidateEmail = rawIdentifier.toLowerCase();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(candidateEmail)) {
+      return res.status(400).json({ error: 'Please enter a valid Gmail or email address' });
+    }
+    cleanEmail = candidateEmail;
+    if (body.phoneNumber && String(body.phoneNumber).trim()) {
+      cleanPhone = String(body.phoneNumber).trim();
+      digitsOnly = cleanPhone.replace(/\D/g, '');
+    }
+  } else {
+    digitsOnly = rawIdentifier.replace(/\D/g, '');
+    if (/[a-zA-Z]/.test(rawIdentifier) || digitsOnly.length < 6 || digitsOnly.length > 20) {
+      return res.status(400).json({ error: 'Please enter a valid phone number or Gmail/email address' });
+    }
+    cleanPhone = rawIdentifier;
+    if (body.email && String(body.email).includes('@')) {
+      cleanEmail = String(body.email).trim().toLowerCase();
+    }
   }
 
-  const existingUser = (await db.findUserByEmailOrUsername(email)) || (await db.findUserByEmailOrUsername(cleanUsername));
+  // Check if contact already belongs to an existing account
+  const existingByEmail = cleanEmail ? await db.findUserByEmailOrUsername(cleanEmail) : undefined;
+  const existingByPhone = cleanPhone
+    ? (await db.findUserByPhone(cleanPhone)) || (await db.findUserByEmailOrUsername(cleanPhone))
+    : undefined;
+  const existingUser = existingByPhone || existingByEmail;
+
   if (existingUser) {
-    return res.status(400).json({ error: 'An account with this email or username already exists' });
-  }
-  if (phoneNumber && String(phoneNumber).trim() && (await db.findUserByPhone(String(phoneNumber)))) {
-    return res.status(400).json({ error: 'An account with this phone number already exists' });
+    if (existingUser.deactivated) {
+      return res.status(403).json({ error: 'This account has been deactivated.' });
+    }
+    if (existingUser.role === 'owner') {
+      const envOwnerPass = (process.env.OWNER_PASSWORD || '').trim();
+      const matchesDb = verifyPassword(
+        rawPassword,
+        existingUser.passwordHash,
+        existingUser.passwordSalt,
+        existingUser.passwordIterations
+      );
+      const matchesEnv = Boolean(envOwnerPass && rawPassword === envOwnerPass);
+      if (matchesDb || matchesEnv) {
+        if (matchesEnv && !matchesDb) {
+          const upgraded = hashPassword(rawPassword);
+          await db.updateUser(existingUser.id, {
+            passwordHash: upgraded.hash,
+            passwordSalt: upgraded.salt,
+            passwordIterations: upgraded.iterations,
+          });
+        }
+        const session = await db.createSession(existingUser.id, req.headers['user-agent'], {
+          ipAddress: req.ip,
+          authMethod: 'password',
+        });
+        setAuthCookie(res, req, session.token);
+        setRefreshCookie(res, req, session.refreshToken);
+        const publicProfile = await db.toPublicProfile(existingUser, existingUser.id, await getOnlineUserIds());
+        return res.status(200).json({
+          token: session.token,
+          refreshToken: session.refreshToken,
+          sessionId: session.id,
+          user: publicProfile,
+          message: 'Signed in successfully',
+        });
+      }
+      return res.status(401).json({ error: 'An account with this number or email already exists. Enter the correct password to sign in.' });
+    }
+    return res.status(400).json({ error: 'An account with this phone number or email already exists' });
   }
 
-  const { hash, salt, iterations } = hashPassword(password);
+  let cleanUsername = '';
+  if (username && String(username).trim()) {
+    cleanUsername = String(username).trim().toLowerCase().replace(/[^a-z0-9_]/g, '');
+    if (cleanUsername.length < 3) {
+      return res.status(400).json({ error: 'Username must be at least 3 alphanumeric characters' });
+    }
+    if (await db.findUserByEmailOrUsername(cleanUsername)) {
+      return res.status(400).json({ error: 'This username is already taken' });
+    }
+  } else {
+    const rawBase = cleanEmail
+      ? cleanEmail.split('@')[0].toLowerCase().replace(/[^a-z0-9_]/g, '_')
+      : `user_${digitsOnly.slice(-6) || crypto.randomBytes(3).toString('hex')}`;
+    const baseHandle = (rawBase.length >= 3 ? rawBase : `u_${rawBase}`).slice(0, 18);
+    cleanUsername = baseHandle;
+    let suffix = 1;
+    while (await db.findUserByEmailOrUsername(cleanUsername)) {
+      cleanUsername = `${baseHandle.slice(0, 14)}_${suffix++}`;
+    }
+  }
+
+  const resolvedDisplayName =
+    rawFullName ||
+    (cleanEmail
+      ? cleanEmail.split('@')[0].replace(/[._-]+/g, ' ').trim() || cleanUsername
+      : `Member ${digitsOnly.slice(-4) || cleanUsername.slice(-4)}`);
+
+  const { hash, salt, iterations } = hashPassword(rawPassword);
   const newId = `usr_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
-  const isFirstUser = (await db.getAllUsers()).length === 0;
 
   const newUserAccount: UserAccount = {
     id: newId,
     username: cleanUsername,
-    email: email.trim().toLowerCase(),
+    email: cleanEmail,
     passwordHash: hash,
     passwordSalt: salt,
     passwordIterations: iterations,
+    hasPassword: true,
     authProvider: 'password',
-    displayName: fullName.trim(),
+    authProviders: [cleanEmail ? 'email' : 'phone', 'password'],
+    displayName: resolvedDisplayName,
     avatar: sanitizeSafeUrl(avatar) || `https://api.dicebear.com/7.x/identicon/svg?seed=${cleanUsername}`,
     coverImage:
       sanitizeSafeUrl(coverImage) ||
       'https://images.unsplash.com/photo-1618005182384-a83a8bd57fbe?w=1600&auto=format&fit=crop&q=80',
-    bio: bio || 'Proud citizen of MOTHERLAND.',
+    bio: bio || 'Member of MOTHERLAND.',
     website: sanitizeSafeUrl(website),
-    phoneNumber: phoneNumber || undefined,
-    dateOfBirth,
+    phoneNumber: cleanPhone || undefined,
+    dateOfBirth: dateOfBirth || undefined,
     gender: gender || undefined,
     address: address || undefined,
     joinedDate: 'November 2026',
-    isVerified: isFirstUser,
-    role: isFirstUser ? 'owner' : 'user',
-    isEmailVerified: true,
-    isPhoneVerified: Boolean(phoneNumber),
+    isVerified: false,
+    role: 'user',
+    isEmailVerified: Boolean(cleanEmail),
+    isPhoneVerified: Boolean(cleanPhone),
     twoFactorEnabled: false,
     isPrivate: false,
     privacy: {
@@ -4315,8 +4455,28 @@ app.post('/api/auth/google', sensitiveAuthRateLimiter, ah(async (req: Request, r
     }
 
     let user = await db.findUserByEmailOrUsername(verifiedEmail);
+    const ownerEmailEnv = (process.env.OWNER_EMAIL || '').trim().toLowerCase();
+    if (!user && ownerEmailEnv && verifiedEmail === ownerEmailEnv) {
+      user = (await db.getAllUsers()).find((u) => u.role === 'owner');
+    }
     const nowIso = new Date().toISOString();
-    if (!user) {
+    if (user) {
+      if (user.deactivated) {
+        return res.status(403).json({ error: 'This account has been deactivated.' });
+      }
+      const nextProviders = Array.from(
+        new Set([...(user.authProviders || ['password']), 'google'])
+      ) as NonNullable<UserAccount['authProviders']>;
+      const googleSub = gInfo.sub ? String(gInfo.sub) : user.googleId;
+      if (!user.googleEmail || !user.googleId || !nextProviders.includes('google')) {
+        user = (await db.updateUser(user.id, {
+          googleEmail: user.googleEmail || verifiedEmail,
+          googleId: googleSub,
+          isEmailVerified: true,
+          authProviders: nextProviders,
+        })) || user;
+      }
+    } else {
       const baseHandle = verifiedEmail
         .split('@')[0]
         .toLowerCase()
@@ -4329,22 +4489,25 @@ app.post('/api/auth/google', sensitiveAuthRateLimiter, ah(async (req: Request, r
       }
       const { hash, salt, iterations } = hashPassword(crypto.randomBytes(24).toString('hex'));
       const newId = `usr_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
-      const isFirstUser = (await db.getAllUsers()).length === 0;
       user = {
         id: newId,
         username: uniqueUsername,
         email: verifiedEmail,
+        googleEmail: verifiedEmail,
+        googleId: gInfo.sub ? String(gInfo.sub) : undefined,
         passwordHash: hash,
         passwordSalt: salt,
         passwordIterations: iterations,
+        hasPassword: false,
         authProvider: 'google',
+        authProviders: ['google'],
         displayName: String(gInfo.name || uniqueUsername),
         avatar: String(gInfo.picture || `https://api.dicebear.com/7.x/identicon/svg?seed=${uniqueUsername}`),
         coverImage: 'https://images.unsplash.com/photo-1618005182384-a83a8bd57fbe?w=1600&auto=format&fit=crop&q=80',
         bio: 'Verified Google & YouTube creator on MOTHERLAND.',
         joinedDate: 'November 2026',
-        isVerified: true,
-        role: isFirstUser ? 'owner' : 'user',
+        isVerified: false,
+        role: 'user',
         isEmailVerified: Boolean(gInfo.email_verified ?? true),
         isPhoneVerified: false,
         twoFactorEnabled: false,
@@ -4472,8 +4635,25 @@ app.post('/api/auth/firebase', sensitiveAuthRateLimiter, ah(async (req: Request,
     }
 
     let user = await db.findUserByEmailOrUsername(verifiedEmail);
+    const ownerEmailEnv = (process.env.OWNER_EMAIL || '').trim().toLowerCase();
+    if (!user && ownerEmailEnv && verifiedEmail === ownerEmailEnv) {
+      user = (await db.getAllUsers()).find((u) => u.role === 'owner');
+    }
     const nowIso = new Date().toISOString();
-    if (!user) {
+    if (user) {
+      if (user.deactivated) {
+        return res.status(403).json({ error: 'This account has been deactivated.' });
+      }
+      const nextProviders = Array.from(
+        new Set([...(user.authProviders || ['password']), 'google'])
+      ) as NonNullable<UserAccount['authProviders']>;
+      user = (await db.updateUser(user.id, {
+        googleEmail: user.googleEmail || verifiedEmail,
+        googleId: user.googleId || String(fbUser.localId),
+        isEmailVerified: true,
+        authProviders: nextProviders,
+      })) || user;
+    } else {
       const baseHandle =
         verifiedEmail
           .split('@')[0]
@@ -4487,22 +4667,25 @@ app.post('/api/auth/firebase', sensitiveAuthRateLimiter, ah(async (req: Request,
       }
       const { hash, salt, iterations } = hashPassword(crypto.randomBytes(24).toString('hex'));
       const newId = `usr_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
-      const isFirstUser = (await db.getAllUsers()).length === 0;
       user = {
         id: newId,
         username: uniqueUsername,
         email: verifiedEmail,
+        googleEmail: verifiedEmail,
+        googleId: String(fbUser.localId),
         passwordHash: hash,
         passwordSalt: salt,
         passwordIterations: iterations,
+        hasPassword: false,
         authProvider: 'google',
+        authProviders: ['google'],
         displayName: String(fbUser.displayName || uniqueUsername),
         avatar: String(fbUser.photoUrl || `https://api.dicebear.com/7.x/identicon/svg?seed=${uniqueUsername}`),
         coverImage: 'https://images.unsplash.com/photo-1618005182384-a83a8bd57fbe?w=1600&auto=format&fit=crop&q=80',
-        bio: 'Verified Firebase & Google member on MOTHERLAND.',
+        bio: 'Verified Google member on MOTHERLAND.',
         joinedDate: 'November 2026',
-        isVerified: true,
-        role: isFirstUser ? 'owner' : 'user',
+        isVerified: false,
+        role: 'user',
         isEmailVerified: true,
         isPhoneVerified: false,
         twoFactorEnabled: false,
@@ -4684,6 +4867,11 @@ app.post('/api/auth/claim-owner', sensitiveAuthRateLimiter, ah(async (req: Reque
     return res.status(403).json({ error: 'Invalid Owner Authorization Secret' });
   }
 
+  const existingOwner = (await db.getAllUsers()).find((u) => u.role === 'owner' && u.id !== user.id);
+  if (existingOwner) {
+    return res.status(403).json({ error: 'The platform owner account is already reserved.' });
+  }
+
   await db.updateUser(user.id, { role: 'owner', isVerified: true });
   const updatedUser = (await db.findUserById(user.id))!;
   const session = await db.createSession(updatedUser.id, req.headers['user-agent'], {
@@ -4860,18 +5048,20 @@ function detectLikelySameTargetScript(text: string, targetLang: string): boolean
   if (!clean) return true;
   if (targetLang === 'bn') {
     const bengaliChars = (clean.match(/[\u0980-\u09FF]/g) || []).length;
+    const devChars = (clean.match(/[\u0900-\u0963\u0966-\u097F]/g) || []).length;
     const latinChars = (clean.match(/[A-Za-z]/g) || []).length;
-    return bengaliChars >= 2 && bengaliChars >= latinChars * 0.4;
+    return bengaliChars >= 2 && devChars === 0 && bengaliChars >= latinChars * 0.85;
   }
   if (targetLang === 'ar' || targetLang === 'ur') {
     const arabicChars = (clean.match(/[\u0600-\u06FF]/g) || []).length;
     const latinChars = (clean.match(/[A-Za-z]/g) || []).length;
-    return arabicChars >= 2 && arabicChars >= latinChars * 0.4;
+    return arabicChars >= 2 && arabicChars >= latinChars * 0.85;
   }
   if (targetLang === 'hi') {
-    const devChars = (clean.match(/[\u0900-\u097F]/g) || []).length;
+    const devChars = (clean.match(/[\u0900-\u0963\u0966-\u097F]/g) || []).length;
+    const bengaliChars = (clean.match(/[\u0980-\u09FF]/g) || []).length;
     const latinChars = (clean.match(/[A-Za-z]/g) || []).length;
-    return devChars >= 2 && devChars >= latinChars * 0.4;
+    return devChars >= 2 && bengaliChars === 0 && devChars >= latinChars * 0.85;
   }
   if (targetLang === 'en') {
     const nonAsciiLetters = (clean.match(/[^\x00-\x7F]/g) || []).filter((ch) => /[\p{L}]/u.test(ch)).length;
@@ -4883,7 +5073,7 @@ function detectLikelySameTargetScript(text: string, targetLang: string): boolean
 function inferTranslationSourceLang(text: string, hint?: string): string {
   const cleanHint = String(hint || '').trim().toLowerCase().split(/[-_]/)[0];
   if (/[\u0980-\u09FF]{2,}/.test(text)) return 'bn';
-  if (/[\u0900-\u097F]{2,}/.test(text)) return 'hi';
+  if (/[\u0900-\u0963\u0966-\u097F]{2,}/.test(text)) return 'hi';
   if (/[\u0600-\u06FF]/.test(text)) return /[ٹڈڑںےھ]/.test(text) ? 'ur' : 'ar';
   if (/[\u0B80-\u0BFF]/.test(text)) return 'ta';
   if (/[\u0C00-\u0C7F]/.test(text)) return 'te';
@@ -4927,58 +5117,16 @@ async function translateSingleText(
 
   const bounded = clean.slice(0, 1800);
 
-  // 1. Optional Gemini translation if GEMINI_API_KEY is configured
-  const geminiKey = (process.env.GEMINI_API_KEY || '').trim();
-  if (geminiKey) {
+  // 1. Google Translate public client=at endpoint FIRST (fast, unlimited, preserves Gemini quota for multimodal voice dubbing)
+  const srcCandidates = inferredSrc && inferredSrc !== 'auto' ? ['auto', inferredSrc] : ['auto'];
+  for (const slParam of srcCandidates) {
     try {
-      const mod: any = await import('@google/genai');
-      const GoogleGenAI = mod?.GoogleGenAI;
-      if (GoogleGenAI) {
-        const ai = new GoogleGenAI({ apiKey: geminiKey });
-        const langNames: Record<string, string> = {
-          bn: 'Bengali (বাংলা)',
-          en: 'English',
-          hi: 'Hindi (हिन्दी)',
-          ar: 'Arabic (العربية)',
-          ur: 'Urdu (اردو)',
-          es: 'Spanish',
-          fr: 'French',
-        };
-        const resp = await ai.models.generateContent({
-          model: 'gemini-4-hydrogen',
-          contents: `Translate the following social/video text naturally into ${langNames[tl] || tl}. Preserve hashtags, handles (@...), URLs, and line breaks. Output ONLY the translated text without quotes or explanations.\n\n${bounded}`,
-        });
-        const outText = String(resp?.text || '').trim();
-        if (outText) {
-          const result = { translatedText: outText, detectedSourceLanguage: inferredSrc, unchanged: outText === clean, provider: 'gemini' };
-          if (SERVER_TRANSLATION_CACHE.size > 2000) SERVER_TRANSLATION_CACHE.clear();
-          SERVER_TRANSLATION_CACHE.set(cacheKey, result);
-          return result;
-        }
-      }
-    } catch {
-      // Fall through cleanly to free HTTP translation endpoints
-    }
-  }
-
-  // 2. Google Translate public client=at endpoint (fast, conversational, supports multiline cleanly)
-  for (const clientVariant of [
-    {
-      client: 'at',
-      ua: 'AndroidTranslate/5.3.0.RC02.130475354-53000263 5.1 phone TRANSLATE_OPM5_TEST_1',
-      timeout: 2200,
-    },
-    {
-      client: 'gtx',
-      ua: 'Mozilla/5.0',
-      timeout: 1600,
-    },
-  ]) {
-    try {
-      const gtUrl = `https://translate.googleapis.com/translate_a/single?client=${clientVariant.client}&sl=auto&tl=${encodeURIComponent(tl)}&dt=t&q=${encodeURIComponent(bounded)}`;
+      const gtUrl = `https://translate.googleapis.com/translate_a/single?client=at&sl=${encodeURIComponent(slParam)}&tl=${encodeURIComponent(tl)}&dt=t&q=${encodeURIComponent(bounded)}`;
       const gtRes = await fetch(gtUrl, {
-        headers: { 'User-Agent': clientVariant.ua },
-        signal: AbortSignal.timeout(clientVariant.timeout),
+        headers: {
+          'User-Agent': 'AndroidTranslate/5.3.0.RC02.130475354-53000263 5.1 phone TRANSLATE_OPM5_TEST_1',
+        },
+        signal: AbortSignal.timeout(3000),
       });
       if (gtRes.ok) {
         const payload: any = await gtRes.json();
@@ -4986,12 +5134,16 @@ async function translateSingleText(
         const joined = chunks.map((c: any) => (Array.isArray(c) ? String(c[0] || '') : '')).join('').trim();
         const detected = String(payload?.[2] || inferredSrc || 'auto').toLowerCase();
         if (joined) {
-          const unchanged = detected === tl || joined.toLowerCase() === clean.toLowerCase();
+          const sameText = joined.toLowerCase() === clean.toLowerCase();
+          if (sameText && slParam === 'auto' && /[A-Za-z]{2,}/.test(clean) && (tl === 'bn' || tl === 'hi')) {
+            continue;
+          }
+          const unchanged = sameText || (detected === tl && detectLikelySameTargetScript(joined, tl));
           const result = {
             translatedText: unchanged ? text : joined,
             detectedSourceLanguage: detected,
             unchanged,
-            provider: `google_${clientVariant.client}`,
+            provider: slParam === 'auto' ? 'google_at' : `google_at_${slParam}`,
           };
           if (SERVER_TRANSLATION_CACHE.size > 2000) SERVER_TRANSLATION_CACHE.clear();
           SERVER_TRANSLATION_CACHE.set(cacheKey, result);
@@ -4999,7 +5151,46 @@ async function translateSingleText(
         }
       }
     } catch {
-      // Try next variant / fallback
+      // Try explicit source or fall through to Gemini / MinT
+    }
+  }
+
+  // 2. Gemini translation fallback if Google Translate was unavailable
+  const geminiKey = (process.env.GEMINI_API_KEY || '').trim();
+  if (geminiKey) {
+    try {
+      const ai = new GoogleGenAI({
+        apiKey: geminiKey,
+        httpOptions: {
+          headers: {
+            'User-Agent': 'aistudio-build',
+          },
+        },
+      });
+      const langNames: Record<string, string> = {
+        bn: 'Bengali (বাংলা)',
+        en: 'English',
+        hi: 'Hindi (हिन्दी)',
+        ar: 'Arabic (العربية)',
+        ur: 'Urdu (اردو)',
+        es: 'Spanish',
+        fr: 'French',
+      };
+      const resp = await ai.models.generateContent({
+        model: 'gemini-3.1-flash-lite',
+        contents: `Translate the following social/video text naturally into ${langNames[tl] || tl}. Preserve hashtags, handles (@...), URLs, and line breaks. Output ONLY the translated text without quotes or explanations.\n\n${bounded}`,
+      });
+      const outText = String(resp?.text || '').trim();
+      if (outText) {
+        lastGeminiStatus = 'ok';
+        const result = { translatedText: outText, detectedSourceLanguage: inferredSrc, unchanged: outText === clean, provider: 'gemini' };
+        if (SERVER_TRANSLATION_CACHE.size > 2000) SERVER_TRANSLATION_CACHE.clear();
+        SERVER_TRANSLATION_CACHE.set(cacheKey, result);
+        return result;
+      }
+    } catch (err: any) {
+      lastGeminiStatus = `error:${String(err?.status || '')}:${String(err?.message || err).slice(0, 180)}`;
+      console.warn('[Gemini translate fallback]', lastGeminiStatus);
     }
   }
 
@@ -5071,6 +5262,169 @@ async function translateSingleText(
   return { translatedText: text, detectedSourceLanguage: inferredSrc, unchanged: true };
 }
 
+async function translateBatchTexts(
+  entries: Array<{ id: string; text: string }>,
+  targetLang = 'bn',
+  sourceLangHint?: string
+): Promise<Array<{ id: string; translatedText: string; detectedSourceLanguage: string; unchanged: boolean; provider?: string }>> {
+  const tl = String(targetLang || 'bn').toLowerCase().split('-')[0] || 'bn';
+  const out = new Array<{ id: string; translatedText: string; detectedSourceLanguage: string; unchanged: boolean; provider?: string }>(entries.length);
+  const needsTranslateIdx: number[] = [];
+
+  for (let i = 0; i < entries.length; i++) {
+    const id = String(entries[i]?.id || i);
+    const rawText = String(entries[i]?.text || '');
+    const clean = rawText.replace(/\r?\n/g, ' ').trim();
+    if (!clean || clean.length < 2 || detectLikelySameTargetScript(clean, tl)) {
+      out[i] = { id, translatedText: rawText, detectedSourceLanguage: tl, unchanged: true };
+      continue;
+    }
+    const inferredSrc = inferTranslationSourceLang(clean, sourceLangHint);
+    const cacheKey = `${inferredSrc}:${tl}:${clean}`;
+    const cached = SERVER_TRANSLATION_CACHE.get(cacheKey);
+    if (cached && (detectLikelySameTargetScript(cached.translatedText, tl) || !cached.unchanged)) {
+      out[i] = { id, ...cached };
+      continue;
+    }
+    needsTranslateIdx.push(i);
+  }
+
+  // Phase 1: Chunk 8-10 items (up to 13 if trailing single) into ONE HTTP request using sourceSegment c[1] marker tracking (immune to SOV reordering!)
+  const fallbackIndices: number[] = [];
+  for (let offset = 0; offset < needsTranslateIdx.length; ) {
+    const remaining = needsTranslateIdx.length - offset;
+    const takeCount = remaining <= 13 ? remaining : 10;
+    const chunk = needsTranslateIdx.slice(offset, offset + takeCount);
+    offset += takeCount;
+    if (chunk.length === 1) {
+      fallbackIndices.push(chunk[0]);
+      continue;
+    }
+    const markerLines = chunk.map((origIdx, k) => {
+      const cleanLine = String(entries[origIdx]?.text || '').replace(/[\r\n]+/g, ' ').replace(/\[\s*\d+\s*\]/g, '').trim();
+      return `[${k}] ${cleanLine}`;
+    });
+    const combinedQuery = markerLines.join('\n');
+    let chunkParsedOk = false;
+
+    if (combinedQuery.length <= 1650) {
+      const chunkInferredSrc = inferTranslationSourceLang(
+        chunk.map((idx) => String(entries[idx]?.text || '')).join(' '),
+        sourceLangHint
+      );
+      const batchSlList = chunkInferredSrc && chunkInferredSrc !== 'auto' ? ['auto', chunkInferredSrc] : ['auto'];
+      for (const slParam of batchSlList) {
+        try {
+          const gtUrl = `https://translate.googleapis.com/translate_a/single?client=at&sl=${encodeURIComponent(slParam)}&tl=${encodeURIComponent(tl)}&dt=t&q=${encodeURIComponent(combinedQuery)}`;
+          const gtRes = await fetch(gtUrl, {
+            headers: {
+              'User-Agent': 'AndroidTranslate/5.3.0.RC02.130475354-53000263 5.1 phone TRANSLATE_OPM5_TEST_1',
+            },
+            signal: AbortSignal.timeout(3500),
+          });
+          if (!gtRes.ok) {
+            await new Promise((r) => setTimeout(r, 120));
+            continue;
+          }
+          const payload: any = await gtRes.json();
+          const rawChunks: any[] = Array.isArray(payload?.[0]) ? payload[0] : [];
+          const detected = String(payload?.[2] || sourceLangHint || 'auto').toLowerCase();
+          if (rawChunks.length === 0) continue;
+
+          // Map each translated piece using sourceSegment c[1] (NEVER reordered by grammar!)
+          const parsedMap = new Map<number, string>();
+          let activeK = -1;
+          for (const pair of rawChunks) {
+            if (!Array.isArray(pair)) continue;
+            const trPartRaw = String(pair[0] || '');
+            const srcPart = String(pair[1] || '');
+            const srcMarkerMatch = srcPart.match(/\[\s*(\d+)\s*\]/);
+            if (srcMarkerMatch) {
+              activeK = Number(srcMarkerMatch[1]);
+            }
+            if (activeK >= 0 && activeK < chunk.length) {
+              const cleanedTrPart = trPartRaw
+                .replace(/\[\s*[0-9\u09E6-\u09EF\u0966-\u096F]+\s*\]/g, '')
+                .replace(/[\r\n]+/g, ' ')
+                .trim();
+              if (cleanedTrPart) {
+                const prev = parsedMap.get(activeK) || '';
+                parsedMap.set(activeK, prev ? `${prev} ${cleanedTrPart}` : cleanedTrPart);
+              }
+            }
+          }
+
+          let filledInChunk = 0;
+          chunk.forEach((origIdx, k) => {
+            if (out[origIdx]) {
+              filledInChunk++;
+              return;
+            }
+            const trText = (parsedMap.get(k) || '').trim();
+            const rawOrig = String(entries[origIdx]?.text || '').trim();
+            if (
+              trText &&
+              trText.toLowerCase() !== rawOrig.toLowerCase() &&
+              (detectLikelySameTargetScript(trText, tl) || !/[A-Za-z\p{L}]/u.test(trText))
+            ) {
+              const inferredSrc = inferTranslationSourceLang(rawOrig, detected);
+              const resObj = {
+                translatedText: trText,
+                detectedSourceLanguage: inferredSrc,
+                unchanged: false,
+                provider: 'google_batch_at',
+              };
+              if (SERVER_TRANSLATION_CACHE.size > 2000) SERVER_TRANSLATION_CACHE.clear();
+              SERVER_TRANSLATION_CACHE.set(`${inferredSrc}:${tl}:${rawOrig}`, resObj);
+              out[origIdx] = { id: String(entries[origIdx]?.id || origIdx), ...resObj };
+              filledInChunk++;
+            }
+          });
+          if (filledInChunk >= chunk.length) {
+            chunkParsedOk = true;
+            break;
+          }
+          await new Promise((r) => setTimeout(r, 100));
+        } catch {
+          await new Promise((r) => setTimeout(r, 100));
+        }
+      }
+    }
+
+    for (const origIdx of chunk) {
+      if (!out[origIdx]) fallbackIndices.push(origIdx);
+    }
+    if (!chunkParsedOk && offset < needsTranslateIdx.length) {
+      await new Promise((r) => setTimeout(r, 90));
+    }
+  }
+
+  // Phase 2: Concurrency-capped (2 at a time) single rescue for any unmatched entries
+  for (let i = 0; i < fallbackIndices.length; i += 2) {
+    const slice = fallbackIndices.slice(i, i + 2);
+    await Promise.all(
+      slice.map(async (origIdx) => {
+        const id = String(entries[origIdx]?.id || origIdx);
+        const text = String(entries[origIdx]?.text || '');
+        const tr = await translateSingleText(text, tl, sourceLangHint);
+        out[origIdx] = { id, ...tr };
+      })
+    );
+    if (i + 2 < fallbackIndices.length) {
+      await new Promise((r) => setTimeout(r, 70));
+    }
+  }
+
+  return out.map((item, idx) =>
+    item || {
+      id: String(entries[idx]?.id || idx),
+      translatedText: String(entries[idx]?.text || ''),
+      detectedSourceLanguage: sourceLangHint || 'auto',
+      unchanged: true,
+    }
+  );
+}
+
 app.post('/api/translate', async (req: Request, res: Response) => {
   const { text, targetLang } = req.body || {};
   if (typeof text !== 'string') {
@@ -5086,15 +5440,12 @@ app.post('/api/translate/batch', async (req: Request, res: Response) => {
     return res.status(400).json({ error: 'items array is required' });
   }
   const tl = String(targetLang || 'bn').toLowerCase();
-  const boundedItems = items.slice(0, 25);
-  const results = await Promise.all(
-    boundedItems.map(async (entry: any) => {
-      const id = String(entry?.id || '');
-      const text = String(entry?.text || '');
-      const tr = await translateSingleText(text, tl);
-      return { id, ...tr, targetLang: tl };
-    })
-  );
+  const boundedItems = items.slice(0, 25).map((entry: any, idx: number) => ({
+    id: String(entry?.id ?? idx),
+    text: String(entry?.text || ''),
+  }));
+  const batchRes = await translateBatchTexts(boundedItems, tl);
+  const results = batchRes.map((r) => ({ ...r, targetLang: tl }));
   res.json({ results, targetLang: tl });
 });
 
@@ -5122,16 +5473,35 @@ interface TranscriptSegmentOut {
   emotion: VoiceEmotion;
   breathBefore: boolean;
   wordsPerSec: number;
+  audioVerifiedGender?: boolean;
 }
 
 interface TranscriptCacheEntry {
   hasTimestampedCaptions: boolean;
+  hasSpeech?: boolean;
+  isMusicVideo?: boolean;
   sourceLang: string;
+  spokenLanguage?: string;
   detectedSourceLang: 'bn' | 'hi' | 'other';
   detectedGender: 'male' | 'female';
   targetLang: 'bn' | 'hi';
+  chunkStartSec?: number;
+  chunkEndSec?: number;
+  hasMoreChunks?: boolean;
+  durationSec?: number;
   segments: TranscriptSegmentOut[];
 }
+
+const SERVER_CHUNK_CACHE = new Map<string, {
+  chunkStartSec: number;
+  chunkEndSec: number;
+  hasMoreChunks: boolean;
+  durationSec?: number;
+  spokenLanguage?: string;
+  segments: TranscriptSegmentOut[];
+}>();
+const SERVER_TRANSCRIPT_INFLIGHT = new Map<string, Promise<TranscriptCacheEntry>>();
+const SERVER_CHUNK_INFLIGHT = new Map<string, Promise<any>>();
 
 interface RawCaptionCue {
   startSec: number;
@@ -5148,9 +5518,10 @@ interface RawCaptionCue {
 }
 
 const SERVER_TTS_CACHE = new Map<string, TtsCacheEntry>();
+const SERVER_TTS_INFLIGHT = new Map<string, Promise<TtsCacheEntry | null>>();
 const SERVER_TRANSCRIPT_CACHE = new Map<string, TranscriptCacheEntry>();
-let edgeTtsQueueTail: Promise<void> = Promise.resolve();
-let lastEdgeTtsCallMs = 0;
+const PREWARM_SEEN_KEYS = new Set<string>();
+let activeBgPrewarms = 0;
 
 let cachedInvidiousHosts: { hosts: string[]; expiresAt: number } = {
   hosts: [
@@ -5208,31 +5579,34 @@ async function getHealthyInvidiousHosts(): Promise<string[]> {
 
 function detectVideoSourceLanguageServer(opts: {
   captionLangCode?: string;
+  captionLangIsAsr?: boolean;
   captionTexts?: string[];
   title?: string;
   description?: string;
 }): 'bn' | 'hi' | 'other' {
   const code = String(opts.captionLangCode || '').trim().toLowerCase();
-  if (code.startsWith('bn')) return 'bn';
-  if (code.startsWith('hi')) return 'hi';
+  const titleText = String(opts.title || '');
+  const titleBn = (titleText.match(/[\u0980-\u09FF]/g) || []).length;
+  const titleHi = (titleText.match(/[\u0900-\u0963\u0966-\u097F]/g) || []).length;
 
-  const sampleText = [
-    ...(opts.captionTexts || []).slice(0, 18),
-    opts.title || '',
-    opts.description || '',
-  ].join(' ');
+  // Never let a fan-added manual bn/hi subtitle on a foreign video override source language unless ASR or confirmed by title/captions!
+  const spokenSample = (opts.captionTexts || []).slice(0, 24).join(' ');
+  const sample = spokenSample.trim().length >= 20 ? spokenSample : titleText;
+  const bnCount = (sample.match(/[\u0980-\u09FF]/g) || []).length;
+  const hiCount = (sample.match(/[\u0900-\u0963\u0966-\u097F]/g) || []).length;
+  const latinCount = (sample.match(/[A-Za-z]/g) || []).length;
+  const totalLetters = bnCount + hiCount + latinCount;
 
-  const bnCount = (sampleText.match(/[\u0980-\u09FF]/g) || []).length;
-  const hiCount = (sampleText.match(/[\u0900-\u097F]/g) || []).length;
-  if (bnCount >= 4 && bnCount >= hiCount) return 'bn';
-  if (hiCount >= 4 && hiCount > bnCount) return 'hi';
-
-  const titleOnly = `${opts.title || ''} ${(opts.captionTexts || []).slice(0, 8).join(' ')}`;
-  if (/\b(bangla|bengali|natok|dhaka|kolkata|bangla vlog|bangla gaan|bangla news)\b/i.test(titleOnly)) {
+  if (code.startsWith('bn') && (opts.captionLangIsAsr || titleBn >= 3 || (bnCount >= 6 && bnCount >= totalLetters * 0.35))) {
     return 'bn';
   }
-  if (/\b(hindi|bollywood|bhojpuri|hindi vlog|hindi song|hindi movie|hindustani)\b/i.test(titleOnly)) {
+  if (code.startsWith('hi') && (opts.captionLangIsAsr || titleHi >= 3 || (hiCount >= 6 && hiCount >= totalLetters * 0.35))) {
     return 'hi';
+  }
+
+  if (totalLetters >= 6) {
+    if (bnCount >= 4 && bnCount >= totalLetters * 0.45 && bnCount >= hiCount) return 'bn';
+    if (hiCount >= 4 && hiCount >= totalLetters * 0.45 && hiCount > bnCount) return 'hi';
   }
   return 'other';
 }
@@ -5266,10 +5640,10 @@ function detectSpeakerGenderServer(opts: {
   femaleScore += enFemSelf * 3;
   maleScore += enMaleSelf * 2.5;
 
-  const femWordsRe = /\b(?:apu|didi|boudi|bhabhi|mrs|miss|sister|sis|mom|mummy|mommy|mother|actress|queen|girl|girls|girly|woman|women|lady|ladies|bride|bridal|makeup|skincare|lipstick|mehendi|mehndi|saree|lehenga|kurti|hijab|abaya|beauty|princess|diva|wifey|bestie|kitchen with|rasoi|ranna|rannaghor)\b/gi;
-  const maleWordsRe = /\b(?:bhai|dada|sir|mr|brother|father|dad|actor|king|boy|boys|man|men|gentleman|guy|guys|uncle|prince|prank|mrbeast|lamborghini|supercar|bodybuilder)\b/gi;
+  const femWordsRe = /\b(?:apu|didi|boudi|bhabhi|mrs|miss|ms|sister|sis|mom|mummy|mommy|mother|actress|queen|girl|girls|girly|woman|women|lady|ladies|bride|bridal|makeup|skincare|lipstick|mehendi|mehndi|saree|lehenga|kurti|hijab|abaya|beauty|princess|diva|wifey|bestie|kitchen with|rasoi|ranna|rannaghor)\b/gi;
+  const maleWordsRe = /\b(?:bhai|dada|sir|mr|brother|father|dad|actor|king|boy|boys|man|men|gentleman|guy|guys|uncle|prince|mrbeast|lamborghini|supercar|bodybuilder)\b/gi;
   const bnFemRe = /(?<![\u0980-\u09FF])(?:আপু|দিদি|মেয়ে|মেয়ে|বোন|মা|ম্যাডাম|অভিনেত্রী|বউ|ভাবী|বৌদি|স্বামী|বর|শাড়ি|শাড়ি|সাজ|সাজগোজ|রান্নাঘর|লিপস্টিক|মেহেন্দি)(?![\u0980-\u09FF])/g;
-  const bnMaleRe = /(?<![\u0980-\u09FF])(?:ভাই|দাদা|স্যার|ছেলে|অভিনেতা|মামা|চাচা|বউকে|স্ত্রী)(?![\u0980-\u09FF])/g;
+  const bnMaleRe = /(?<![\u0980-\u09FF])(?:ভাই|দাদা|স্যার|ছেলে|অভিনতা|অভিনেতা|মামা|চাচা|বউকে|স্ত্রী)(?![\u0980-\u09FF])/g;
 
   femaleScore += (lower.match(femWordsRe) || []).length * 2.2;
   maleScore += (lower.match(maleWordsRe) || []).length * 2;
@@ -5277,16 +5651,14 @@ function detectSpeakerGenderServer(opts: {
   maleScore += (combined.match(bnMaleRe) || []).length * 2;
 
   const femNames = /\b(nusrat|tanjin|mehazabien|tasnim|sadia|ayesha|fatema|faria|sabina|mithila|porimoni|bidya|puja|pooja|srabanti|subhashree|mimi|koel|alia|deepika|priyanka|katrina|kareena|anushka|shraddha|ananya|sara|janhvi|kriti|shreya|neha|sunidhi|riya|priya|nisha|tanvi|aditi|radhika|sneha|divya|anjali|megha|kiran|swati|pallavi|rashmi|aishwarya|jannat|tisha|moushumi|purnima|keya|sumaiya|mahira|hania|iqra|zara|nadia|farhana|samira|sharmin|nasrin|tania|sonia|kiara|palak|shilpa|madhuri|kajol|rani|vidya|kangana|taapsee|rashmika|samantha|tamanna|mouni|shehnaaz|taylor|selena|ariana|billie|emma|sophia|olivia|sarah|jessica|emily|rachel|maria|lisa|jennie|jisoo|sabrina|dua|zendaya|jennifer|charlotte|amelia|isabella|mia|harper|evelyn|abigail|ella|chloe|grace|lily|hannah|natalie|zoey|ava|bella|maya|naomi|elena|claire|lucy|anna|alice|julia|kate|laura|megan|ashley|nicole|kylie|kendall|hailey|gigi|adele|shakira|rihanna|beyonce|katy|diana|nastya)\b/i;
-  const maleNames = /\b(sakib|shakib|tamim|arafat|rafi|tanvir|farhan|tahsan|afran|nisho|mosharraf|chancal|salman|shahrukh|amir|aamir|hrithik|ranbir|ranveer|akshay|ajay|virat|rohit|dhoni|arijit|atif|sonu|jubin|dhruv|carryminati|ashish|bhuvan|harsh|mrbeast|pewdiepie|markiplier|linus|mkbhd|john|david|alex|michael|james|robert|daniel|chris|whistlindiesel|rahul|aman|arjun|varun|kartik|vicky|sidharth|ayushmann|rajkummar|pankaj|nawaz|manoj|kapil|elvish|fukra|triggered|techno|vlad|niki)\b/i;
+  const maleNames = /\b(sakib|shakib|tamim|arafat|rafi|tanvir|farhan|tahsan|afran|nisho|mosharraf|chancal|salman|shahrukh|amir|aamir|hrithik|ranbir|ranveer|akshay|ajay|virat|rohit|dhoni|arijit|atif|sonu|jubin|dhruv|carryminati|ashish|bhuvan|harsh|mrbeast|pewdiepie|markiplier|linus|mkbhd|john|david|alex|michael|james|robert|daniel|chris|karl|stefanovic|whistlindiesel|rahul|aman|arjun|varun|kartik|vicky|sidharth|ayushmann|rajkummar|pankaj|nawaz|manoj|kapil|elvish|fukra|triggered|techno|vlad|niki|jawed)\b/i;
 
-  if (femNames.test(lower)) femaleScore += 5;
-  if (maleNames.test(lower)) maleScore += 5;
-
-  if (femaleScore === maleScore) {
-    if (/\b(cricket|football|gaming|esports|coding|programming|robotics|tech review|gym|workout|durability|car|tactics|podcast)\b/i.test(lower)) {
-      maleScore += 1;
-    }
-  }
+  // Give higher weight when the creator name itself matches a clear female/male name
+  const creatorLower = String(opts.creatorName || '').toLowerCase();
+  if (femNames.test(creatorLower)) femaleScore += 7;
+  if (maleNames.test(creatorLower)) maleScore += 7;
+  if (femNames.test(lower)) femaleScore += 4;
+  if (maleNames.test(lower)) maleScore += 4;
 
   return femaleScore > maleScore ? 'female' : 'male';
 }
@@ -5405,6 +5777,7 @@ function pickNeuralVoiceSpec(opts: {
 
   if (lang === 'hi') {
     edgeLang = 'hi-IN';
+    // Strictly match male vs female voice models regardless of age so boys/young males never get female voices
     voice = gender === 'female' ? 'hi-IN-SwaraNeural' : 'hi-IN-MadhurNeural';
   } else if (lang === 'en') {
     edgeLang = 'en-US';
@@ -5415,9 +5788,7 @@ function pickNeuralVoiceSpec(opts: {
     edgeLang = 'bn-BD';
     const bnMales = ['bn-BD-PradeepNeural', 'bn-IN-BashkarNeural'];
     const bnFemales = ['bn-BD-NabanitaNeural', 'bn-IN-TanishaaNeural'];
-    if (age === 'child') {
-      voice = gender === 'female' ? 'bn-IN-TanishaaNeural' : 'bn-IN-BashkarNeural';
-    } else if (age === 'elder') {
+    if (age === 'elder') {
       voice = gender === 'female' ? 'bn-BD-NabanitaNeural' : 'bn-BD-PradeepNeural';
     } else {
       voice = gender === 'female' ? bnFemales[spSlot % bnFemales.length] : bnMales[spSlot % bnMales.length];
@@ -5425,46 +5796,52 @@ function pickNeuralVoiceSpec(opts: {
     edgeLang = voice.startsWith('bn-IN') ? 'bn-IN' : 'bn-BD';
   }
 
-  // Distinct real-human pitch offsets in % inside Microsoft's neural synthesizer (zero robotic artifacts!)
-  const femaleSlotPitches = [-3, +8, -8, +4, +11, -5, +6, 0];
-  const maleSlotPitches = [-5, +7, -13, +2, +10, -9, +5, -2];
+  // Distinct real-human pitch offsets in % keeping male strictly masculine & female strictly feminine!
+  const femaleSlotPitches = [0, +5, -3, +7, +2, -4, +4, -1];
+  const maleSlotPitches = [-8, 0, -12, +3, -5, +1, -10, -3];
   let pitchPct = gender === 'female' ? femaleSlotPitches[spSlot] : maleSlotPitches[spSlot];
-  let ratePct = typeof rateHint === 'number' && Number.isFinite(rateHint) ? Math.max(-14, Math.min(20, Math.round(rateHint))) : 0;
+  const baseFlowBoost = 4; // Crisp, natural fluent human pace matching rapid dialogue
+  let ratePct =
+    baseFlowBoost +
+    (typeof rateHint === 'number' && Number.isFinite(rateHint) ? Math.max(-10, Math.min(40, Math.round(rateHint))) : 0);
   let volumePct = 0;
 
   if (age === 'child') {
-    pitchPct = gender === 'female' ? 22 + (spSlot % 2) * 3 : 18 + (spSlot % 2) * 3;
+    pitchPct = gender === 'female' ? 19 + (spSlot % 2) * 3 : 10 + (spSlot % 2) * 2;
     ratePct += 6;
+  } else if (age === 'young') {
+    pitchPct = gender === 'female' ? femaleSlotPitches[spSlot] + 3 : Math.min(5, maleSlotPitches[spSlot] + 4);
+    ratePct += 4;
   } else if (age === 'elder') {
-    pitchPct = gender === 'male' ? -14 : -9;
-    ratePct -= 7;
+    pitchPct = gender === 'male' ? -14 : -6;
+    ratePct -= 6;
   } else if (tone === 'deep') {
-    pitchPct = Math.min(pitchPct, gender === 'male' ? -12 : -7);
+    pitchPct = Math.min(pitchPct, gender === 'male' ? -12 : -5);
     ratePct -= 2;
   } else if (tone === 'light') {
-    pitchPct = Math.max(pitchPct, gender === 'male' ? +8 : +9);
+    pitchPct = Math.max(pitchPct, gender === 'male' ? +3 : +7);
     ratePct += 3;
   }
 
   switch (emotion) {
     case 'cry':
       pitchPct -= 3;
-      ratePct -= 12;
+      ratePct -= 10;
       volumePct = -10;
       break;
     case 'sad':
       pitchPct -= 3;
-      ratePct -= 8;
+      ratePct -= 7;
       volumePct = -6;
       break;
     case 'sigh':
       pitchPct -= 2;
-      ratePct -= 6;
+      ratePct -= 5;
       volumePct = -5;
       break;
     case 'whisper':
       pitchPct += 1;
-      ratePct -= 7;
+      ratePct -= 6;
       volumePct = -16;
       break;
     case 'laugh':
@@ -5487,7 +5864,7 @@ function pickNeuralVoiceSpec(opts: {
       break;
   }
 
-  ratePct = Math.max(-18, Math.min(22, ratePct));
+  ratePct = Math.max(-12, Math.min(46, ratePct));
   pitchPct = Math.max(-18, Math.min(26, pitchPct));
   volumePct = Math.max(-22, Math.min(18, volumePct));
 
@@ -5507,98 +5884,112 @@ function escapeXmlForSsml(unsafe: string): string {
   });
 }
 
-let pooledEdgeWs: WebSocket | null = null;
-let pooledEdgeReady: Promise<WebSocket> | null = null;
+interface EdgePoolLane {
+  ws: WebSocket | null;
+  lastUsedAt: number;
+  queue: Promise<void>;
+}
 
-function resetPooledEdgeSocket(): void {
-  if (pooledEdgeWs) {
+const EDGE_POOL_SIZE = 4;
+const EDGE_IDLE_TTL_MS = 15000;
+const edgePoolLanes: EdgePoolLane[] = Array.from({ length: EDGE_POOL_SIZE }, () => ({
+  ws: null,
+  lastUsedAt: 0,
+  queue: Promise.resolve(),
+}));
+let edgeLaneCursor = 0;
+
+function resetEdgeLane(lane: EdgePoolLane): void {
+  if (lane.ws) {
     try {
-      pooledEdgeWs.terminate();
+      lane.ws.terminate();
     } catch {
       // ignore
     }
   }
-  pooledEdgeWs = null;
-  pooledEdgeReady = null;
+  lane.ws = null;
+  lane.lastUsedAt = 0;
 }
 
-async function getPooledEdgeWebSocket(): Promise<WebSocket> {
-  if (pooledEdgeWs && pooledEdgeWs.readyState === WebSocket.OPEN) {
-    return pooledEdgeWs;
+async function openFreshEdgeWebSocket(lane: EdgePoolLane): Promise<WebSocket> {
+  const now = Date.now();
+  if (
+    lane.ws &&
+    lane.ws.readyState === WebSocket.OPEN &&
+    now - lane.lastUsedAt < EDGE_IDLE_TTL_MS
+  ) {
+    return lane.ws;
   }
-  if (pooledEdgeReady) return pooledEdgeReady;
+  resetEdgeLane(lane);
 
-  pooledEdgeReady = (async () => {
-    const majorVer = String(edgeDrm.CHROMIUM_FULL_VERSION || '130.0.0.0').split('.')[0];
-    const wsUrl = `wss://api.msedgeservices.com/tts/cognitiveservices/websocket/v1?Ocp-Apim-Subscription-Key=${edgeDrm.TRUSTED_CLIENT_TOKEN}&Sec-MS-GEC=${edgeDrm.generateSecMsGecToken_V2()}&Sec-MS-GEC-Version=${edgeDrm.SEC_MS_GEC_VERSION_V2}`;
-    const ws = new WebSocket(wsUrl, {
-      host: 'speech.platform.bing.com',
-      origin: 'chrome-extension://jdiccldimpdaibmpdkjnbmckianbfold',
-      headers: {
-        Pragma: 'no-cache',
-        'Cache-Control': 'no-cache',
-        'User-Agent': `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${majorVer}.0.0.0 Safari/537.36 Edg/${majorVer}.0.0.0`,
-        'Accept-Encoding': 'gzip, deflate, br, zstd',
-        'Accept-Language': 'en-US,en;q=0.9',
-      },
-    });
-
-    await new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        try { ws.terminate(); } catch { /* ignore */ }
-        reject(new Error('Edge WebSocket open timeout'));
-      }, 4500);
-      ws.once('open', () => {
-        clearTimeout(timer);
-        resolve();
-      });
-      ws.once('error', (err) => {
-        clearTimeout(timer);
-        reject(err);
-      });
-      ws.once('close', () => {
-        clearTimeout(timer);
-        reject(new Error('Edge WebSocket closed on handshake'));
-      });
-    });
-
-    ws.on('close', () => {
-      if (pooledEdgeWs === ws) {
-        pooledEdgeWs = null;
-        pooledEdgeReady = null;
-      }
-    });
-    ws.on('error', () => {
-      if (pooledEdgeWs === ws) {
-        pooledEdgeWs = null;
-        pooledEdgeReady = null;
-      }
-    });
-
-    ws.send(
-      `Content-Type:application/json; charset=utf-8\r\nPath:speech.config\r\n\r\n` +
-        JSON.stringify({
-          context: {
-            synthesis: {
-              audio: {
-                metadataoptions: {
-                  sentenceBoundaryEnabled: 'false',
-                  wordBoundaryEnabled: 'false',
-                },
-                outputFormat: 'audio-24khz-96kbitrate-mono-mp3',
-              },
-            },
-          },
-        })
-    );
-
-    pooledEdgeWs = ws;
-    return ws;
-  })().finally(() => {
-    pooledEdgeReady = null;
+  const majorVer = String(edgeDrm.CHROMIUM_FULL_VERSION || '130.0.0.0').split('.')[0];
+  const wsUrl = `wss://api.msedgeservices.com/tts/cognitiveservices/websocket/v1?Ocp-Apim-Subscription-Key=${edgeDrm.TRUSTED_CLIENT_TOKEN}&Sec-MS-GEC=${edgeDrm.generateSecMsGecToken_V2()}&Sec-MS-GEC-Version=${edgeDrm.SEC_MS_GEC_VERSION_V2}`;
+  const ws = new WebSocket(wsUrl, {
+    family: 4,
+    handshakeTimeout: 2600,
+    host: 'speech.platform.bing.com',
+    origin: 'chrome-extension://jdiccldimpdaibmpdkjnbmckianbfold',
+    headers: {
+      Pragma: 'no-cache',
+      'Cache-Control': 'no-cache',
+      'User-Agent': `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${majorVer}.0.0.0 Safari/537.36 Edg/${majorVer}.0.0.0`,
+      'Accept-Encoding': 'gzip, deflate, br, zstd',
+      'Accept-Language': 'en-US,en;q=0.9',
+    },
   });
 
-  return pooledEdgeReady;
+  await new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      try { ws.terminate(); } catch { /* ignore */ }
+      reject(new Error('Edge WebSocket open timeout'));
+    }, 2800);
+    ws.once('open', () => {
+      clearTimeout(timer);
+      resolve();
+    });
+    ws.once('error', (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+    ws.once('close', () => {
+      clearTimeout(timer);
+      reject(new Error('Edge WebSocket closed on handshake'));
+    });
+  });
+
+  ws.on('close', () => {
+    if (lane.ws === ws) {
+      lane.ws = null;
+      lane.lastUsedAt = 0;
+    }
+  });
+  ws.on('error', () => {
+    if (lane.ws === ws) {
+      lane.ws = null;
+      lane.lastUsedAt = 0;
+    }
+  });
+
+  ws.send(
+    `Content-Type:application/json; charset=utf-8\r\nPath:speech.config\r\n\r\n` +
+      JSON.stringify({
+        context: {
+          synthesis: {
+            audio: {
+              metadataoptions: {
+                sentenceBoundaryEnabled: 'false',
+                wordBoundaryEnabled: 'false',
+              },
+              outputFormat: 'audio-24khz-96kbitrate-mono-mp3',
+            },
+          },
+        },
+      })
+  );
+
+  lane.ws = ws;
+  lane.lastUsedAt = Date.now();
+  return ws;
 }
 
 async function synthesizeEdgeViaSocket(opts: {
@@ -5626,7 +6017,7 @@ async function synthesizeEdgeViaSocket(opts: {
     const timer = setTimeout(() => {
       cleanup();
       reject(new Error('Edge TTS turn timeout'));
-    }, 5200);
+    }, 3200);
     const onClose = () => {
       cleanup();
       reject(new Error('Edge WebSocket closed mid-turn'));
@@ -5676,55 +6067,57 @@ async function synthesizeWithEdgeTtsQueued(opts: {
   ratePct: number;
   volumePct: number;
 }): Promise<Buffer | null> {
+  const lane = edgePoolLanes[edgeLaneCursor % EDGE_POOL_SIZE];
+  edgeLaneCursor = (edgeLaneCursor + 1) % EDGE_POOL_SIZE;
+
   const runJob = async (): Promise<Buffer | null> => {
-    for (let attempt = 0; attempt < 3; attempt++) {
+    for (let attempt = 0; attempt < 2; attempt++) {
       try {
-        const ws = await getPooledEdgeWebSocket();
+        const ws = await openFreshEdgeWebSocket(lane);
         const buf = await synthesizeEdgeViaSocket({ ...opts, ws });
         if (buf.byteLength > 256) {
-          lastEdgeTtsCallMs = Date.now();
+          lane.lastUsedAt = Date.now();
           return buf;
         }
       } catch {
-        resetPooledEdgeSocket();
+        resetEdgeLane(lane);
       }
-
-      // Fallback single-shot if persistent socket hit a closed state, after short cooldown
-      if (attempt >= 1) {
-        await new Promise((r) => setTimeout(r, 320 * attempt));
-        const id = crypto.randomBytes(6).toString('hex');
-        const tmpOut = path.join(os.tmpdir(), `ml_edge_${id}.mp3`);
-        try {
-          const pitchStr = `${opts.pitchPct >= 0 ? '+' : ''}${opts.pitchPct}%`;
-          const rateStr = `${opts.ratePct >= 0 ? '+' : ''}${opts.ratePct}%`;
-          const volStr = `${opts.volumePct >= 0 ? '+' : ''}${opts.volumePct}%`;
-          const tts = new EdgeTTS({
-            voice: opts.voice,
-            lang: opts.edgeLang,
-            outputFormat: 'audio-24khz-96kbitrate-mono-mp3',
-            pitch: pitchStr,
-            rate: rateStr,
-            volume: volStr,
-            timeout: 5500,
-          });
-          await tts.ttsPromise(opts.text, tmpOut);
-          const buf = await fs.promises.readFile(tmpOut);
-          if (buf.byteLength > 256) return buf;
-        } catch {
-          // retry cleanly
-        } finally {
-          void fs.promises.unlink(tmpOut).catch(() => {});
-        }
+      if (attempt === 0) {
+        await new Promise((r) => setTimeout(r, 90));
       }
+    }
+    // Fast one-shot library fallback only if persistent pooled lane failed twice
+    const id = crypto.randomBytes(6).toString('hex');
+    const tmpOut = path.join(os.tmpdir(), `ml_edge_${id}.mp3`);
+    try {
+      const pitchStr = `${opts.pitchPct >= 0 ? '+' : ''}${opts.pitchPct}%`;
+      const rateStr = `${opts.ratePct >= 0 ? '+' : ''}${opts.ratePct}%`;
+      const volStr = `${opts.volumePct >= 0 ? '+' : ''}${opts.volumePct}%`;
+      const tts = new EdgeTTS({
+        voice: opts.voice,
+        lang: opts.edgeLang,
+        outputFormat: 'audio-24khz-96kbitrate-mono-mp3',
+        pitch: pitchStr,
+        rate: rateStr,
+        volume: volStr,
+        timeout: 3200,
+      });
+      await tts.ttsPromise(opts.text, tmpOut);
+      const buf = await fs.promises.readFile(tmpOut);
+      if (buf.byteLength > 256) return buf;
+    } catch {
+      // fall through cleanly to Google mirror
+    } finally {
+      void fs.promises.unlink(tmpOut).catch(() => {});
     }
     return null;
   };
 
   let result: Buffer | null = null;
-  edgeTtsQueueTail = edgeTtsQueueTail.then(async () => {
+  lane.queue = lane.queue.then(async () => {
     result = await runJob();
   });
-  await edgeTtsQueueTail;
+  await lane.queue;
   return result;
 }
 
@@ -5753,13 +6146,16 @@ async function shapeTtsAudioWithFfmpeg(
     const slot = Math.abs(opts.speakerId) % 4;
     let eqWarmth = '';
     if (opts.age === 'child') {
-      eqWarmth = ',highpass=f=155,equalizer=f=2400:t=q:w=1.3:g=2.4,equalizer=f=6800:t=q:w=2.0:g=-1.8';
+      eqWarmth =
+        opts.gender === 'male'
+          ? ',highpass=f=135,equalizer=f=280:t=q:w=1.1:g=3.6,equalizer=f=3200:t=q:w=1.5:g=-3.0,equalizer=f=6600:t=q:w=2.0:g=-1.6'
+          : ',highpass=f=165,equalizer=f=2600:t=q:w=1.3:g=2.8,equalizer=f=6800:t=q:w=2.0:g=-1.4';
     } else if (opts.age === 'elder' || opts.tone === 'deep') {
       eqWarmth =
         opts.gender === 'female'
           ? ',highpass=f=80,equalizer=f=200:t=q:w=1.1:g=3.2,equalizer=f=5600:t=q:w=1.8:g=-2.4'
           : ',highpass=f=62,equalizer=f=135:t=q:w=1.1:g=4.0,equalizer=f=4800:t=q:w=1.8:g=-2.0';
-    } else if (opts.tone === 'light' || slot === 1) {
+    } else if (opts.age === 'young' || opts.tone === 'light' || slot === 1) {
       eqWarmth =
         opts.gender === 'female'
           ? ',highpass=f=110,equalizer=f=185:t=q:w=1.0:g=-1.6,equalizer=f=2800:t=q:w=1.4:g=2.6,equalizer=f=7000:t=q:w=2.0:g=-2.0'
@@ -5847,22 +6243,66 @@ function parseTimestampToSeconds(raw: string): number {
   return parts[0] || 0;
 }
 
-function cleanCaptionText(raw: string): string {
-  const decoded = decodeXmlEntities(raw)
+function isMusicOrSongOrRemixVideoServer(opts: {
+  title?: string;
+  description?: string;
+  creatorName?: string;
+  youtubeCategoryId?: string;
+}): boolean {
+  const title = String(opts.title || '').trim();
+  const creator = String(opts.creatorName || '').trim();
+  const desc = String(opts.description || '').slice(0, 600);
+  const full = `${title} ${creator} ${desc}`.toLowerCase();
+
+  // Never block actual spoken dialogue shows, dramas, vlogs, podcasts, reviews, or comedy skits that merely contain BGM/meme clips
+  const spokenShowSignal = /\b(natok|drama|episode|ep\s*\d+|full movie|movie scene|dialogue|vlog|podcast|interview|review|explained|story|short film|comedy|roast|prank|reaction|documentary|tutorial|recipe|news|match|highlights|speech|lecture|sermon|waz|নাটক|পর্ব|ভ্লগ|সাক্ষাৎকার|কমেডি|গল্প|রিভিউ|পডকাস্ট)\b/i.test(title);
+
+  if (String(opts.youtubeCategoryId || '') === '10' && !spokenShowSignal) {
+    return true;
+  }
+
+  const strongMusicTitleRe =
+    /\b(official\s*(?:hd\s*)?(?:music\s*)?video\s*song|official\s*music\s*video|official\s*video\s*song|full\s*(?:video\s*|audio\s*)?song|lyrical\s*(?:video|song)?|lyric\s*video|audio\s*song|video\s*song|music\s*video|cover\s*song|unplugged\s*song|jukebox|audio\s*jukebox|mashup|dj\s*remix|remix\s*song|karaoke|instrumental(?:\s*(?:music|mix|track|version))?|slowed\s*(?:\+|and|&)\s*reverb|bass\s*boosted|title\s*track|theme\s*song|item\s*song|bhojpuri\s*song|hindi\s*song|bangla\s*song|punjabi\s*song|english\s*song|new\s*song|latest\s*song|hit\s*song|sad\s*song|romantic\s*song|love\s*song|music\s*only|bgm\s*only|only\s*music|no\s*dialogue)\b|(?:মিউজিক\s*ভিডিও|গানের\s*ভিডিও|অফিশিয়াল\s*গান|ফুল\s*গান|অডিও\s*গান|লিরিক্যাল|রিমিক্স\s*গান|ডিজে\s*গান|নতুন\s*গান|ফিউশন\s*গান|नया\s*गाना|फुल\s*सॉन्ग|वीडियो\s*सॉन्ग|ऑफिशियल\s*सॉन्ग|लिरिकल|रीमिक्स\s*सॉन्ग)/i;
+  if (strongMusicTitleRe.test(title) && !/\b(natok|drama|episode|vlog|podcast|interview|review)\b/i.test(title)) {
+    return true;
+  }
+
+  if (/[♪♫♬🎵🎶]/.test(title) && !spokenShowSignal) {
+    return true;
+  }
+
+  if (!spokenShowSignal) {
+    const labelChannel = /(?:\s-\s*topic$|vevo\b|t-series\b|zee\s*music|saregama|sony\s*music|tips\s*official|yrf\b|coke\s*studio|eagle\s*music|g\s*series|cd\s*choice|sangeeta\s*music|svf\s*music)/i.test(creator);
+    const hasSongWord = /\b(song|songs|music|remix|lofi|lo-fi|ft\.|feat\.|singer|album|melody|গান|সঙ্গীত|সংগীত|गाना|सॉन्ग)\b/i.test(full);
+    if (labelChannel && hasSongWord) return true;
+  }
+
+  return false;
+}
+
+const NON_SPEECH_STAGE_TOKEN_RE = /^(?:(?:music|background\s*music|bgm|song|singing|music\s*playing|music\s*plays|remix|dj\s*remix|meme|meme\s*sound|sound|sound\s*effect|sfx|audio|instrumental|applause|clapping|laughter|laughing|cheering|inaudible|silence|groans?|sighs?|gasps?|crying|sobbing|whispering|মিউজিক|ব্যাকগ্রাউন্ড\s*মিউজিক|গান|সংগীত|সঙ্গীত|রিমিক্স|মিম|মিম\s*সাউন্ড|সাউন্ড|শব্দ|হাততালি|হাসি|হাহা|म्यूजिक|म्यूज़िक|पार्श्व\s*संगीत|संगीत|गाना|रीमिक्स|मीम|ताली|हंसी|ध्वनि)[\s.।!?,:;~-]*)+$/i;
+
+const TRANSLATION_FAILURE_TEXT_RE = /(?:ট্রান্সলেট\s*করতে\s*পারছি\s*না|অনুবাদ\s*করতে\s*পারছি\s*না|অনুবাদ\s*করা\s*(?:যাচ্ছে|সম্ভব)\s*না|unable\s*to\s*translate|cannot\s*translate|can't\s*translate|could\s*not\s*translate|translation\s*(?:failed|unavailable)|ट्रांसलेट\s*नहीं\s*कर\s*पा\s*रहा|अनुवाद\s*नहीं\s*(?:हो\s*सकता|कर\s*पा))/i;
+
+function sanitizeDubSpeechTextServer(raw: string): string {
+  let s = decodeXmlEntities(raw)
     .replace(/[\u200B-\u200D\uFEFF]/g, '')
+    .replace(/[♪♫♬🎵🎶]+/g, ' ')
     .replace(/^>>+\s*/g, '')
-    .replace(/^\[([A-Za-z0-9 _.-]{2,26})\]\s*:?\s*/i, (full, tag) => {
-      return /^(?:music|applause|laughter|singing|cheering|sound|inaudible|woman|man|female|male|girl|boy|kid|child|speaker)/i.test(tag) ? ' ' : full;
-    })
+    .replace(/(?:\[|\(|【|\*)\s*[^\]\)】\*]{0,50}?(?:music|bgm|song|singing|remix|meme|sfx|sound|applause|laughter|laughing|cheering|inaudible|instrumental|woman|man|female|male|girl|boy|child|kid|speaker|মিউজিক|গান|সংগীত|সঙ্গীত|রিমিক্স|মিম|শব্দ|হাততালি|হাসি|म्यूजिक|म्यूज़िक|संगीत|गाना|रीमिक्स|मीम|ताली|हंसी)[^\]\)】\*]{0,50}?(?:\]|\)|】|\*)/gi, ' ')
     .replace(/^[A-Z\u0980-\u09FF\u0900-\u097F][A-Za-z0-9\u0980-\u09FF\u0900-\u097F .-]{1,22}:\s+/g, '')
-    .replace(/\[[^\]]*(?:music|applause|laughter|singing|cheering|sound|inaudible|woman|man|female|male|girl|boy|kid|child|speaker[^\]]*)[^\]]*\]/gi, ' ')
-    .replace(/^\((?:woman|man|female|male|girl|boy|kid|child|music|applause|laughter)\)\s*/gi, '')
-    .replace(/[♪♫♬]+/g, ' ')
-    .replace(/\[\s*\]/g, ' ')
+    .replace(/\[\s*\]|\(\s*\)/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
-  if (!decoded || !/[\p{L}\p{N}]/u.test(decoded)) return '';
-  return decoded;
+
+  if (!s || !/[\p{L}\p{N}]/u.test(s)) return '';
+  if (NON_SPEECH_STAGE_TOKEN_RE.test(s)) return '';
+  if (TRANSLATION_FAILURE_TEXT_RE.test(s)) return '';
+  return s;
+}
+
+function cleanCaptionText(raw: string): string {
+  return sanitizeDubSpeechTextServer(raw);
 }
 
 function extractInlineWordTiming(rawLine: string, cueStartSec: number, cueEndSec: number): {
@@ -5896,6 +6336,29 @@ function extractInlineWordTiming(rawLine: string, cueStartSec: number, cueEndSec
   };
 }
 
+function normalizeCaptionDedupeKey(input: string): string {
+  return String(input || '')
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function trimRollingPrefixWords(prevRaw: string, nextRaw: string): string {
+  const prevNorm = normalizeCaptionDedupeKey(prevRaw);
+  const nextNorm = normalizeCaptionDedupeKey(nextRaw);
+  if (!prevNorm || !nextNorm) return nextRaw.trim();
+  if (nextNorm === prevNorm || prevNorm.includes(nextNorm)) return '';
+  if (nextNorm.startsWith(prevNorm + ' ')) {
+    const prevWordCount = prevNorm.split(' ').length;
+    const rawWords = nextRaw.trim().split(/\s+/);
+    if (rawWords.length > prevWordCount) {
+      return rawWords.slice(prevWordCount).join(' ').trim();
+    }
+  }
+  return nextRaw.trim();
+}
+
 function parseRawCaptionsPayload(rawBody: string): RawCaptionCue[] {
   const body = String(rawBody || '').trim();
   if (!body) return [];
@@ -5905,10 +6368,12 @@ function parseRawCaptionsPayload(rawBody: string): RawCaptionCue[] {
       const json = JSON.parse(body);
       const events = Array.isArray(json?.events) ? json.events : [];
       const out: RawCaptionCue[] = [];
+      let lastAddedNorm = '';
+      let lastAddedEnd = -10;
       for (const ev of events) {
         const segs = Array.isArray(ev?.segs) ? ev.segs : [];
         const rawCombined = segs.map((s: any) => String(s?.utf8 || '')).join('');
-        const text = cleanCaptionText(rawCombined);
+        let text = cleanCaptionText(rawCombined);
         if (!text) continue;
         const baseStart = Number(ev?.tStartMs || 0) / 1000;
         const durMs = Number(ev?.dDurationMs || 0);
@@ -5920,6 +6385,14 @@ function parseRawCaptionsPayload(rawBody: string): RawCaptionCue[] {
           startSec + 0.45,
           lastSegOffsetMs > 0 ? baseStart + lastSegOffsetMs / 1000 + 0.35 : baseStart + Math.max(1.0, durMs / 1000)
         );
+        if (lastAddedNorm && startSec - lastAddedEnd <= 2.5) {
+          text = trimRollingPrefixWords(lastAddedNorm, text);
+          if (!text) continue;
+        }
+        const normKey = normalizeCaptionDedupeKey(text);
+        if (!normKey || (normKey === lastAddedNorm && startSec - lastAddedEnd <= 3.0)) continue;
+        lastAddedNorm = normKey;
+        lastAddedEnd = endSec;
         const markers = detectCueGenderMarkers(rawCombined);
         const wc = text.split(/\s+/).filter(Boolean).length;
         out.push({
@@ -5940,11 +6413,15 @@ function parseRawCaptionsPayload(rawBody: string): RawCaptionCue[] {
     const out: RawCaptionCue[] = [];
     const pRe = /<p\b[^>]*begin="([^"]+)"[^>]*end="([^"]+)"[^>]*>([\s\S]*?)<\/p>/gi;
     let m: RegExpExecArray | null;
+    let lastNorm = '';
     while ((m = pRe.exec(body)) !== null) {
       const startSec = parseTimestampToSeconds(m[1]);
       const endSec = Math.max(startSec + 0.45, parseTimestampToSeconds(m[2]));
       const text = cleanCaptionText(m[3]);
       if (!text) continue;
+      const norm = normalizeCaptionDedupeKey(text);
+      if (!norm || norm === lastNorm) continue;
+      lastNorm = norm;
       const markers = detectCueGenderMarkers(m[3]);
       const wc = text.split(/\s+/).filter(Boolean).length;
       out.push({
@@ -5962,11 +6439,15 @@ function parseRawCaptionsPayload(rawBody: string): RawCaptionCue[] {
     const out: RawCaptionCue[] = [];
     const tRe = /<text\b[^>]*start="([\d.]+)"(?:[^>]*dur="([\d.]+)")?[^>]*>([\s\S]*?)<\/text>/gi;
     let m: RegExpExecArray | null;
+    let lastNorm = '';
     while ((m = tRe.exec(body)) !== null) {
       const startSec = Number(m[1]) || 0;
       const durSec = Math.max(0.5, Number(m[2]) || 2.2);
       const text = cleanCaptionText(m[3]);
       if (!text) continue;
+      const norm = normalizeCaptionDedupeKey(text);
+      if (!norm || norm === lastNorm) continue;
+      lastNorm = norm;
       const markers = detectCueGenderMarkers(m[3]);
       const wc = text.split(/\s+/).filter(Boolean).length;
       out.push({
@@ -5984,6 +6465,8 @@ function parseRawCaptionsPayload(rawBody: string): RawCaptionCue[] {
     const out: RawCaptionCue[] = [];
     const blocks = body.split(/\r?\n\r?\n/);
     let lastAddedPlain = '';
+    let lastAddedNorm = '';
+    let lastAddedEnd = -10;
 
     for (const block of blocks) {
       const lines = block.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
@@ -6001,25 +6484,33 @@ function parseRawCaptionsPayload(rawBody: string): RawCaptionCue[] {
 
       let targetLines = payloadLines;
       if (payloadLines.length >= 2 && lastAddedPlain) {
-        const firstClean = cleanCaptionText(payloadLines[0]).toLowerCase();
+        const firstCleanNorm = normalizeCaptionDedupeKey(cleanCaptionText(payloadLines[0]));
         if (
-          firstClean &&
-          (firstClean === lastAddedPlain ||
-            lastAddedPlain.endsWith(firstClean) ||
-            firstClean.endsWith(lastAddedPlain))
+          firstCleanNorm &&
+          (firstCleanNorm === lastAddedNorm ||
+            lastAddedNorm.endsWith(firstCleanNorm) ||
+            firstCleanNorm.endsWith(lastAddedNorm))
         ) {
           targetLines = payloadLines.slice(1);
         }
       }
 
       const rawTargeted = targetLines.join(' ');
-      const cleaned = cleanCaptionText(rawTargeted);
+      let cleaned = cleanCaptionText(rawTargeted);
       if (!cleaned) continue;
 
+      if (lastAddedNorm && cueStartSec - lastAddedEnd <= 2.5) {
+        cleaned = trimRollingPrefixWords(lastAddedNorm, cleaned);
+        if (!cleaned) continue;
+      }
+
       const normalizedLower = cleaned.toLowerCase();
-      if (normalizedLower === lastAddedPlain) continue;
+      const normKey = normalizeCaptionDedupeKey(cleaned);
+      if (!normKey || (normKey === lastAddedNorm && cueStartSec - lastAddedEnd <= 3.0)) continue;
 
       lastAddedPlain = normalizedLower;
+      lastAddedNorm = normKey;
+      lastAddedEnd = cueEndSec;
       const timing = extractInlineWordTiming(rawTargeted, cueStartSec, cueEndSec);
       const markers = detectCueGenderMarkers(rawTargeted);
 
@@ -6052,6 +6543,7 @@ function mergeCaptionSegmentsIntoPhrases(
   emotion: VoiceEmotion;
   breathBefore: boolean;
   wordsPerSec: number;
+  hasExplicitGender?: boolean;
 }> {
   if (rawSegments.length === 0) return [];
   const merged: Array<{
@@ -6065,23 +6557,32 @@ function mergeCaptionSegmentsIntoPhrases(
     emotion: VoiceEmotion;
     breathBefore: boolean;
     wordsPerSec: number;
+    hasExplicitGender?: boolean;
   }> = [];
 
-  // Determine whether this video has 2+ speakers conversing vs single narrator
+  // Determine whether this video genuinely has 2+ distinct speakers vs a single narrator (1 person = 1 consistent voice!)
   const fullContext = `${metaContext?.title || ''} ${(metaContext?.description || '').slice(0, 400)}`;
+  const explicitSpeakerLabels = new Set(rawSegments.map((r) => r.speakerLabel).filter(Boolean));
+  const explicitGenderSet = new Set(rawSegments.map((r) => r.explicitGender).filter(Boolean));
   const explicitTurnsCount = rawSegments.filter((r) => r.speakerChange || r.speakerLabel || r.explicitGender).length;
   const questionTurnCount = rawSegments.filter((r, idx) => {
     if (!/\?$/.test(r.text.trim()) || !rawSegments[idx + 1]) return false;
     const gap = rawSegments[idx + 1].startSec - r.endSec;
-    return gap >= 0.25 || /^(?:yes|yeah|no|wait|well|actually|i\s|it's|sure|maybe|okay|হ্যাঁ|না|আরে|আসলে|हाँ|नहीं|अरे)/i.test(rawSegments[idx + 1].text.trim());
+    return gap >= 0.35 && /^(?:yes|yeah|no|wait|well|actually|i\s|it's|sure|maybe|okay|হ্যাঁ|না|আরে|আসলে|हाँ|नहीं|अरे)/i.test(rawSegments[idx + 1].text.trim());
   }).length;
-  const hasCoedHint = /\b(couple|husband|wife|boyfriend|girlfriend|brother and sister|he and she|mom and|dad and|interview|podcast|skit|drama|natok|friends|family|react|debate|dialogue|conversation|vs|&|ft\.|feat|episode)\b/i.test(fullContext);
-  const isMultiSpeakerScene = explicitTurnsCount >= 2 || questionTurnCount >= 2 || hasCoedHint;
-  const hasChildInScene = /\b(kid|kids|child|children|baby|toddler|little boy|little girl|mommy|mummy|daddy|বাচ্চা|শিশু|बच्चा|बच्ची)\b/i.test(
+  const hasTrueCoedHint = /\b(couple|husband|wife|boyfriend|girlfriend|brother and sister|he and she|mom and dad|boy and girl|ছেলে মেয়ে|স্বামী স্ত্রী|पति पत्नी)\b/i.test(fullContext);
+  const hasTwoGendersInCaptions = explicitGenderSet.has('male') && explicitGenderSet.has('female');
+  const isMultiSpeakerScene =
+    explicitSpeakerLabels.size >= 2 ||
+    hasTwoGendersInCaptions ||
+    explicitTurnsCount >= 3 ||
+    questionTurnCount >= 3 ||
+    hasTrueCoedHint;
+  const hasChildInScene = /\b(little boy|little girl|toddler|baby|kindergarten|বাচ্চা|শিশু|बच्चा|बच्ची)\b/i.test(
     `${fullContext} ${rawSegments.slice(0, 50).map((r) => r.text).join(' ')}`
   );
   const sceneCastSize = isMultiSpeakerScene
-    ? /\b(friends|family|squad|group|boys|girls|debate|panel|react|team|kids)\b/i.test(fullContext) || explicitTurnsCount >= 4
+    ? explicitSpeakerLabels.size >= 3 || /\b(friends|family|squad|group|panel)\b/i.test(fullContext)
       ? 3
       : 2
     : 1;
@@ -6091,6 +6592,7 @@ function mergeCaptionSegmentsIntoPhrases(
     gender: 'male' | 'female';
     ageGroup: VoiceAgeGroup;
     voiceTone: VoiceTone;
+    hasExplicitGender?: boolean;
   }
 
   const speakerRegistry = new Map<string, CastProfile>();
@@ -6099,14 +6601,10 @@ function mergeCaptionSegmentsIntoPhrases(
   const tonesCycle: VoiceTone[] = ['medium', 'light', 'deep'];
 
   for (let i = 0; i < sceneCastSize; i++) {
+    // Only assign opposite gender to slot 1+ when video genuinely has both male & female evidence!
+    const allowOppositeGender = hasTrueCoedHint || hasTwoGendersInCaptions;
     const slotGender: 'male' | 'female' =
-      i === 0
-        ? fallbackGender
-        : hasCoedHint || /\b(couple|husband|wife|boyfriend|girlfriend|mom|mother|girl|woman|lady|sister|didi|apu)\b/i.test(fullContext)
-        ? i % 2 === 1
-          ? otherGender
-          : fallbackGender
-        : fallbackGender;
+      i === 0 ? fallbackGender : allowOppositeGender && i % 2 === 1 ? otherGender : fallbackGender;
     const slotAge: VoiceAgeGroup = i === sceneCastSize - 1 && hasChildInScene && i > 0 ? 'child' : 'adult';
     castSlots.push({
       speakerId: i,
@@ -6130,6 +6628,7 @@ function mergeCaptionSegmentsIntoPhrases(
         gender: cue.explicitGender || (idx === 0 ? fallbackGender : idx % 2 === 1 ? otherGender : fallbackGender),
         ageGroup: cue.explicitAge || 'adult',
         voiceTone: cue.explicitTone || tonesCycle[idx % tonesCycle.length],
+        hasExplicitGender: Boolean(cue.explicitGender),
       };
       speakerRegistry.set(cue.speakerLabel, profile);
       return profile;
@@ -6140,13 +6639,14 @@ function mergeCaptionSegmentsIntoPhrases(
       const matching = castSlots.find((c) => c.gender === cue.explicitGender && (!cue.explicitAge || c.ageGroup === cue.explicitAge));
       if (matching) {
         activeCastCursor = matching.speakerId;
-        return matching;
+        return { ...matching, hasExplicitGender: true };
       }
       const created: CastProfile = {
         speakerId: nextCustomSpeakerId++,
         gender: cue.explicitGender,
         ageGroup: cue.explicitAge || 'adult',
         voiceTone: cue.explicitTone || 'medium',
+        hasExplicitGender: true,
       };
       castSlots.push(created);
       activeCastCursor = created.speakerId;
@@ -6157,13 +6657,14 @@ function mergeCaptionSegmentsIntoPhrases(
       const matching = castSlots.find((c) => c.ageGroup === cue.explicitAge);
       if (matching) {
         activeCastCursor = matching.speakerId;
-        return matching;
+        return { ...matching, hasExplicitGender: Boolean(cue.explicitGender || matching.hasExplicitGender) };
       }
       return {
         speakerId: nextCustomSpeakerId++,
         gender: cue.explicitGender || curSpeaker.gender,
         ageGroup: cue.explicitAge,
         voiceTone: cue.explicitAge === 'child' ? 'light' : 'deep',
+        hasExplicitGender: Boolean(cue.explicitGender),
       };
     }
 
@@ -6188,6 +6689,7 @@ function mergeCaptionSegmentsIntoPhrases(
         gender: cue.explicitGender || nextSlot.gender,
         ageGroup: cue.explicitAge || nextSlot.ageGroup,
         voiceTone: cue.explicitTone || nextSlot.voiceTone,
+        hasExplicitGender: Boolean(cue.explicitGender),
       };
     }
 
@@ -6196,6 +6698,7 @@ function mergeCaptionSegmentsIntoPhrases(
       gender: cue.explicitGender || curSpeaker.gender,
       ageGroup: cue.explicitAge || curSpeaker.ageGroup,
       voiceTone: cue.explicitTone || curSpeaker.voiceTone,
+      hasExplicitGender: Boolean(cue.explicitGender || curSpeaker.hasExplicitGender),
     };
   };
 
@@ -6208,7 +6711,15 @@ function mergeCaptionSegmentsIntoPhrases(
 
   const flushCurrent = () => {
     if (curBuf.length === 0) return;
-    const text = curBuf.join(' ').trim();
+    let text = curBuf.join(' ').trim();
+    const prevSeg = merged[merged.length - 1];
+    if (prevSeg && curStart - prevSeg.endSec <= 3.0) {
+      text = trimRollingPrefixWords(prevSeg.text, text);
+      if (!text) return;
+      const prevNorm = normalizeCaptionDedupeKey(prevSeg.text);
+      const curNorm = normalizeCaptionDedupeKey(text);
+      if (!curNorm || curNorm === prevNorm || prevNorm.endsWith(curNorm)) return;
+    }
     const safeEnd = Math.max(curStart + 0.45, curEnd);
     const wordCount = text.split(/\s+/).filter(Boolean).length;
     const wps = Number((wordCount / Math.max(0.4, safeEnd - curStart)).toFixed(2));
@@ -6232,6 +6743,7 @@ function mergeCaptionSegmentsIntoPhrases(
       emotion: curEmotion,
       breathBefore: curBreath,
       wordsPerSec: wps,
+      hasExplicitGender: Boolean(activeSpeaker.hasExplicitGender),
     });
   };
 
@@ -6305,6 +6817,7 @@ function extractExplicitTimestampedDescriptionLines(
   emotion: VoiceEmotion;
   breathBefore: boolean;
   wordsPerSec: number;
+  hasExplicitGender?: boolean;
 }> {
   const cleanDesc = String(description || '').replace(/\r/g, '\n');
   if (!cleanDesc) return [];
@@ -6320,6 +6833,7 @@ function extractExplicitTimestampedDescriptionLines(
     emotion: VoiceEmotion;
     breathBefore: boolean;
     wordsPerSec: number;
+    hasExplicitGender?: boolean;
   }> = [];
 
   for (const line of rawLines) {
@@ -6342,9 +6856,104 @@ function extractExplicitTimestampedDescriptionLines(
       emotion: markers.emotion,
       breathBefore: markers.breathBefore,
       wordsPerSec: Number((wc / dur).toFixed(2)),
+      hasExplicitGender: Boolean(markers.explicitGender),
     });
   }
   return out.length >= 3 ? out : [];
+}
+
+async function synthesizeAndShapeTtsCached(opts: {
+  text: string;
+  lang: 'bn' | 'hi' | 'en';
+  gender: 'male' | 'female';
+  age: VoiceAgeGroup;
+  tone: VoiceTone;
+  speakerId: number;
+  emotion: VoiceEmotion;
+  breathBefore: boolean;
+  rateHint: number;
+}): Promise<{ buffer: Buffer; contentType: string; isFallback?: boolean } | null> {
+  const { gender, age, tone, speakerId, emotion, breathBefore, rateHint } = opts;
+  let text = String(opts.text || '').replace(/\s+/g, ' ').trim().slice(0, 220);
+  if (!text) return null;
+  const lang = opts.lang;
+  if (emotion === 'laugh' && !/(?:হাহা|হাসি|হা হা|हाहा|हा हा)/i.test(text)) {
+    text = lang === 'hi' ? `हाहा, ${text}` : lang === 'bn' ? `হাহা, ${text}` : `Haha, ${text}`;
+  }
+  const speakerSlot = speakerId % 8;
+  const cacheKey = `v7:${lang}:${gender}:${age}:${tone}:${emotion}:${breathBefore ? 1 : 0}:${Math.round(rateHint)}:${speakerSlot}:${text}`;
+  const cached = SERVER_TTS_CACHE.get(cacheKey);
+  if (cached) return { ...cached, isFallback: false };
+
+  const inflight = SERVER_TTS_INFLIGHT.get(cacheKey);
+  if (inflight) {
+    const res = await inflight;
+    return res ? { ...res, isFallback: false } : null;
+  }
+
+  const job = (async (): Promise<TtsCacheEntry | null> => {
+    const voiceSpec = pickNeuralVoiceSpec({ lang, gender, age, tone, speakerId, emotion, rateHint });
+
+    const edgeBuf = await synthesizeWithEdgeTtsQueued({
+      text,
+      voice: voiceSpec.voice,
+      edgeLang: voiceSpec.edgeLang,
+      pitchPct: voiceSpec.pitchPct,
+      ratePct: voiceSpec.ratePct,
+      volumePct: voiceSpec.volumePct,
+    });
+
+    if (edgeBuf) {
+      const shapedBuf = await shapeTtsAudioWithFfmpeg(edgeBuf, {
+        sourceEngine: 'edge',
+        gender,
+        age,
+        tone,
+        speakerId,
+        emotion,
+        breathBefore,
+      });
+      const contentType = 'audio/mpeg';
+      if (SERVER_TTS_CACHE.size >= 900) {
+        SERVER_TTS_CACHE.clear();
+      }
+      const entry = { buffer: shapedBuf, contentType };
+      SERVER_TTS_CACHE.set(cacheKey, entry);
+      return entry;
+    }
+    return null;
+  })().finally(() => {
+    SERVER_TTS_INFLIGHT.delete(cacheKey);
+  });
+
+  SERVER_TTS_INFLIGHT.set(cacheKey, job);
+  const edgeEntry = await job;
+  if (edgeEntry) return { ...edgeEntry, isFallback: false };
+
+  const candidates = [
+    `https://translate.googleapis.com/translate_tts?ie=UTF-8&client=gtx&tl=${encodeURIComponent(lang)}&q=${encodeURIComponent(text)}`,
+    `https://translate.google.com/translate_tts?ie=UTF-8&client=tw-ob&tl=${encodeURIComponent(lang)}&q=${encodeURIComponent(text)}`,
+  ];
+
+  for (const url of candidates) {
+    try {
+      const upstream = await fetch(url, {
+        headers: {
+          'User-Agent':
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+          Referer: 'https://translate.google.com/',
+        },
+        signal: AbortSignal.timeout(2500),
+      });
+      if (!upstream.ok) continue;
+      const arrBuf = await upstream.arrayBuffer();
+      if (arrBuf.byteLength < 128) continue;
+      return { buffer: Buffer.from(arrBuf), contentType: 'audio/mpeg', isFallback: true };
+    } catch {
+      // try next TTS mirror
+    }
+  }
+  return null;
 }
 
 app.get('/api/tts', async (req: Request, res: Response) => {
@@ -6373,328 +6982,1180 @@ app.get('/api/tts', async (req: Request, res: Response) => {
   const rateHint = Number(req.query.ratePct || 0) || 0;
   const speakerId = Math.max(0, Math.min(99, parseInt(String(req.query.speakerId || '0'), 10) || 0));
 
-  const rawQ = String(req.query.q || '').replace(/\s+/g, ' ').trim();
+  const rawQ = sanitizeDubSpeechTextServer(String(req.query.q || ''));
   if (!rawQ) {
-    return res.status(400).json({ error: 'q query parameter is required' });
+    return res.status(204).end();
   }
 
-  let text = rawQ.slice(0, 220);
-  if (emotion === 'laugh' && !/(?:হাহা|হাসি|হা হা|हाहा|हा हा)/i.test(text)) {
-    text = lang === 'hi' ? `हाहा, ${text}` : lang === 'bn' ? `হাহা, ${text}` : `Haha, ${text}`;
-  }
-  const speakerSlot = speakerId % 8;
-  const cacheKey = `v6:${lang}:${gender}:${age}:${tone}:${emotion}:${breathBefore ? 1 : 0}:${Math.round(rateHint)}:${speakerSlot}:${text}`;
-  const cached = SERVER_TTS_CACHE.get(cacheKey);
-  if (cached) {
-    res.setHeader('Content-Type', cached.contentType);
-    res.setHeader('Cache-Control', 'public, max-age=86400');
-    return res.send(cached.buffer);
-  }
-
-  const voiceSpec = pickNeuralVoiceSpec({ lang, gender, age, tone, speakerId, emotion, rateHint });
-
-  const edgeBuf = await synthesizeWithEdgeTtsQueued({
-    text,
-    voice: voiceSpec.voice,
-    edgeLang: voiceSpec.edgeLang,
-    pitchPct: voiceSpec.pitchPct,
-    ratePct: voiceSpec.ratePct,
-    volumePct: voiceSpec.volumePct,
+  const result = await synthesizeAndShapeTtsCached({
+    text: rawQ,
+    lang,
+    gender,
+    age,
+    tone,
+    speakerId,
+    emotion,
+    breathBefore,
+    rateHint,
   });
 
-  if (edgeBuf) {
-    const shapedBuf = await shapeTtsAudioWithFfmpeg(edgeBuf, {
-      sourceEngine: 'edge',
-      gender,
-      age,
-      tone,
-      speakerId,
-      emotion,
-      breathBefore,
-    });
-    const contentType = 'audio/mpeg';
-    if (SERVER_TTS_CACHE.size >= 700) {
-      SERVER_TTS_CACHE.clear();
-    }
-    SERVER_TTS_CACHE.set(cacheKey, { buffer: shapedBuf, contentType });
-    res.setHeader('Content-Type', contentType);
-    res.setHeader('Cache-Control', 'public, max-age=86400');
-    return res.send(shapedBuf);
-  }
-
-  const candidates = [
-    `https://translate.googleapis.com/translate_tts?ie=UTF-8&client=gtx&tl=${encodeURIComponent(lang)}&q=${encodeURIComponent(text)}`,
-    `https://translate.google.com/translate_tts?ie=UTF-8&client=tw-ob&tl=${encodeURIComponent(lang)}&q=${encodeURIComponent(text)}`,
-  ];
-
-  for (const url of candidates) {
-    try {
-      const upstream = await fetch(url, {
-        headers: {
-          'User-Agent':
-            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
-          Referer: 'https://translate.google.com/',
-        },
-        signal: AbortSignal.timeout(5000),
-      });
-      if (!upstream.ok) continue;
-      const arrBuf = await upstream.arrayBuffer();
-      if (arrBuf.byteLength < 128) continue;
-      const rawBuf = Buffer.from(arrBuf);
-      // Never cache degraded fallback or run metallic rubberband on it!
-      res.setHeader('Content-Type', 'audio/mpeg');
-      res.setHeader('Cache-Control', 'no-store');
-      return res.send(rawBuf);
-    } catch {
-      // try next TTS mirror
-    }
+  if (result) {
+    res.setHeader('Content-Type', result.contentType);
+    res.setHeader('Cache-Control', result.isFallback ? 'no-store' : 'public, max-age=86400');
+    return res.send(result.buffer);
   }
 
   res.status(502).json({ error: 'TTS audio temporarily unavailable' });
 });
 
-app.post('/api/video/transcript', ah(async (req: Request, res: Response) => {
-  const { videoId, youtubeId, targetLang, title, description, creatorName } = req.body || {};
+function extractJsonArrayAfterKey(source: string, keyMarker: string): any[] | null {
+  const idx = source.indexOf(keyMarker);
+  if (idx === -1) return null;
+  const arrStart = source.indexOf('[', idx + keyMarker.length);
+  if (arrStart === -1) return null;
+  let depth = 0;
+  let inStr = false;
+  let escaped = false;
+  for (let i = arrStart; i < source.length && i < arrStart + 120000; i++) {
+    const ch = source[i];
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (ch === '\\') {
+      escaped = true;
+      continue;
+    }
+    if (ch === '"') {
+      inStr = !inStr;
+      continue;
+    }
+    if (inStr) continue;
+    if (ch === '[') depth += 1;
+    else if (ch === ']') {
+      depth -= 1;
+      if (depth === 0) {
+        try {
+          return JSON.parse(source.slice(arrStart, i + 1));
+        } catch {
+          return null;
+        }
+      }
+    }
+  }
+  return null;
+}
+
+const YT_AUDIO_URL_CACHE = new Map<string, { url: string; expiresAt: number }>();
+
+async function resolveYoutubeAudioStreamUrl(youtubeId: string): Promise<string | null> {
+  const cached = YT_AUDIO_URL_CACHE.get(youtubeId);
+  if (cached && cached.expiresAt > Date.now()) return cached.url;
+
+  const pipedHosts = [
+    'https://api.piped.private.coffee',
+    'https://pipedapi.ducks.party',
+    'https://pipedapi.kavin.rocks',
+    'https://pipedapi.adminforge.de',
+  ];
+  const invHosts = await getHealthyInvidiousHosts();
+
+  const tryHost = async (fn: () => Promise<string | null>): Promise<string> => {
+    const u = await fn();
+    if (!u) throw new Error('no stream');
+    return u;
+  };
+
+  try {
+    const url = await Promise.any([
+      ...pipedHosts.map((h) =>
+        tryHost(async () => {
+          const r = await fetch(`${h}/streams/${youtubeId}`, { signal: AbortSignal.timeout(4000) });
+          if (!r.ok) return null;
+          const j: any = await r.json();
+          const auds: any[] = Array.isArray(j?.audioStreams) ? j.audioStreams : [];
+          auds.sort((a, b) => Number(b?.bitrate || 0) - Number(a?.bitrate || 0));
+          return auds[0]?.url ? String(auds[0].url) : null;
+        })
+      ),
+      ...invHosts.slice(0, 3).map((h) =>
+        tryHost(async () => {
+          const r = await fetch(`${h}/api/v1/videos/${youtubeId}`, { signal: AbortSignal.timeout(3500) });
+          if (!r.ok) return null;
+          const j: any = await r.json();
+          const auds: any[] = (Array.isArray(j?.adaptiveFormats) ? j.adaptiveFormats : []).filter((f: any) =>
+            String(f?.type || '').startsWith('audio/')
+          );
+          auds.sort((a, b) => Number(b?.bitrate || 0) - Number(a?.bitrate || 0));
+          return auds[0]?.url ? String(auds[0].url) : null;
+        })
+      ),
+    ]);
+    YT_AUDIO_URL_CACHE.set(youtubeId, { url, expiresAt: Date.now() + 20 * 60 * 1000 });
+    return url;
+  } catch {
+    return null;
+  }
+}
+
+app.get('/api/video/audio-stream/:youtubeId', ah(async (req: Request, res: Response) => {
+  const youtubeId = String(req.params.youtubeId || '').trim();
+  if (!/^[A-Za-z0-9_-]{6,20}$/.test(youtubeId)) {
+    return res.status(400).json({ error: 'Invalid youtubeId' });
+  }
+  const streamUrl = await resolveYoutubeAudioStreamUrl(youtubeId);
+  if (!streamUrl) {
+    return res.status(404).json({ error: 'Audio stream unavailable' });
+  }
+  const headers: Record<string, string> = {
+    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+  };
+  if (req.headers.range) {
+    headers.Range = String(req.headers.range);
+  }
+  const upstream = await fetch(streamUrl, { headers, signal: AbortSignal.timeout(10000) });
+  if (!upstream.ok && upstream.status !== 206) {
+    YT_AUDIO_URL_CACHE.delete(youtubeId);
+    return res.status(502).json({ error: 'Upstream stream error' });
+  }
+  res.status(upstream.status);
+  for (const h of ['content-type', 'content-length', 'content-range', 'accept-ranges']) {
+    const val = upstream.headers.get(h);
+    if (val) res.setHeader(h, val);
+  }
+  res.setHeader('Accept-Ranges', upstream.headers.get('accept-ranges') || 'bytes');
+  res.setHeader('Cache-Control', 'public, max-age=1800');
+  if (upstream.body) {
+    const nodeStream = Readable.fromWeb(upstream.body as any);
+    req.on('close', () => {
+      try {
+        nodeStream.destroy();
+      } catch {
+        // ignore
+      }
+    });
+    nodeStream.pipe(res);
+  } else {
+    const buf = Buffer.from(await upstream.arrayBuffer());
+    res.send(buf);
+  }
+}));
+
+function getSharedGeminiClient(): GoogleGenAI | null {
+  const key = (process.env.GEMINI_API_KEY || '').trim();
+  if (!key) return null;
+  return new GoogleGenAI({
+    apiKey: key,
+    httpOptions: {
+      headers: {
+        'User-Agent': 'aistudio-build',
+      },
+    },
+  });
+}
+
+function httpsGetTextWithLargeHeaders(url: string, headers: Record<string, string> = {}, timeoutMs = 4200): Promise<{ ok: boolean; status: number; text: string }> {
+  return new Promise((resolve) => {
+    try {
+      const u = new URL(url);
+      const req = https.get(
+        {
+          hostname: u.hostname,
+          path: u.pathname + u.search,
+          headers,
+          maxHeaderSize: 131072,
+          timeout: timeoutMs,
+        },
+        (resp) => {
+          const chunks: Buffer[] = [];
+          resp.on('data', (c: Buffer) => chunks.push(c));
+          resp.on('end', () => {
+            const st = resp.statusCode || 0;
+            resolve({ ok: st >= 200 && st < 300, status: st, text: Buffer.concat(chunks).toString('utf8') });
+          });
+        }
+      );
+      req.on('error', () => resolve({ ok: false, status: 0, text: '' }));
+      req.on('timeout', () => {
+        try { req.destroy(); } catch { /* ignore */ }
+        resolve({ ok: false, status: 0, text: '' });
+      });
+    } catch {
+      resolve({ ok: false, status: 0, text: '' });
+    }
+  });
+}
+
+async function resolveNativeVideoSourceForAnalysis(opts: {
+  videoId?: string;
+  mediaUrl?: string;
+}): Promise<{ inputArg: string; cleanupPath?: string; durationHintSec?: number } | null> {
+  let rawUrl = String(opts.mediaUrl || '').trim();
+  let durationHintSec: number | undefined;
+
+  if (!rawUrl && opts.videoId) {
+    const cleanId = String(opts.videoId).trim();
+    try {
+      const [posts, shorts, longs] = await Promise.all([
+        db.getAllPosts(),
+        db.getShortVideos(),
+        db.getLongVideos(),
+      ]);
+      const p = posts.find((x) => x.id === cleanId);
+      if (p?.mediaUrl) rawUrl = p.mediaUrl;
+      if (!rawUrl) {
+        const s = shorts.find((x) => x.id === cleanId);
+        if (s?.videoUrl) rawUrl = s.videoUrl;
+      }
+      if (!rawUrl) {
+        const l = longs.find((x) => x.id === cleanId);
+        if (l?.videoUrl) rawUrl = l.videoUrl;
+      }
+      if (!rawUrl) {
+        const packList = await getOfflinePlayablePackCatalog(480, longs, shorts, posts);
+        const offlinePack = packList.find((e) => e.id === cleanId || e.payload?.id === cleanId);
+        if (offlinePack) {
+          rawUrl = offlinePack.videoUrl;
+          durationHintSec = offlinePack.durationSeconds;
+        }
+      }
+    } catch {
+      // ignore DB lookup miss
+    }
+  }
+
+  if (!rawUrl) return null;
+
+  // Unwrap helper-bd proxy if pointing to external media URL
+  if (rawUrl.startsWith('/api/helper-bd/stream')) {
+    try {
+      const parsed = new URL(`http://127.0.0.1:${PORT}${rawUrl}`);
+      const inner = parsed.searchParams.get('url');
+      if (inner && /^https?:\/\//i.test(inner)) {
+        return { inputArg: inner, durationHintSec };
+      }
+    } catch {
+      // use local proxy URL fallback
+    }
+    return { inputArg: `http://127.0.0.1:${PORT}${rawUrl}`, durationHintSec };
+  }
+
+  // Direct local /uploads/<filename>
+  if (rawUrl.startsWith('/uploads/')) {
+    const filename = path.basename(rawUrl.split('?')[0]);
+    const localPath = resolveUploadedMediaPath(UPLOADS_DIR, filename);
+    if (localPath && fs.existsSync(localPath)) {
+      return { inputArg: localPath, durationHintSec };
+    }
+  }
+
+  // /api/media/<key> or /api/media/file/<id> -> local file OR S3 signed URL
+  if (rawUrl.startsWith('/api/media/')) {
+    const keyPart = decodeURIComponent(rawUrl.slice('/api/media/'.length).split('?')[0]);
+    const filename = path.basename(keyPart);
+    const localPath = resolveUploadedMediaPath(UPLOADS_DIR, filename);
+    if (localPath && fs.existsSync(localPath)) {
+      return { inputArg: localPath, durationHintSec };
+    }
+    if (isS3Configured()) {
+      try {
+        const signed = await createSignedReadUrl(keyPart, 300);
+        if (signed) return { inputArg: signed, durationHintSec };
+      } catch {
+        // fall through to local HTTP proxy
+      }
+    }
+    return { inputArg: `http://127.0.0.1:${PORT}${rawUrl}`, durationHintSec };
+  }
+
+  if (rawUrl.startsWith('/')) {
+    return { inputArg: `http://127.0.0.1:${PORT}${rawUrl}`, durationHintSec };
+  }
+
+  if (/^https?:\/\//i.test(rawUrl)) {
+    return { inputArg: rawUrl, durationHintSec };
+  }
+
+  return null;
+}
+
+async function probeMediaDurationSec(inputArg: string): Promise<number | undefined> {
+  try {
+    const { stdout } = await execFileAsync(
+      'ffprobe',
+      ['-v', 'error', '-show_entries', 'format=duration', '-of', 'default=noprint_wrappers=1:nokey=1', inputArg],
+      { timeout: 6000 }
+    );
+    const val = parseFloat(String(stdout || '').trim());
+    return Number.isFinite(val) && val > 0 ? val : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+async function extractFfmpegAudioSlice(opts: {
+  inputArg: string;
+  startSec: number;
+  durSec: number;
+}): Promise<{ mp3Buffer: Buffer; hasAudibleSignal: boolean } | null> {
+  const id = crypto.randomBytes(6).toString('hex');
+  const outMp3 = path.join(os.tmpdir(), `ml_asr_${id}.mp3`);
+  try {
+    await execFileAsync(
+      'ffmpeg',
+      [
+        '-y',
+        '-loglevel',
+        'error',
+        '-ss',
+        String(Math.max(0, opts.startSec)),
+        '-t',
+        String(Math.max(2, opts.durSec)),
+        '-i',
+        opts.inputArg,
+        '-vn',
+        '-ac',
+        '1',
+        '-ar',
+        '16000',
+        '-b:a',
+        '32k',
+        '-f',
+        'mp3',
+        outMp3,
+      ],
+      { timeout: 14000 }
+    );
+    const buf = await fs.promises.readFile(outMp3);
+    if (buf.byteLength < 600) return { mp3Buffer: Buffer.alloc(0), hasAudibleSignal: false };
+
+    // Quick volume check so completely silent videos are detected immediately without wasting AI quota
+    let hasAudibleSignal = true;
+    try {
+      const { stderr } = await execFileAsync(
+        'ffmpeg',
+        ['-i', outMp3, '-af', 'volumedetect', '-f', 'null', '-'],
+        { timeout: 4000 }
+      );
+      const maxVolMatch = String(stderr || '').match(/max_volume:\s*([-\d.]+)\s*dB/i);
+      if (maxVolMatch && Number(maxVolMatch[1]) < -58) {
+        hasAudibleSignal = false;
+      }
+    } catch {
+      // assume audible if volumedetect fails
+    }
+    return { mp3Buffer: buf, hasAudibleSignal };
+  } catch {
+    return null;
+  } finally {
+    void fs.promises.unlink(outMp3).catch(() => {});
+  }
+}
+
+const GEMINI_SPEECH_RESPONSE_SCHEMA = {
+  type: Type.OBJECT,
+  properties: {
+    hasSpeech: {
+      type: Type.BOOLEAN,
+      description: 'True ONLY if regular spoken human speech/dialogue/narration exists. Must be FALSE for music videos, songs, lyrical singing, pure remixes, instrumental music, silence, or SFX only.',
+    },
+    isMusicOrSingingOnly: {
+      type: Type.BOOLEAN,
+      description: 'True if the clip is a music video, song performance, singing with melody, lyrical track, jukebox, or remix/BGM-only audio without conversational spoken dialogue.',
+    },
+    spokenLanguage: {
+      type: Type.STRING,
+      description: 'ISO 639-1 code of the primary spoken audio (e.g. hi, bn, en, ta, te, ur, ar, es, ja, ko, zh, other).',
+    },
+    videoEnded: {
+      type: Type.BOOLEAN,
+      description: 'True if the video or audio stream ends before the requested chunk end time.',
+    },
+    segments: {
+      type: Type.ARRAY,
+      items: {
+        type: Type.OBJECT,
+        properties: {
+          startSec: { type: Type.NUMBER, description: 'Exact start timestamp in seconds within this window/video.' },
+          endSec: { type: Type.NUMBER, description: 'Exact end timestamp in seconds.' },
+          speakerId: { type: Type.INTEGER, description: 'Consistent integer ID per distinct speaker (0, 1, 2...).' },
+          gender: { type: Type.STRING, description: 'male or female (strictly match the speaker voice).' },
+          ageGroup: { type: Type.STRING, description: 'child, young, adult, or elder.' },
+          voiceTone: { type: Type.STRING, description: 'deep, medium, or light.' },
+          emotion: { type: Type.STRING, description: 'neutral, happy, laugh, sad, cry, excited, angry, whisper, or sigh.' },
+          originalText: { type: Type.STRING, description: 'Spoken phrase in original language (NO stage tags or music/remix labels).' },
+          translatedText: { type: Type.STRING, description: 'Natural fluent conversational translation in requested target language (NO stage tags, NO music/remix labels, NO error messages).' },
+        },
+        required: ['startSec', 'endSec', 'speakerId', 'gender', 'ageGroup', 'voiceTone', 'emotion', 'originalText', 'translatedText'],
+      },
+    },
+  },
+  required: ['hasSpeech', 'isMusicOrSingingOnly', 'spokenLanguage', 'segments'],
+};
+
+async function normalizeAndEnsureGeminiSegments(
+  rawList: any[],
+  chunkStartSec: number,
+  chunkEndSec: number,
+  targetLang: 'bn' | 'hi',
+  spokenLanguageHint: string
+): Promise<TranscriptSegmentOut[]> {
+  if (!Array.isArray(rawList) || rawList.length === 0) return [];
+  const chunkSpan = Math.max(1, chunkEndSec - chunkStartSec);
+
+  // Detect whether model returned clip-relative offsets (0..chunkSpan) or absolute timestamps (chunkStartSec..chunkEndSec)
+  const starts = rawList.map((s) => Number(s?.startSec || 0)).filter((n) => Number.isFinite(n));
+  const maxStart = starts.length ? Math.max(...starts) : 0;
+  const looksClipRelative = chunkStartSec > 2 && maxStart < Math.min(chunkStartSec, chunkSpan + 1.5);
+
+  const normalized: TranscriptSegmentOut[] = [];
+  let prevEnd = chunkStartSec;
+
+  for (const item of rawList) {
+    const rawOrig = String(item?.originalText || '');
+    const rawTr = String(item?.translatedText || '');
+    if (/[♪♫♬🎵🎶]/.test(rawOrig) || /[♪♫♬🎵🎶]/.test(rawTr)) continue;
+    const orig = sanitizeDubSpeechTextServer(rawOrig);
+    const tr = sanitizeDubSpeechTextServer(rawTr);
+    if (!orig && !tr) continue;
+
+    let s = Number(item?.startSec);
+    let e = Number(item?.endSec);
+    if (!Number.isFinite(s) || s < 0) s = prevEnd;
+    if (!Number.isFinite(e) || e <= s) e = s + 1.8;
+
+    if (looksClipRelative) {
+      s += chunkStartSec;
+      e += chunkStartSec;
+    }
+    if (s < chunkStartSec - 0.5) continue;
+    s = Math.max(chunkStartSec, s);
+    e = Math.min(chunkEndSec + 1.5, Math.max(s + 0.45, e));
+    if (s < prevEnd - 0.15) s = prevEnd;
+    e = Math.max(s + 0.45, e);
+    prevEnd = e;
+
+    const rawG = String(item?.gender || 'male').toLowerCase();
+    const gender: 'male' | 'female' = rawG.includes('female') || rawG.includes('woman') || rawG.includes('girl') ? 'female' : 'male';
+    const rawAge = String(item?.ageGroup || 'adult').toLowerCase();
+    const ageGroup: VoiceAgeGroup =
+      rawAge === 'child' || rawAge === 'young' || rawAge === 'elder' ? (rawAge as VoiceAgeGroup) : 'adult';
+    const rawTone = String(item?.voiceTone || 'medium').toLowerCase();
+    const voiceTone: VoiceTone = rawTone === 'deep' || rawTone === 'light' ? (rawTone as VoiceTone) : 'medium';
+    const rawEmo = String(item?.emotion || 'neutral').toLowerCase();
+    const emotion: VoiceEmotion =
+      rawEmo === 'happy' ||
+      rawEmo === 'laugh' ||
+      rawEmo === 'sad' ||
+      rawEmo === 'cry' ||
+      rawEmo === 'excited' ||
+      rawEmo === 'angry' ||
+      rawEmo === 'whisper' ||
+      rawEmo === 'sigh'
+        ? (rawEmo as VoiceEmotion)
+        : 'neutral';
+    const speakerId = Math.max(0, Math.min(15, parseInt(String(item?.speakerId ?? 0), 10) || 0));
+    const wc = (tr || orig).split(/\s+/).filter(Boolean).length;
+    const wordsPerSec = Number((wc / Math.max(0.4, e - s)).toFixed(2));
+
+    normalized.push({
+      startSec: Number(s.toFixed(2)),
+      endSec: Number(e.toFixed(2)),
+      originalText: orig || tr,
+      translatedText: tr,
+      gender,
+      ageGroup,
+      voiceTone,
+      speakerId,
+      emotion,
+      breathBefore: emotion === 'cry' || emotion === 'sigh' || emotion === 'whisper',
+      wordsPerSec,
+      audioVerifiedGender: true,
+    });
+  }
+
+  // Verify every segment has valid target script; repair any untranslated lines via fast batch translate
+  const needsFixIdx: number[] = [];
+  normalized.forEach((seg, idx) => {
+    if (!seg.translatedText || !detectLikelySameTargetScript(seg.translatedText, targetLang)) {
+      needsFixIdx.push(idx);
+    }
+  });
+  if (needsFixIdx.length > 0) {
+    const fixed = await translateBatchTexts(
+      needsFixIdx.map((idx) => ({ id: String(idx), text: normalized[idx].originalText })),
+      targetLang,
+      spokenLanguageHint
+    );
+    fixed.forEach((f, fIdx) => {
+      const segIdx = needsFixIdx[fIdx];
+      const cleaned = sanitizeDubSpeechTextServer(f?.translatedText || '');
+      if (cleaned && detectLikelySameTargetScript(cleaned, targetLang)) {
+        normalized[segIdx].translatedText = cleaned;
+      }
+    });
+  }
+
+  return normalized.filter((seg) => Boolean(sanitizeDubSpeechTextServer(seg.translatedText || seg.originalText)));
+}
+
+async function analyzeVideoChunkWithGemini(opts: {
+  youtubeId?: string;
+  mp3Buffer?: Buffer;
+  startSec: number;
+  endSec: number;
+  targetLang: 'bn' | 'hi';
+  speakerHint?: string;
+}): Promise<{
+  hasSpeech: boolean;
+  isMusicOrSingingOnly: boolean;
+  spokenLanguage: string;
+  videoEnded: boolean;
+  segments: TranscriptSegmentOut[];
+} | null> {
+  const ai = getSharedGeminiClient();
+  if (!ai) return null;
+
+  const langLabel = opts.targetLang === 'hi' ? 'natural fluent conversational Hindi (हिन्दी in Devanagari script)' : 'natural fluent conversational Bengali (বাংলা in Bengali script)';
+  const chunkDur = Math.max(1, opts.endSec - opts.startSec);
+  const prompt = [
+    `Analyze ONLY the audio speech inside this media clip from ${opts.startSec}s to ${opts.endSec}s (window length ${chunkDur}s).`,
+    `STRICT RULES:`,
+    `1. If this clip is a music video, song, lyrical singing with melody, DJ remix track, or pure instrumental/BGM/SFX/animal sounds without regular spoken human conversation/narration, set hasSpeech=false, isMusicOrSingingOnly=true, and segments=[]. Never transcribe or translate sung song lyrics. Never invent dialogue.`,
+    `2. If this IS a spoken video (drama, vlog, comedy, movie scene, meme, tutorial) that has spoken dialogue mixed with background music, meme clips, or remix SFX: transcribe and translate ONLY the spoken human dialogue, skip all pure-music/meme-only gaps completely, and NEVER write words or labels like "[music]", "(Music)", "BGM", "Remix", "Meme", "মিউজিক", "গান", "সংগীত", "রিমিক্স", "মিম", or "संगीत" inside originalText or translatedText.`,
+    `3. NEVER output failure/refusal notices like "ট্রান্সলেট করতে পারছি না", "Unable to translate", or placeholders — simply omit non-speech moments.`,
+    `4. Cover all genuine spoken sentences across the full ${chunkDur}s window with exact lip-synced startSec/endSec (0.0 to ${chunkDur}.0).`,
+    `5. Set spokenLanguage to the true ISO-639-1 code of the spoken dialogue (e.g. "hi", "bn", "en", "ta", "te", "ur", "ar", "es", "ja", "ko", "zh", "other").`,
+    `6. Match gender ("male" / "female"), ageGroup ("child", "young", "adult", "elder"), voiceTone ("deep", "medium", "light"), emotion, and speakerId strictly to the real speaker's voice.`,
+    opts.speakerHint ? `7. Keep these speakers consistent: ${opts.speakerHint}` : `7. Keep speakerId consistent across turns.`,
+    `8. Translate each spoken phrase into ${langLabel} cleanly using ONLY ${opts.targetLang === 'hi' ? 'Devanagari' : 'Bengali'} script.`,
+  ].join('\n');
+
+  const modelCandidates = opts.youtubeId
+    ? ['gemini-3.1-flash-lite', 'gemini-4-hydrogen']
+    : ['gemini-3.5-transcribe', 'gemini-3.1-flash-lite', 'gemini-4-hydrogen'];
+
+  for (const modelName of modelCandidates) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const parts: any[] = opts.youtubeId
+          ? [
+              {
+                fileData: {
+                  fileUri: `https://www.youtube.com/watch?v=${opts.youtubeId}`,
+                  mimeType: 'video/mp4',
+                },
+                videoMetadata: {
+                  startOffset: `${Math.max(0, Math.floor(opts.startSec))}s`,
+                  endOffset: `${Math.max(5, Math.ceil(opts.endSec))}s`,
+                },
+              },
+              { text: prompt },
+            ]
+          : [
+              {
+                inlineData: {
+                  mimeType: 'audio/mp3',
+                  data: (opts.mp3Buffer || Buffer.alloc(0)).toString('base64'),
+                },
+              },
+              { text: prompt },
+            ];
+
+        const resp = await ai.models.generateContent({
+          model: modelName,
+          contents: [{ role: 'user', parts }],
+          config: {
+            responseMimeType: 'application/json',
+            responseSchema: GEMINI_SPEECH_RESPONSE_SCHEMA,
+          },
+        });
+
+        const rawJsonText = String(resp?.text || '').trim();
+        if (!rawJsonText) {
+          if (attempt === 0) await new Promise((r) => setTimeout(r, 250));
+          continue;
+        }
+        const parsed = JSON.parse(rawJsonText);
+        const hasSpeech = Boolean(parsed?.hasSpeech);
+        const isMusicOrSingingOnly = Boolean(parsed?.isMusicOrSingingOnly);
+        const spokenLanguage = String(parsed?.spokenLanguage || 'other').trim().toLowerCase().slice(0, 8) || 'other';
+        const videoEnded = Boolean(parsed?.videoEnded);
+        const rawSegs = Array.isArray(parsed?.segments) ? parsed.segments : [];
+
+        if (isMusicOrSingingOnly || !hasSpeech || rawSegs.length === 0) {
+          lastGeminiStatus = 'ok';
+          return { hasSpeech: false, isMusicOrSingingOnly, spokenLanguage, videoEnded, segments: [] };
+        }
+
+        const segments = await normalizeAndEnsureGeminiSegments(
+          rawSegs,
+          opts.startSec,
+          opts.endSec,
+          opts.targetLang,
+          spokenLanguage
+        );
+        lastGeminiStatus = 'ok';
+        return {
+          hasSpeech: segments.length > 0,
+          isMusicOrSingingOnly: false,
+          spokenLanguage,
+          videoEnded,
+          segments,
+        };
+      } catch (err: any) {
+        lastGeminiStatus = `error:${String(err?.status || '')}:${String(err?.message || err).slice(0, 180)}`;
+        console.warn(`[Gemini video analysis fallback ${modelName} attempt ${attempt + 1}]`, lastGeminiStatus);
+        if (attempt === 0) await new Promise((r) => setTimeout(r, 300));
+      }
+    }
+  }
+  return null;
+}
+
+function buildSpeakerHintString(segments: TranscriptSegmentOut[]): string {
+  const seen = new Map<number, TranscriptSegmentOut>();
+  for (const s of segments) {
+    if (!seen.has(s.speakerId)) seen.set(s.speakerId, s);
+  }
+  return Array.from(seen.values())
+    .slice(0, 6)
+    .map((s) => `Speaker ${s.speakerId}: ${s.gender} ${s.ageGroup} (${s.voiceTone})`)
+    .join('; ');
+}
+
+async function computeTranscriptForVideo(params: {
+  videoId?: string;
+  youtubeId?: string;
+  mediaUrl?: string;
+  targetLang?: string;
+  title?: string;
+  description?: string;
+  creatorName?: string;
+}): Promise<TranscriptCacheEntry> {
+  const { videoId, youtubeId, mediaUrl, targetLang, title, description, creatorName } = params;
   const cleanTarget: 'bn' | 'hi' = String(targetLang || 'bn').trim().toLowerCase().startsWith('hi')
     ? 'hi'
     : 'bn';
   const cleanYtId = typeof youtubeId === 'string' && /^[A-Za-z0-9_-]{6,20}$/.test(youtubeId.trim())
     ? youtubeId.trim()
     : '';
-  const cleanVideoKey = String(cleanYtId || videoId || '').trim();
-  if (!cleanVideoKey) {
-    return res.status(400).json({ error: 'videoId or youtubeId is required' });
-  }
+  const cleanVideoKey = String(cleanYtId || videoId || mediaUrl || '').trim();
 
-  const cacheKey = `v6:${cleanVideoKey}:${cleanTarget}`;
+  const cacheKey = `v12:${cleanVideoKey}:${cleanTarget}`;
   const cached = SERVER_TRANSCRIPT_CACHE.get(cacheKey);
-  if (cached) {
-    return res.json(cached);
-  }
+  if (cached) return cached;
 
-  let rawSegments: RawCaptionCue[] = [];
-  let sourceLang = 'auto';
-  let originalTrackLang = '';
-  let extractedTitle = String(title || '').trim();
-  let extractedDesc = String(description || '').trim();
+  const existingInflight = SERVER_TRANSCRIPT_INFLIGHT.get(cacheKey);
+  if (existingInflight) return existingInflight;
 
-  if (cleanYtId) {
-    const invHosts = await getHealthyInvidiousHosts();
+  const job = (async (): Promise<TranscriptCacheEntry> => {
+    let rawSegments: RawCaptionCue[] = [];
+    let sourceLang = 'auto';
+    let originalTrackLang = '';
+    let originalTrackIsAsr = false;
+    let extractedTitle = String(title || '').trim();
+    let extractedDesc = String(description || '').trim();
+    let extractedCreator = String(creatorName || '').trim();
+    let durationSec: number | undefined;
 
-    const tryInvidiousHost = async (host: string): Promise<{ raw: RawCaptionCue[]; lang: string; origLang: string } | null> => {
-      try {
-        const capRes = await fetch(`${host}/api/v1/captions/${cleanYtId}`, {
-          signal: AbortSignal.timeout(2400),
-        });
-        if (!capRes.ok) return null;
-        const capJson: any = await capRes.json();
-        const captions: any[] = Array.isArray(capJson?.captions) ? capJson.captions : [];
-        if (captions.length === 0) return null;
-
-        const origTrack =
-          captions.find((c) => /auto-generated|\(auto\)/i.test(String(c?.label || ''))) ||
-          (captions.length > 3
-            ? captions.find((c) => /^en/i.test(String(c?.languageCode || c?.language_code || '')))
-            : undefined) ||
-          captions.find((c) => !c?.label?.toLowerCase?.().includes('translated')) ||
-          captions[0];
-        const origLang = String(origTrack?.languageCode || origTrack?.language_code || '');
-
-        const targetTrack = captions.find((c) =>
-          String(c?.languageCode || c?.language_code || '').toLowerCase().startsWith(cleanTarget)
-        );
-        const enTrack = captions.find((c) =>
-          String(c?.languageCode || c?.language_code || '').toLowerCase().startsWith('en')
-        );
-        const candidateTracks = Array.from(new Set([targetTrack, origTrack, enTrack, captions[0]].filter(Boolean))).slice(0, 3);
-
-        for (const picked of candidateTracks) {
-          const relUrl = String(picked?.url || '').trim();
-          if (!relUrl) continue;
-          const fullUrl = relUrl.startsWith('http') ? relUrl : `${host}${relUrl.startsWith('/') ? '' : '/'}${relUrl}`;
-          try {
-            const vttRes = await fetch(fullUrl, { signal: AbortSignal.timeout(2600) });
-            if (!vttRes.ok) continue;
-            const body = await vttRes.text();
-            const parsed = parseRawCaptionsPayload(body);
-            if (parsed.length > 0) {
-              return {
-                raw: parsed,
-                lang: String(picked?.languageCode || picked?.language_code || origLang || 'auto'),
-                origLang,
-              };
-            }
-          } catch {
-            // try next track
-          }
-        }
-        return null;
-      } catch {
-        return null;
-      }
-    };
-
-    const tryPiped = async (host: string): Promise<{ raw: RawCaptionCue[]; lang: string; origLang: string; title?: string; desc?: string } | null> => {
-      try {
-        const sRes = await fetch(`${host}/streams/${cleanYtId}`, {
-          signal: AbortSignal.timeout(1600),
-        });
-        if (!sRes.ok) return null;
-        const sJson: any = await sRes.json();
-        const t = sJson?.title ? String(sJson.title) : '';
-        const d = sJson?.description ? String(sJson.description) : '';
-        const subtitles: any[] = Array.isArray(sJson?.subtitles) ? sJson.subtitles : [];
-        if (subtitles.length > 0) {
-          const origTrack =
-            subtitles.find((s) => Boolean(s?.autoGenerated)) ||
-            subtitles.find((s) => !s?.autoGenerated) ||
-            subtitles[0];
-          const origLang = String(origTrack?.code || '');
-          const picked =
-            subtitles.find((s) => String(s?.code || '').toLowerCase().startsWith(cleanTarget) && !s.autoGenerated) ||
-            origTrack ||
-            subtitles.find((s) => String(s?.code || '').toLowerCase().startsWith('en')) ||
-            subtitles[0];
-          if (picked?.url) {
-            const subRes = await fetch(String(picked.url), { signal: AbortSignal.timeout(1800) });
-            if (subRes.ok) {
-              const parsed = parseRawCaptionsPayload(await subRes.text());
-              if (parsed.length > 0) {
-                return { raw: parsed, lang: String(picked.code || 'auto'), origLang, title: t, desc: d };
-              }
-            }
-          }
-        }
-        return t || d ? { raw: [], lang: 'auto', origLang: '', title: t, desc: d } : null;
-      } catch {
-        return null;
-      }
-    };
-
-    const tryWatchHtml = async (): Promise<{ raw: RawCaptionCue[]; lang: string; origLang: string; desc?: string } | null> => {
-      try {
-        const wRes = await fetch(`https://www.youtube.com/watch?v=${cleanYtId}&hl=en&bpctr=9999999999&has_verified=1`, {
-          headers: {
-            'User-Agent':
-              'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36',
-            'Accept-Language': 'en-US,en;q=0.9',
-            Cookie: 'SOCS=CAESHAgBEhJnd3NfMjAyMzA4MTAtMF9SQzIaAmVuIAEaBgiA_LyaBg; CONSENT=YES+cb.20210328-17-p0.en+FX+999',
-          },
-          signal: AbortSignal.timeout(2400),
-        });
-        if (!wRes.ok) return null;
-        const html = await wRes.text();
-        let desc = '';
-        const sdMatch = html.match(/"shortDescription":"((?:[^"\\]|\\.)*)"/);
-        if (sdMatch) {
-          try {
-            desc = JSON.parse(`"${sdMatch[1]}"`);
-          } catch {
-            // ignore
-          }
-        }
-        const ctMatch = html.match(/"captionTracks":(\[\{[\s\S]*?\}\])/);
-        if (ctMatch) {
-          const tracks: any[] = JSON.parse(ctMatch[1]);
-          const origTrack =
-            tracks.find((t) => t?.kind === 'asr' || String(t?.vssId || '').startsWith('a.')) ||
-            tracks[0];
-          const origLang = String(origTrack?.languageCode || '');
-          const picked =
-            tracks.find((t) => String(t?.languageCode || '').toLowerCase().startsWith(cleanTarget)) ||
-            origTrack ||
-            tracks.find((t) => String(t?.languageCode || '').toLowerCase().startsWith('en')) ||
-            tracks[0];
-          if (picked?.baseUrl) {
-            const directUrl = String(picked.baseUrl);
-            for (const attemptUrl of [`${directUrl}&fmt=vtt`, `${directUrl}&fmt=json3`, directUrl]) {
-              try {
-                const cRes = await fetch(attemptUrl, { signal: AbortSignal.timeout(1600) });
-                if (cRes.ok) {
-                  const parsed = parseRawCaptionsPayload(await cRes.text());
-                  if (parsed.length > 0) {
-                    return { raw: parsed, lang: String(picked.languageCode || 'auto'), origLang, desc };
-                  }
-                }
-              } catch {
-                // try next
-              }
-            }
-          }
-        }
-        return desc ? { raw: [], lang: 'auto', origLang: '', desc } : null;
-      } catch {
-        return null;
-      }
-    };
-
-    const settled = await Promise.allSettled([
-      ...invHosts.slice(0, 4).map((h) => tryInvidiousHost(h)),
-      tryPiped('https://api.piped.private.coffee'),
-      tryPiped('https://pipedapi.ducks.party'),
-      tryWatchHtml(),
-    ]);
-
-    for (const entry of settled) {
-      if (entry.status !== 'fulfilled' || !entry.value) continue;
-      if ('title' in entry.value && entry.value.title && !extractedTitle) {
-        extractedTitle = entry.value.title;
-      }
-      if ('desc' in entry.value && entry.value.desc && !extractedDesc) {
-        extractedDesc = entry.value.desc;
-      }
-      if (!originalTrackLang && entry.value.origLang) {
-        originalTrackLang = entry.value.origLang;
-      }
-      if (rawSegments.length === 0 && entry.value.raw.length > 0) {
-        rawSegments = entry.value.raw;
-        sourceLang = entry.value.lang;
-      }
+    if (isMusicOrSongOrRemixVideoServer({
+      title: extractedTitle,
+      description: extractedDesc,
+      creatorName: extractedCreator,
+    })) {
+      const musicPayload: TranscriptCacheEntry = {
+        hasTimestampedCaptions: false,
+        hasSpeech: false,
+        isMusicVideo: true,
+        sourceLang: 'other',
+        spokenLanguage: 'other',
+        detectedSourceLang: 'other',
+        detectedGender: detectSpeakerGenderServer({ title: extractedTitle, description: extractedDesc, creatorName: extractedCreator }),
+        targetLang: cleanTarget,
+        hasMoreChunks: false,
+        segments: [],
+      };
+      SERVER_TRANSCRIPT_CACHE.set(cacheKey, musicPayload);
+      return musicPayload;
     }
-  }
 
-  const detectedSourceLang = detectVideoSourceLanguageServer({
-    captionLangCode: originalTrackLang || (rawSegments.length > 0 ? sourceLang : ''),
-    captionTexts:
-      originalTrackLang && !originalTrackLang.toLowerCase().startsWith(cleanTarget)
-        ? []
-        : rawSegments.slice(0, 15).map((s) => s.text),
-    title: extractedTitle,
-    description: extractedDesc,
-  });
+    if (cleanYtId) {
+      const invHosts = await getHealthyInvidiousHosts();
 
-  const detectedGender = detectSpeakerGenderServer({
-    title: extractedTitle,
-    description: extractedDesc,
-    creatorName: creatorName ? String(creatorName) : undefined,
-    captionSample: rawSegments.slice(0, 120).map((s) => s.text).join(' '),
-  });
+      const fetchYoutubeOEmbed = async (): Promise<{ title?: string; creator?: string } | null> => {
+        try {
+          const oe = await fetch(
+            `https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v=${cleanYtId}&format=json`,
+            { signal: AbortSignal.timeout(900) }
+          );
+          if (!oe.ok) return null;
+          const j: any = await oe.json();
+          return {
+            title: j?.title ? String(j.title) : undefined,
+            creator: j?.author_name ? String(j.author_name) : undefined,
+          };
+        } catch {
+          return null;
+        }
+      };
 
-  const hasCaptionTracks = rawSegments.length > 0;
-  const grouped = hasCaptionTracks
-    ? mergeCaptionSegmentsIntoPhrases(rawSegments, detectedGender, {
+      const tryInvidiousHost = async (host: string): Promise<{ raw: RawCaptionCue[]; lang: string; origLang: string; origIsAsr: boolean } | null> => {
+        try {
+          const capRes = await fetch(`${host}/api/v1/captions/${cleanYtId}`, {
+            headers: { 'User-Agent': 'Mozilla/5.0' },
+            signal: AbortSignal.timeout(1100),
+          });
+          if (!capRes.ok) return null;
+          const capJson: any = await capRes.json();
+          const captions: any[] = Array.isArray(capJson?.captions) ? capJson.captions : [];
+          if (captions.length === 0) return null;
+
+          const asrTrack = captions.find((c) => /auto-generated|\(auto\)/i.test(String(c?.label || '')));
+          const origTrack =
+            asrTrack ||
+            (captions.length > 3
+              ? captions.find((c) => /^en/i.test(String(c?.languageCode || c?.language_code || '')))
+              : undefined) ||
+            captions.find((c) => !/translated/i.test(String(c?.label || ''))) ||
+            captions[0];
+          const origLang = String(origTrack?.languageCode || origTrack?.language_code || '');
+          const origIsAsr = Boolean(asrTrack);
+          const targetTrack = captions.find((c) =>
+            String(c?.languageCode || c?.language_code || '').toLowerCase().startsWith(cleanTarget)
+          );
+          const enTrack = captions.find((c) =>
+            String(c?.languageCode || c?.language_code || '').toLowerCase().startsWith('en')
+          );
+          const candidateTracks = Array.from(new Set([origTrack, enTrack, targetTrack, captions[0]].filter(Boolean))).slice(0, 2);
+
+          for (const picked of candidateTracks) {
+            const relUrl = String(picked?.url || '').trim();
+            if (!relUrl) continue;
+            const fullUrl = relUrl.startsWith('http') ? relUrl : `${host}${relUrl.startsWith('/') ? '' : '/'}${relUrl}`;
+            try {
+              const vttRes = await fetch(fullUrl, { headers: { 'User-Agent': 'Mozilla/5.0' }, signal: AbortSignal.timeout(1100) });
+              if (!vttRes.ok) continue;
+              const parsed = parseRawCaptionsPayload(await vttRes.text());
+              if (parsed.length > 0) {
+                return {
+                  raw: parsed,
+                  lang: String(picked?.languageCode || picked?.language_code || origLang || 'auto'),
+                  origLang,
+                  origIsAsr,
+                };
+              }
+            } catch {
+              // try next
+            }
+          }
+          return null;
+        } catch {
+          return null;
+        }
+      };
+
+      const tryWatchHtml = async (): Promise<{ raw: RawCaptionCue[]; lang: string; origLang: string; origIsAsr: boolean; desc?: string; title?: string; creator?: string; durationSec?: number } | null> => {
+        try {
+          const wRes = await httpsGetTextWithLargeHeaders(
+            `https://www.youtube.com/watch?v=${cleanYtId}&hl=en&bpctr=9999999999&has_verified=1`,
+            {
+              'User-Agent':
+                'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+              'Accept-Language': 'en-US,en;q=0.9',
+              Cookie: 'SOCS=CAESHAgBEhJnd3NfMjAyMzA4MTAtMF9SQzIaAmVuIAEaBgiA_LyaBg; CONSENT=YES+cb.20210328-17-p0.en+FX+999',
+            },
+            1200
+          );
+          if (!wRes.ok || !wRes.text) return null;
+          const html = wRes.text;
+          let desc = '';
+          const sdMatch = html.match(/"shortDescription":"((?:[^"\\]|\\.)*)"/);
+          if (sdMatch) {
+            try { desc = JSON.parse(`"${sdMatch[1]}"`); } catch { /* ignore */ }
+          }
+          let author = '';
+          const auMatch = html.match(/"author":"((?:[^"\\]|\\.)*)"/);
+          if (auMatch) {
+            try { author = JSON.parse(`"${auMatch[1]}"`); } catch { /* ignore */ }
+          }
+          let durVal: number | undefined;
+          const durMatch = html.match(/"lengthSeconds":"(\d+)"/);
+          if (durMatch) durVal = Number(durMatch[1]) || undefined;
+
+          const tracks = extractJsonArrayAfterKey(html, '"captionTracks":');
+          if (tracks && tracks.length > 0) {
+            const asrTrack = tracks.find((t) => t?.kind === 'asr' || String(t?.vssId || '').startsWith('a.'));
+            const origTrack = asrTrack || tracks[0];
+            const origLang = String(origTrack?.languageCode || '');
+            const origIsAsr = Boolean(asrTrack);
+            const picked =
+              origTrack ||
+              tracks.find((t) => String(t?.languageCode || '').toLowerCase().startsWith('en')) ||
+              tracks.find((t) => String(t?.languageCode || '').toLowerCase().startsWith(cleanTarget)) ||
+              tracks[0];
+            if (picked?.baseUrl) {
+              const directUrl = String(picked.baseUrl);
+              for (const attemptUrl of [`${directUrl}&fmt=vtt`, `${directUrl}&fmt=json3`]) {
+                try {
+                  const cRes = await fetch(attemptUrl, { signal: AbortSignal.timeout(900) });
+                  if (cRes.ok) {
+                    const parsed = parseRawCaptionsPayload(await cRes.text());
+                    if (parsed.length > 0) {
+                      return { raw: parsed, lang: String(picked.languageCode || 'auto'), origLang, origIsAsr, desc, creator: author, durationSec: durVal };
+                    }
+                  }
+                } catch {
+                  // try next
+                }
+              }
+            }
+          }
+          return desc || author || durVal ? { raw: [], lang: 'auto', origLang: '', origIsAsr: false, desc, creator: author, durationSec: durVal } : null;
+        } catch {
+          return null;
+        }
+      };
+
+      type CaptionCandidate = {
+        raw: RawCaptionCue[];
+        lang: string;
+        origLang: string;
+        origIsAsr: boolean;
+        title?: string;
+        desc?: string;
+        creator?: string;
+        durationSec?: number;
+      };
+      const oembedPromise = extractedTitle ? Promise.resolve(null) : fetchYoutubeOEmbed();
+      const hasGeminiNow = Boolean(getSharedGeminiClient());
+      // Start Gemini video analysis IMMEDIATELY in parallel with captions/metadata so YouTube playback & dubbing start faster!
+      const parallelAiPromise = hasGeminiNow
+        ? analyzeVideoChunkWithGemini({
+            youtubeId: cleanYtId,
+            startSec: 0,
+            endSec: durationSec && durationSec > 3 && durationSec < 13 ? Math.ceil(durationSec) : 10,
+            targetLang: cleanTarget,
+          })
+        : Promise.resolve(null);
+
+      const captionTasks: Array<Promise<CaptionCandidate | null>> = [
+        tryWatchHtml(),
+        ...invHosts.slice(0, 2).map((h) => tryInvidiousHost(h)),
+      ];
+
+      const fastWinner = await new Promise<CaptionCandidate | null>((resolve) => {
+        let done = 0;
+        let resolved = false;
+        let bestMeta: CaptionCandidate | null = null;
+        const deadline = setTimeout(() => {
+          if (!resolved) {
+            resolved = true;
+            resolve(bestMeta);
+          }
+        }, 1400);
+        const finishNow = (val: CaptionCandidate | null) => {
+          clearTimeout(deadline);
+          resolved = true;
+          resolve(val);
+        };
+        for (const p of captionTasks) {
+          p.then((val) => {
+            if (val) {
+              if (val.title && !extractedTitle) extractedTitle = val.title;
+              if (val.desc && !extractedDesc) extractedDesc = val.desc;
+              if (val.creator && !extractedCreator) extractedCreator = val.creator;
+              if (val.durationSec && !durationSec) durationSec = val.durationSec;
+              if (!bestMeta) bestMeta = val;
+              if (!resolved && val.raw.length > 0) {
+                finishNow(val);
+                return;
+              }
+            }
+            done += 1;
+            if (!resolved && done >= captionTasks.length) {
+              finishNow(bestMeta);
+            }
+          }).catch(() => {
+            done += 1;
+            if (!resolved && done >= captionTasks.length) {
+              finishNow(bestMeta);
+            }
+          });
+        }
+      });
+
+      if (fastWinner && fastWinner.raw.length > 0) {
+        rawSegments = fastWinner.raw;
+        sourceLang = fastWinner.lang;
+        if (fastWinner.origLang) originalTrackLang = fastWinner.origLang;
+        originalTrackIsAsr = Boolean(fastWinner.origIsAsr);
+      }
+
+      const oeMeta = await Promise.race([
+        oembedPromise,
+        new Promise<null>((r) => setTimeout(() => r(null), 150)),
+      ]);
+      if (oeMeta?.title && !extractedTitle) extractedTitle = oeMeta.title;
+      if (oeMeta?.creator && !extractedCreator) extractedCreator = oeMeta.creator;
+
+      if (isMusicOrSongOrRemixVideoServer({
         title: extractedTitle,
         description: extractedDesc,
-      })
-    : extractExplicitTimestampedDescriptionLines(extractedDesc, detectedGender);
+        creatorName: extractedCreator,
+      })) {
+        const musicPayload: TranscriptCacheEntry = {
+          hasTimestampedCaptions: false,
+          hasSpeech: false,
+          isMusicVideo: true,
+          sourceLang: 'other',
+          spokenLanguage: 'other',
+          detectedSourceLang: 'other',
+          detectedGender: detectSpeakerGenderServer({ title: extractedTitle, description: extractedDesc, creatorName: extractedCreator }),
+          targetLang: cleanTarget,
+          hasMoreChunks: false,
+          durationSec,
+          segments: [],
+        };
+        SERVER_TRANSCRIPT_CACHE.set(cacheKey, musicPayload);
+        return musicPayload;
+      }
 
-  const hasTimestampedCaptions = grouped.length > 0;
+      const aiChunkFromParallel = await parallelAiPromise;
+      if (aiChunkFromParallel) {
+        const initialChunkEnd = durationSec && durationSec > 3 && durationSec < 13 ? Math.ceil(durationSec) : 10;
+        const spokenCode = aiChunkFromParallel.spokenLanguage.toLowerCase();
+        const detectedSourceLang: 'bn' | 'hi' | 'other' =
+          spokenCode.startsWith('bn') ? 'bn' : spokenCode.startsWith('hi') || spokenCode.startsWith('ur') ? 'hi' : 'other';
+        const primaryGender = aiChunkFromParallel.segments[0]?.gender || detectSpeakerGenderServer({
+          title: extractedTitle,
+          description: extractedDesc,
+          creatorName: extractedCreator || undefined,
+        });
+        const isMusicOnly = Boolean(aiChunkFromParallel.isMusicOrSingingOnly);
+        const hasMore = !isMusicOnly && !aiChunkFromParallel.videoEnded && (!durationSec || initialChunkEnd < durationSec - 1);
 
-  const translatedSegments: TranscriptSegmentOut[] = [];
-  const eagerLimit = Math.min(grouped.length, 6);
-  const firstChunk = grouped.slice(0, eagerLimit);
-  if (firstChunk.length > 0) {
-    const individualResults = await Promise.all(
-      firstChunk.map((seg) =>
-        translateSingleText(seg.text.replace(/\r?\n/g, ' ').trim(), cleanTarget, detectedSourceLang)
-      )
-    );
-    firstChunk.forEach((seg, idx) => {
+        const payload: TranscriptCacheEntry = {
+          hasTimestampedCaptions: !isMusicOnly && aiChunkFromParallel.hasSpeech && aiChunkFromParallel.segments.length > 0,
+          hasSpeech: !isMusicOnly && aiChunkFromParallel.hasSpeech,
+          isMusicVideo: isMusicOnly,
+          sourceLang: spokenCode,
+          spokenLanguage: spokenCode,
+          detectedSourceLang,
+          detectedGender: primaryGender,
+          targetLang: cleanTarget,
+          chunkStartSec: 0,
+          chunkEndSec: initialChunkEnd,
+          hasMoreChunks: isMusicOnly ? false : hasMore,
+          durationSec,
+          segments: isMusicOnly ? [] : aiChunkFromParallel.segments,
+        };
+        if (SERVER_TRANSCRIPT_CACHE.size >= 400) SERVER_TRANSCRIPT_CACHE.clear();
+        SERVER_TRANSCRIPT_CACHE.set(cacheKey, payload);
+        if (payload.hasSpeech && spokenCode.split('-')[0] !== cleanTarget) {
+          for (const seg of payload.segments.slice(0, 3)) {
+            if (seg.translatedText) {
+              void synthesizeAndShapeTtsCached({
+                text: seg.translatedText,
+                lang: cleanTarget,
+                gender: seg.gender || primaryGender,
+                age: seg.ageGroup || 'adult',
+                tone: seg.voiceTone || 'medium',
+                speakerId: seg.speakerId ?? 0,
+                emotion: seg.emotion || 'neutral',
+                breathBefore: Boolean(seg.breathBefore),
+                rateHint: 0,
+              }).catch(() => {});
+            }
+          }
+        }
+        return payload;
+      }
+    }
+
+    const hasGemini = Boolean(getSharedGeminiClient());
+    const hasReliableCaptionTrack =
+      rawSegments.length >= 3 &&
+      !(rawSegments.length <= 2 && (durationSec || 60) > 20);
+
+    // Non-YouTube audio extraction + Gemini analysis (or YouTube retry when no caption track)
+    if (!cleanYtId && (hasGemini || !hasReliableCaptionTrack)) {
+        // Native / Uploaded / HelperBD / S3 video!
+        const resolved = await resolveNativeVideoSourceForAnalysis({
+          videoId: typeof videoId === 'string' ? videoId : undefined,
+          mediaUrl: typeof mediaUrl === 'string' ? mediaUrl : undefined,
+        });
+        if (resolved) {
+          const probedDur = resolved.durationHintSec || (await probeMediaDurationSec(resolved.inputArg));
+          durationSec = probedDur;
+          const initialChunkEnd = probedDur && probedDur > 2 && probedDur < 13 ? Math.ceil(probedDur) : 10;
+          const slice = await extractFfmpegAudioSlice({
+            inputArg: resolved.inputArg,
+            startSec: 0,
+            durSec: initialChunkEnd,
+          });
+
+          if (slice && !slice.hasAudibleSignal) {
+            const silentPayload: TranscriptCacheEntry = {
+              hasTimestampedCaptions: false,
+              hasSpeech: false,
+              sourceLang: 'other',
+              spokenLanguage: 'other',
+              detectedSourceLang: 'other',
+              detectedGender: detectSpeakerGenderServer({ title: extractedTitle, description: extractedDesc, creatorName: extractedCreator }),
+              targetLang: cleanTarget,
+              chunkStartSec: 0,
+              chunkEndSec: initialChunkEnd,
+              hasMoreChunks: Boolean(probedDur && initialChunkEnd < probedDur - 1),
+              durationSec: probedDur,
+              segments: [],
+            };
+            SERVER_TRANSCRIPT_CACHE.set(cacheKey, silentPayload);
+            return silentPayload;
+          }
+
+          if (slice && slice.hasAudibleSignal && slice.mp3Buffer.byteLength > 600) {
+            const aiChunk = await analyzeVideoChunkWithGemini({
+              mp3Buffer: slice.mp3Buffer,
+              startSec: 0,
+              endSec: initialChunkEnd,
+              targetLang: cleanTarget,
+            });
+            if (aiChunk) {
+              const spokenCode = aiChunk.spokenLanguage.toLowerCase();
+              const detectedSourceLang: 'bn' | 'hi' | 'other' =
+                spokenCode.startsWith('bn') ? 'bn' : spokenCode.startsWith('hi') || spokenCode.startsWith('ur') ? 'hi' : 'other';
+              const primaryGender = aiChunk.segments[0]?.gender || detectSpeakerGenderServer({
+                title: extractedTitle,
+                description: extractedDesc,
+                creatorName: extractedCreator || undefined,
+              });
+              const isMusicOnly = Boolean(aiChunk.isMusicOrSingingOnly);
+              const hasMore = !isMusicOnly && Boolean(probedDur ? initialChunkEnd < probedDur - 1 : !aiChunk.videoEnded);
+              const payload: TranscriptCacheEntry = {
+                hasTimestampedCaptions: !isMusicOnly && aiChunk.hasSpeech && aiChunk.segments.length > 0,
+                hasSpeech: !isMusicOnly && aiChunk.hasSpeech,
+                isMusicVideo: isMusicOnly,
+                sourceLang: spokenCode,
+                spokenLanguage: spokenCode,
+                detectedSourceLang,
+                detectedGender: primaryGender,
+                targetLang: cleanTarget,
+                chunkStartSec: 0,
+                chunkEndSec: initialChunkEnd,
+                hasMoreChunks: isMusicOnly ? false : hasMore,
+                durationSec: probedDur,
+                segments: isMusicOnly ? [] : aiChunk.segments,
+              };
+              if (SERVER_TRANSCRIPT_CACHE.size >= 400) SERVER_TRANSCRIPT_CACHE.clear();
+              SERVER_TRANSCRIPT_CACHE.set(cacheKey, payload);
+              if (payload.hasSpeech && spokenCode.split('-')[0] !== cleanTarget) {
+                for (const seg of payload.segments.slice(0, 3)) {
+                  if (seg.translatedText) {
+                    void synthesizeAndShapeTtsCached({
+                      text: seg.translatedText,
+                      lang: cleanTarget,
+                      gender: seg.gender || primaryGender,
+                      age: seg.ageGroup || 'adult',
+                      tone: seg.voiceTone || 'medium',
+                      speakerId: seg.speakerId ?? 0,
+                      emotion: seg.emotion || 'neutral',
+                      breathBefore: Boolean(seg.breathBefore),
+                      rateHint: 0,
+                    }).catch(() => {});
+                  }
+                }
+              }
+              return payload;
+            }
+          }
+        }
+    }
+
+    // Legacy caption track path (when YouTube/Invidious returned full real captions)
+    const detectedSourceLang = detectVideoSourceLanguageServer({
+      captionLangCode: originalTrackLang || (rawSegments.length > 0 ? sourceLang : ''),
+      captionLangIsAsr: originalTrackIsAsr,
+      captionTexts:
+        originalTrackLang && !originalTrackLang.toLowerCase().startsWith(cleanTarget)
+          ? []
+          : rawSegments.slice(0, 24).map((s) => s.text),
+      title: extractedTitle,
+      description: extractedDesc,
+    });
+
+    const detectedGender = detectSpeakerGenderServer({
+      title: extractedTitle,
+      description: extractedDesc,
+      creatorName: extractedCreator || undefined,
+      captionSample: rawSegments.slice(0, 120).map((s) => s.text).join(' '),
+    });
+
+    const grouped = hasReliableCaptionTrack
+      ? mergeCaptionSegmentsIntoPhrases(rawSegments, detectedGender, {
+          title: extractedTitle,
+          description: extractedDesc,
+        })
+      : extractExplicitTimestampedDescriptionLines(extractedDesc, detectedGender);
+
+    const hasTimestampedCaptions = grouped.length > 0;
+    const translatedSegments: TranscriptSegmentOut[] = [];
+    const eagerLimit = Math.min(grouped.length, 25);
+    const firstChunk = grouped.slice(0, eagerLimit);
+    if (firstChunk.length > 0) {
+      const batchResults = await translateBatchTexts(
+        firstChunk.map((seg, idx) => ({ id: String(idx), text: seg.text.replace(/\r?\n/g, ' ').trim() })),
+        cleanTarget,
+        detectedSourceLang
+      );
+      const missedIndices: number[] = [];
+      firstChunk.forEach((seg, idx) => {
+        const cleanOrig = sanitizeDubSpeechTextServer(seg.text);
+        const trOut = sanitizeDubSpeechTextServer(batchResults[idx]?.translatedText || '');
+        const validTarget = Boolean(trOut && (detectLikelySameTargetScript(trOut, cleanTarget) || !/[A-Za-z\p{L}]/u.test(trOut)));
+        if (!validTarget && cleanOrig) missedIndices.push(idx);
+        if (!cleanOrig && !trOut) return;
+        translatedSegments.push({
+          startSec: Number(seg.startSec.toFixed(2)),
+          endSec: Number(seg.endSec.toFixed(2)),
+          originalText: cleanOrig || trOut,
+          translatedText: validTarget ? trOut : '',
+          gender: seg.gender,
+          ageGroup: seg.ageGroup,
+          voiceTone: seg.voiceTone,
+          speakerId: seg.speakerId,
+          emotion: seg.emotion,
+          breathBefore: seg.breathBefore,
+          wordsPerSec: seg.wordsPerSec,
+          audioVerifiedGender: Boolean(seg.hasExplicitGender),
+        });
+      });
+      if (missedIndices.length > 0 && missedIndices.length <= 12) {
+        await new Promise((r) => setTimeout(r, 100));
+        const rescueResults = await translateBatchTexts(
+          missedIndices.map((idx) => ({ id: String(idx), text: firstChunk[idx].text.replace(/\r?\n/g, ' ').trim() })),
+          cleanTarget,
+          detectedSourceLang
+        );
+        rescueResults.forEach((resItem, rIdx) => {
+          const targetIdx = missedIndices[rIdx];
+          const trOut = sanitizeDubSpeechTextServer(resItem?.translatedText || '');
+          const validTarget = Boolean(trOut && (detectLikelySameTargetScript(trOut, cleanTarget) || !/[A-Za-z\p{L}]/u.test(trOut)));
+          if (validTarget && translatedSegments[targetIdx]) {
+            translatedSegments[targetIdx].translatedText = trOut;
+          }
+        });
+      }
+    }
+    for (let i = eagerLimit; i < grouped.length; i++) {
+      const seg = grouped[i];
+      const cleanOrig = sanitizeDubSpeechTextServer(seg.text);
+      if (!cleanOrig) continue;
       translatedSegments.push({
         startSec: Number(seg.startSec.toFixed(2)),
         endSec: Number(seg.endSec.toFixed(2)),
-        originalText: seg.text,
-        translatedText: individualResults[idx]?.translatedText || seg.text,
+        originalText: cleanOrig,
+        translatedText: '',
         gender: seg.gender,
         ageGroup: seg.ageGroup,
         voiceTone: seg.voiceTone,
@@ -6702,43 +8163,204 @@ app.post('/api/video/transcript', ah(async (req: Request, res: Response) => {
         emotion: seg.emotion,
         breathBefore: seg.breathBefore,
         wordsPerSec: seg.wordsPerSec,
+        audioVerifiedGender: Boolean(seg.hasExplicitGender),
       });
-    });
-  }
-  for (let i = eagerLimit; i < grouped.length; i++) {
-    const seg = grouped[i];
-    translatedSegments.push({
-      startSec: Number(seg.startSec.toFixed(2)),
-      endSec: Number(seg.endSec.toFixed(2)),
-      originalText: seg.text,
-      translatedText: '',
-      gender: seg.gender,
-      ageGroup: seg.ageGroup,
-      voiceTone: seg.voiceTone,
-      speakerId: seg.speakerId,
-      emotion: seg.emotion,
-      breathBefore: seg.breathBefore,
-      wordsPerSec: seg.wordsPerSec,
-    });
-  }
-
-  const payload: TranscriptCacheEntry = {
-    hasTimestampedCaptions,
-    sourceLang,
-    detectedSourceLang,
-    detectedGender,
-    targetLang: cleanTarget,
-    segments: translatedSegments,
-  };
-
-  if (translatedSegments.length > 0) {
-    if (SERVER_TRANSCRIPT_CACHE.size >= 400) {
-      SERVER_TRANSCRIPT_CACHE.clear();
     }
-    SERVER_TRANSCRIPT_CACHE.set(cacheKey, payload);
+
+    const payload: TranscriptCacheEntry = {
+      hasTimestampedCaptions,
+      hasSpeech: hasTimestampedCaptions,
+      sourceLang: originalTrackLang || sourceLang,
+      spokenLanguage: originalTrackLang ? originalTrackLang.toLowerCase().split('-')[0] : detectedSourceLang,
+      detectedSourceLang,
+      detectedGender,
+      targetLang: cleanTarget,
+      hasMoreChunks: false,
+      durationSec,
+      segments: translatedSegments,
+    };
+
+    if (translatedSegments.length > 0) {
+      if (SERVER_TRANSCRIPT_CACHE.size >= 400) SERVER_TRANSCRIPT_CACHE.clear();
+      SERVER_TRANSCRIPT_CACHE.set(cacheKey, payload);
+    }
+    return payload;
+  })().finally(() => {
+    SERVER_TRANSCRIPT_INFLIGHT.delete(cacheKey);
+  });
+
+  SERVER_TRANSCRIPT_INFLIGHT.set(cacheKey, job);
+  return job;
+}
+
+function prewarmFeedVideosBackground(
+  candidates: Array<{
+    videoId?: string;
+    youtubeId?: string;
+    mediaUrl?: string;
+    title?: string;
+    description?: string;
+    creatorName?: string;
+  }>
+): void {
+  if (!candidates.length || activeBgPrewarms >= 2) return;
+  const fresh: typeof candidates = [];
+  for (const item of candidates) {
+    const key = String(item.youtubeId || item.videoId || item.mediaUrl || '').trim();
+    if (!key || PREWARM_SEEN_KEYS.has(key)) continue;
+    if (SERVER_TRANSCRIPT_CACHE.has(`v12:${key}:bn`)) continue;
+    PREWARM_SEEN_KEYS.add(key);
+    fresh.push(item);
+    if (fresh.length >= 2) break;
+  }
+  if (!fresh.length) return;
+  if (PREWARM_SEEN_KEYS.size > 400) PREWARM_SEEN_KEYS.clear();
+
+  activeBgPrewarms += 1;
+  setImmediate(async () => {
+    try {
+      for (const item of fresh) {
+        await computeTranscriptForVideo({ ...item, targetLang: 'bn' }).catch(() => null);
+      }
+    } finally {
+      activeBgPrewarms = Math.max(0, activeBgPrewarms - 1);
+    }
+  });
+}
+
+app.post('/api/video/transcript', ah(async (req: Request, res: Response) => {
+  const { videoId, youtubeId, mediaUrl, targetLang, title, description, creatorName } = req.body || {};
+  const cleanYtId = typeof youtubeId === 'string' && /^[A-Za-z0-9_-]{6,20}$/.test(youtubeId.trim())
+    ? youtubeId.trim()
+    : '';
+  const cleanVideoKey = String(cleanYtId || videoId || mediaUrl || '').trim();
+  if (!cleanVideoKey) {
+    return res.status(400).json({ error: 'videoId, youtubeId, or mediaUrl is required' });
+  }
+  const payload = await computeTranscriptForVideo({
+    videoId,
+    youtubeId,
+    mediaUrl,
+    targetLang,
+    title,
+    description,
+    creatorName,
+  });
+  res.json(payload);
+}));
+
+app.post('/api/video/transcript-chunk', ah(async (req: Request, res: Response) => {
+  const { videoId, youtubeId, mediaUrl, targetLang, startSec, endSec, speakerHint, durationSec } = req.body || {};
+  const cleanTarget: 'bn' | 'hi' = String(targetLang || 'bn').trim().toLowerCase().startsWith('hi') ? 'hi' : 'bn';
+  const cleanYtId = typeof youtubeId === 'string' && /^[A-Za-z0-9_-]{6,20}$/.test(youtubeId.trim()) ? youtubeId.trim() : '';
+  const cleanVideoKey = String(cleanYtId || videoId || mediaUrl || '').trim();
+  const sSec = Math.max(0, Math.floor(Number(startSec) || 0));
+  const eSec = Math.max(sSec + 8, Math.min(sSec + 40, Math.ceil(Number(endSec) || sSec + 24)));
+
+  if (!cleanVideoKey) {
+    return res.status(400).json({ error: 'videoId, youtubeId, or mediaUrl is required' });
   }
 
-  res.json(payload);
+  const chunkKey = `v12:${cleanVideoKey}:${cleanTarget}:${sSec}-${eSec}`;
+  const cached = SERVER_CHUNK_CACHE.get(chunkKey);
+  if (cached) {
+    return res.json(cached);
+  }
+
+  const existing = SERVER_CHUNK_INFLIGHT.get(chunkKey);
+  if (existing) {
+    return res.json(await existing);
+  }
+
+  const job = (async () => {
+    const knownDuration = Number(durationSec) > 0 ? Number(durationSec) : undefined;
+    if (cleanYtId) {
+      if (knownDuration && sSec >= knownDuration - 0.5) {
+        return { chunkStartSec: sSec, chunkEndSec: eSec, hasMoreChunks: false, durationSec: knownDuration, segments: [] };
+      }
+      const clampedEnd = knownDuration ? Math.min(eSec, Math.ceil(knownDuration)) : eSec;
+      const aiChunk = await analyzeVideoChunkWithGemini({
+        youtubeId: cleanYtId,
+        startSec: sSec,
+        endSec: clampedEnd,
+        targetLang: cleanTarget,
+        speakerHint: typeof speakerHint === 'string' ? speakerHint.slice(0, 400) : undefined,
+      });
+      if (!aiChunk) {
+        // Never kill remainder of video on a single transient Gemini failure; don't cache error response
+        const mightHaveMore = !knownDuration || clampedEnd < knownDuration - 1;
+        return { chunkStartSec: sSec, chunkEndSec: clampedEnd, chunkFailed: true, hasMoreChunks: mightHaveMore, durationSec: knownDuration, segments: [] };
+      }
+      const isMusicOnly = Boolean(aiChunk.isMusicOrSingingOnly);
+      const hasMore = !isMusicOnly && !aiChunk.videoEnded && (!knownDuration || clampedEnd < knownDuration - 1);
+      const out = {
+        chunkStartSec: sSec,
+        chunkEndSec: clampedEnd,
+        hasMoreChunks: hasMore,
+        isMusicVideo: isMusicOnly,
+        durationSec: knownDuration,
+        spokenLanguage: aiChunk.spokenLanguage,
+        segments: isMusicOnly ? [] : aiChunk.segments,
+      };
+      if (SERVER_CHUNK_CACHE.size >= 600) SERVER_CHUNK_CACHE.clear();
+      SERVER_CHUNK_CACHE.set(chunkKey, out);
+      return out;
+    }
+
+    const resolved = await resolveNativeVideoSourceForAnalysis({
+      videoId: typeof videoId === 'string' ? videoId : undefined,
+      mediaUrl: typeof mediaUrl === 'string' ? mediaUrl : undefined,
+    });
+    if (!resolved) {
+      return { chunkStartSec: sSec, chunkEndSec: eSec, hasMoreChunks: false, segments: [] };
+    }
+
+    const probedDur = knownDuration || resolved.durationHintSec || (await probeMediaDurationSec(resolved.inputArg));
+    if (probedDur && sSec >= probedDur - 0.5) {
+      return { chunkStartSec: sSec, chunkEndSec: eSec, hasMoreChunks: false, durationSec: probedDur, segments: [] };
+    }
+    const clampedEnd = probedDur ? Math.min(eSec, Math.ceil(probedDur)) : eSec;
+    const slice = await extractFfmpegAudioSlice({
+      inputArg: resolved.inputArg,
+      startSec: sSec,
+      durSec: clampedEnd - sSec,
+    });
+    if (!slice || !slice.hasAudibleSignal || slice.mp3Buffer.byteLength < 600) {
+      const hasMore = Boolean(probedDur && clampedEnd < probedDur - 1);
+      return { chunkStartSec: sSec, chunkEndSec: clampedEnd, hasMoreChunks: hasMore, durationSec: probedDur, segments: [] };
+    }
+
+    const aiChunk = await analyzeVideoChunkWithGemini({
+      mp3Buffer: slice.mp3Buffer,
+      startSec: sSec,
+      endSec: clampedEnd,
+      targetLang: cleanTarget,
+      speakerHint: typeof speakerHint === 'string' ? speakerHint.slice(0, 400) : undefined,
+    });
+    if (!aiChunk) {
+      const mightHaveMore = Boolean(probedDur ? clampedEnd < probedDur - 1 : true);
+      return { chunkStartSec: sSec, chunkEndSec: clampedEnd, chunkFailed: true, hasMoreChunks: mightHaveMore, durationSec: probedDur, segments: [] };
+    }
+    const isMusicOnly = Boolean(aiChunk.isMusicOrSingingOnly);
+    const hasMore = !isMusicOnly && Boolean(probedDur ? clampedEnd < probedDur - 1 : !aiChunk.videoEnded);
+    const out = {
+      chunkStartSec: sSec,
+      chunkEndSec: clampedEnd,
+      hasMoreChunks: hasMore,
+      isMusicVideo: isMusicOnly,
+      durationSec: probedDur,
+      spokenLanguage: aiChunk.spokenLanguage,
+      segments: isMusicOnly ? [] : aiChunk.segments,
+    };
+    if (SERVER_CHUNK_CACHE.size >= 600) SERVER_CHUNK_CACHE.clear();
+    SERVER_CHUNK_CACHE.set(chunkKey, out);
+    return out;
+  })().finally(() => {
+    SERVER_CHUNK_INFLIGHT.delete(chunkKey);
+  });
+
+  SERVER_CHUNK_INFLIGHT.set(chunkKey, job);
+  res.json(await job);
 }));
 
 app.get('/api/users', ah(async (req: Request, res: Response) => {
@@ -6961,7 +8583,7 @@ async function getUnifiedFeedYouTubePosts(
   const queryList = plan.queries;
 
   const startChartIdx = Math.abs(hashSeedNumber(`${seed}_${refreshGen}_chart`)) % YOUTUBE_CHART_CATEGORY_IDS.length;
-  const startRegionIdx = Math.abs(hashSeedNumber(`${seed}_${refreshGen}_reg`)) % POPULAR_REGION_CODES.length;
+  const startRegionIdx = Math.abs(hashSeedNumber(`${seed}_${refreshGen}_reg`)) % 3;
   const startQueryIdx = refreshGen > 0 && queryList.length > 0
     ? (refreshGen * 2) % queryList.length
     : 0;
@@ -7037,40 +8659,54 @@ async function getUnifiedFeedYouTubePosts(
     const prevCount = collectedPosts.length;
     const step = (cursor.stepsDone || 0);
 
-    // 1. Multi-category `videos.list?chart=mostPopular&videoCategoryId=...` (1 quota unit per 20-25 real videos!)
+    // 1. Multi-region + multi-category `videos.list?chart=mostPopular` (blends BD/IN/PK + US/GB across distinct categories!)
     if (cursor.mode === 'api_chart') {
       const cIdx = Math.max(0, Number(cursor.chartIdx || 0)) % YOUTUBE_CHART_CATEGORY_IDS.length;
       const rIdx = Math.max(0, Number(cursor.rIdx || 0)) % POPULAR_REGION_CODES.length;
-      const ytCatId = YOUTUBE_CHART_CATEGORY_IDS[cIdx];
-      const regionCode = POPULAR_REGION_CODES[rIdx];
+      const globalPick = rIdx % 2 === 0 ? 'US' : 'GB';
+      const batchPairs = [
+        { reg: PRIMARY_SOUTH_ASIA_REGIONS[rIdx % 3], cat: YOUTUBE_CHART_CATEGORY_IDS[cIdx] },
+        { reg: PRIMARY_SOUTH_ASIA_REGIONS[(rIdx + 1) % 3], cat: YOUTUBE_CHART_CATEGORY_IDS[(cIdx + 3) % YOUTUBE_CHART_CATEGORY_IDS.length] },
+        { reg: rIdx % 3 === 2 ? globalPick : PRIMARY_SOUTH_ASIA_REGIONS[(rIdx + 2) % 3], cat: YOUTUBE_CHART_CATEGORY_IDS[(cIdx + 6) % YOUTUBE_CHART_CATEGORY_IDS.length] },
+      ];
       try {
-        const popParams: Record<string, string> = {
-          part: 'snippet,contentDetails,statistics',
-          chart: 'mostPopular',
-          videoCategoryId: ytCatId,
-          maxResults: '20',
-          regionCode,
-        };
-        if (cursor.pageToken) popParams.pageToken = cursor.pageToken;
-
-        const popData = await fetchFromYouTubeApi('videos', popParams);
-        pushRawItems(popData.items || []);
+        const settled = await Promise.allSettled(
+          batchPairs.map((pair, idx) =>
+            fetchFromYouTubeApi('videos', {
+              part: 'snippet,contentDetails,statistics',
+              chart: 'mostPopular',
+              videoCategoryId: pair.cat,
+              maxResults: '10',
+              regionCode: pair.reg,
+              ...(idx === 0 && cursor.pageToken ? { pageToken: cursor.pageToken } : {}),
+            })
+          )
+        );
+        let anySuccess = false;
+        let firstQuotaErr: any = null;
+        const lists: any[][] = [];
+        for (const r of settled) {
+          if (r.status === 'fulfilled') {
+            anySuccess = true;
+            lists.push(r.value?.items || []);
+          } else if (!firstQuotaErr && (r.reason?.reason === 'quotaExceeded' || r.reason?.reason === 'dailyLimitExceeded')) {
+            firstQuotaErr = r.reason;
+          }
+        }
+        const maxLen = lists.reduce((m, l) => Math.max(m, l.length), 0);
+        const interleaved: any[] = [];
+        for (let li = 0; li < maxLen; li++) {
+          for (const l of lists) {
+            if (li < l.length) interleaved.push(l[li]);
+          }
+        }
+        pushRawItems(interleaved);
+        if (!anySuccess && firstQuotaErr) throw firstQuotaErr;
 
         const nextChartIdx = (cIdx + 1) % YOUTUBE_CHART_CATEGORY_IDS.length;
         const nextRegIdx = (rIdx + 1) % POPULAR_REGION_CODES.length;
 
-        // Interleave chart calls with search.list when search quota is healthy so non-chart categories (Agriculture, Documentary, etc.) also flow in!
-        if (popData.nextPageToken && rawYtCursor) {
-          nextCursor = {
-            mode: 'api_chart',
-            qIdx: cursor.qIdx,
-            rIdx,
-            chartIdx: cIdx,
-            stepsDone: step + 1,
-            pageToken: popData.nextPageToken,
-            offset: 0,
-          };
-        } else if (Date.now() >= ytSearchQuotaBackoffUntil && step % 2 === 1 && queryList.length > 0) {
+        if (Date.now() >= ytSearchQuotaBackoffUntil && step % 2 === 1 && queryList.length > 0) {
           nextCursor = {
             mode: 'api_search',
             qIdx: (cursor.qIdx + 1) % queryList.length,
@@ -7198,29 +8834,33 @@ async function getUnifiedFeedYouTubePosts(
     } else if (cursor.mode === 'api_popular') {
       const rIdx = Math.max(0, Number(cursor.rIdx) || 0) % POPULAR_REGION_CODES.length;
       const regionCode = POPULAR_REGION_CODES[rIdx] || 'BD';
+      const batchRegions = Array.from(new Set(['BD', 'IN', 'PK', regionCode])).slice(0, 3);
       try {
-        const popParams: Record<string, string> = {
-          part: 'snippet,contentDetails,statistics',
-          chart: 'mostPopular',
-          maxResults: String(Math.min(25, pageSize + 10)),
-          regionCode,
-        };
-        if (cursor.pageToken) popParams.pageToken = cursor.pageToken;
+        const popSettled = await Promise.allSettled(
+          batchRegions.map((reg, idx) =>
+            fetchFromYouTubeApi('videos', {
+              part: 'snippet,contentDetails,statistics',
+              chart: 'mostPopular',
+              maxResults: '10',
+              regionCode: reg,
+              ...(idx === 0 && cursor.pageToken ? { pageToken: cursor.pageToken } : {}),
+            })
+          )
+        );
+        const lists: any[][] = [];
+        for (const r of popSettled) {
+          if (r.status === 'fulfilled') lists.push(r.value?.items || []);
+        }
+        const maxL = lists.reduce((m, l) => Math.max(m, l.length), 0);
+        const interleaved: any[] = [];
+        for (let li = 0; li < maxL; li++) {
+          for (const l of lists) {
+            if (li < l.length) interleaved.push(l[li]);
+          }
+        }
+        pushRawItems(interleaved);
 
-        const popData = await fetchFromYouTubeApi('videos', popParams);
-        pushRawItems(popData.items || []);
-
-        if (popData.nextPageToken) {
-          nextCursor = {
-            mode: 'api_popular',
-            qIdx: cursor.qIdx,
-            rIdx,
-            chartIdx: cursor.chartIdx || 0,
-            stepsDone: step + 1,
-            pageToken: popData.nextPageToken,
-            offset: 0,
-          };
-        } else if (rIdx + 1 < POPULAR_REGION_CODES.length) {
+        if (rIdx + 1 < POPULAR_REGION_CODES.length) {
           nextCursor = {
             mode: 'api_popular',
             qIdx: cursor.qIdx,
@@ -7341,6 +8981,115 @@ async function getUnifiedFeedYouTubePosts(
   };
 }
 
+// Mixed Social Discovery Feed (Real BD/IN/PK TikTok Reels, Instagram Photo Carousels, & Creators)
+app.get('/api/social/mixed', ah(async (req: Request, res: Response) => {
+  const currentUserId = (req as any).userId as string | undefined;
+  const page = Math.max(1, parseInt((req.query.page as string) || '1', 10) || 1);
+  const pageSize = Math.min(24, Math.max(2, parseInt((req.query.pageSize as string) || '10', 10) || 10));
+  const suppressedIds = await getSuppressedSetFromReq(req);
+  const excludeIds = getExcludeSetFromReq(req);
+  const seed = getSeedFromReq(req);
+  const profile = currentUserId ? await db.getRecommendationProfile(currentUserId) : null;
+  const hiddenCreators = new Set<string>(profile?.hiddenCreators || []);
+  const notInterestedIds = new Set<string>(profile?.notInterestedIds || []);
+
+  const [{ posts: rawSocialPosts, creators: socialCreators }, allUsers] = await Promise.all([
+    fetchMixedSocialDiscoveryFeed(),
+    db.getAllUsers().catch(() => []),
+  ]);
+
+  const filteredPosts = rawSocialPosts.filter((p) => {
+    const ext = p.externalId || '';
+    if (suppressedIds.has(p.id) || (ext && suppressedIds.has(ext))) return false;
+    if (excludeIds.has(p.id) || (ext && excludeIds.has(ext))) return false;
+    if (notInterestedIds.has(p.id) || (ext && notInterestedIds.has(ext))) return false;
+    if (hiddenCreators.has(p.author.id)) return false;
+    return true;
+  });
+
+  const seedHash = Array.from(seed || 'ml').reduce((acc, ch) => (acc * 31 + ch.charCodeAt(0)) >>> 0, 7);
+  // Bucket into tiktok / instagram / facebook and re-interleave cleanly 1:1:1 so every page has equal platform representation
+  const tkList = filteredPosts.filter((p) => p.source === 'tiktok');
+  const igList = filteredPosts.filter((p) => p.source === 'instagram');
+  const fbList = filteredPosts.filter((p) => p.source === 'facebook');
+  const rotateList = <T,>(arr: T[], step: number) =>
+    arr.length > 1 ? arr.map((_, i) => arr[(i + (step % arr.length)) % arr.length]) : arr;
+  const rTk = rotateList(tkList, seedHash);
+  const rIg = rotateList(igList, seedHash);
+  const rFb = rotateList(fbList, seedHash);
+  const balancedPosts: Post[] = [];
+  const maxB = Math.max(rTk.length, rIg.length, rFb.length);
+  for (let i = 0; i < maxB; i++) {
+    if (i < rTk.length) balancedPosts.push(rTk[i]);
+    if (i < rIg.length) balancedPosts.push(rIg[i]);
+    if (i < rFb.length) balancedPosts.push(rFb[i]);
+  }
+
+  const start = (page - 1) * pageSize;
+  const slice = balancedPosts.slice(start, start + pageSize);
+  const hasMore = start + pageSize < balancedPosts.length;
+
+  const creators: SocialDiscoveryCreator[] = [];
+  const seenCreators = new Set<string>();
+  // Include real MOTHERLAND creators + balanced social creators (TikTok / Instagram / Facebook)
+  const mlCreators: SocialDiscoveryCreator[] = [];
+  for (const u of allUsers) {
+    if (u.deactivated || u.id === currentUserId) continue;
+    if (seenCreators.has(u.id)) continue;
+    seenCreators.add(u.id);
+    mlCreators.push({
+      id: u.id,
+      displayName: u.displayName,
+      username: u.username,
+      avatar: u.avatar || '',
+      source: 'motherland',
+      bio: u.bio,
+      followersCount: 0,
+    });
+  }
+  const socialOnly = socialCreators.filter((c) => !seenCreators.has(c.id));
+  let mi = 0;
+  let sci = 0;
+  while (creators.length < 30 && (mi < mlCreators.length || sci < socialOnly.length)) {
+    if (mi < mlCreators.length) creators.push(mlCreators[mi++]);
+    for (let k = 0; k < 3 && sci < socialOnly.length && creators.length < 30; k++) {
+      creators.push(socialOnly[sci++]);
+    }
+  }
+
+  res.json({
+    posts: slice,
+    creators,
+    page,
+    hasMore,
+    total: balancedPosts.length,
+  });
+}));
+
+// Creator Profile & Full Video List (TikTok, Instagram, Facebook)
+app.get('/api/social/creator', ah(async (req: Request, res: Response) => {
+  const rawSource = String(req.query.source || 'tiktok').toLowerCase().trim();
+  const source: 'tiktok' | 'instagram' | 'facebook' =
+    rawSource === 'instagram' ? 'instagram' : rawSource === 'facebook' ? 'facebook' : 'tiktok';
+  const username = String(req.query.username || '').trim();
+  const userId = String(req.query.userId || '').trim();
+  const displayName = String(req.query.displayName || '').trim();
+  const avatar = String(req.query.avatar || '').trim();
+
+  if (!username && !userId && !displayName) {
+    return res.status(400).json({ error: 'MISSING_CREATOR', message: 'Creator handle or ID is required.' });
+  }
+
+  const data = await fetchSocialCreatorProfileAndVideos({
+    source,
+    username,
+    userId,
+    displayName,
+    avatar,
+  });
+  res.json(data);
+}));
+
 // 2. Posts & Unified Feed (Global Mixed 30-Category Discovery + 17-Signal AI Personalization + Cursor Pagination + 7-Day Suppression)
 app.get('/api/posts', ah(async (req: Request, res: Response) => {
   const currentUserId = (req as any).userId as string | undefined;
@@ -7364,11 +9113,22 @@ app.get('/api/posts', ah(async (req: Request, res: Response) => {
     if (!currentUserId) {
       return res.json({ posts: [], total: 0, page, hasMore: false, nextYtCursor: null });
     }
-    const savedIds = new Set(await db.getUserSavedPostIds(currentUserId));
+    const savedIds = await db.getUserSavedPostIds(currentUserId);
+    const savedSet = new Set(savedIds);
     const visibleSaved: Post[] = [];
+    const seenSavedIds = new Set<string>();
     for (const p of rawPosts) {
-      if (savedIds.has(p.id) && (await db.canViewerSeePost(currentUserId, p))) {
+      if (savedSet.has(p.id) && (await db.canViewerSeePost(currentUserId, p))) {
         visibleSaved.push(p);
+        seenSavedIds.add(p.id);
+      }
+    }
+    for (const sid of savedIds) {
+      if (seenSavedIds.has(sid)) continue;
+      const socialPost = findSocialPostById(sid);
+      if (socialPost) {
+        visibleSaved.push(socialPost);
+        seenSavedIds.add(sid);
       }
     }
     const savedPosts = await db.hydratePostsForUserBatch(visibleSaved, currentUserId);
@@ -7499,6 +9259,19 @@ app.get('/api/posts', ah(async (req: Request, res: Response) => {
 
     const hasMoreMl = mlStart + hydratedMotherland.length < visibleMotherland.length;
     const hasMore = hasMoreMl || Boolean(ytRes.nextYtCursor);
+    if (page === 1) {
+      const topVideos = unifiedPosts
+        .filter((p) => (p.source === 'youtube' && p.externalId) || (p.mediaType === 'video' && p.mediaUrl))
+        .slice(0, 2)
+        .map((p) => ({
+          videoId: p.id,
+          youtubeId: p.externalId,
+          mediaUrl: p.source !== 'youtube' ? p.mediaUrl : undefined,
+          title: p.content,
+          creatorName: p.author?.displayName,
+        }));
+      prewarmFeedVideosBackground(topVideos);
+    }
     res.json({
       posts: unifiedPosts,
       total: unifiedPosts.length,
@@ -7637,16 +9410,17 @@ app.post('/api/posts/:id/react', ah(async (req: Request, res: Response) => {
   }
 
   const result = await db.toggleReaction(postId, user.id, reactionType);
-  if (result.isLiked && post) {
+  if (result.isLiked) {
+    const snap = req.body || {};
     void db.recordRecommendationSignal(user.id, {
       signalType: 'like',
       postId,
-      creatorId: post.author.id,
-      creatorName: post.author.displayName,
-      categoryId: post.categoryId,
-      subcategory: post.subcategory,
-      title: post.content,
-      tags: post.hashtags,
+      creatorId: post?.author?.id || (snap.creatorId ? String(snap.creatorId) : undefined),
+      creatorName: post?.author?.displayName || (snap.creatorName ? String(snap.creatorName) : undefined),
+      categoryId: post?.categoryId,
+      subcategory: post?.subcategory,
+      title: post?.content || (snap.title ? String(snap.title).slice(0, 300) : undefined),
+      tags: post?.hashtags,
     }).catch(() => {});
   }
 
@@ -7697,17 +9471,20 @@ app.get('/api/posts/:id/comments', ah(async (req: Request, res: Response) => {
 app.post('/api/posts/:id/comments', ah(async (req: Request, res: Response) => {
   const user = requireAuth(req, res);
   if (!user) return;
-  const { text, parentId } = req.body;
-  if (!text || !text.trim()) {
+  const { text, parentId, creatorId, creatorName, title } = req.body || {};
+  if (!text || !String(text).trim()) {
     return res.status(400).json({ error: 'Comment text cannot be empty' });
   }
 
-  const postId = req.params.id;
+  const postId = String(req.params.id || '').trim();
+  if (!postId) {
+    return res.status(400).json({ error: 'Invalid post ID' });
+  }
   const post = await db.findPostById(postId);
-  if (!post) {
+  if (!post && postId.startsWith('post_')) {
     return res.status(404).json({ error: 'Post not found' });
   }
-  if (!(await db.canViewerSeePost(user.id, post))) {
+  if (post && !(await db.canViewerSeePost(user.id, post))) {
     return res.status(403).json({ error: 'Not authorized to comment on this post' });
   }
 
@@ -7720,7 +9497,7 @@ app.post('/api/posts/:id/comments', ah(async (req: Request, res: Response) => {
     userDisplayName: user.displayName,
     userUsername: user.username,
     userAvatar: user.avatar,
-    text: text.trim().slice(0, 2000),
+    text: String(text).trim().slice(0, 2000),
     createdAt: new Date().toISOString(),
     likesCount: 0,
     isLiked: false,
@@ -7730,15 +9507,15 @@ app.post('/api/posts/:id/comments', ah(async (req: Request, res: Response) => {
   void db.recordRecommendationSignal(user.id, {
     signalType: 'comment',
     postId,
-    creatorId: post.author.id,
-    creatorName: post.author.displayName,
-    categoryId: post.categoryId,
-    subcategory: post.subcategory,
-    title: post.content,
-    tags: post.hashtags,
+    creatorId: post?.author?.id || (creatorId ? String(creatorId) : undefined),
+    creatorName: post?.author?.displayName || (creatorName ? String(creatorName) : undefined),
+    categoryId: post?.categoryId,
+    subcategory: post?.subcategory,
+    title: post?.content || (title ? String(title).slice(0, 300) : String(text).trim().slice(0, 200)),
+    tags: post?.hashtags,
   }).catch(() => {});
 
-  if (post.author.id !== user.id) {
+  if (post && post.author.id !== user.id) {
     const notif = {
       id: `notif_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
       recipientId: post.author.id,
@@ -7751,7 +9528,7 @@ app.post('/api/posts/:id/comments', ah(async (req: Request, res: Response) => {
         username: user.username,
       },
       title: cleanParentId ? 'New Reply on Post' : 'New Comment',
-      body: `${user.displayName} commented: "${text.trim().slice(0, 60)}"`,
+      body: `${user.displayName} commented: "${String(text).trim().slice(0, 60)}"`,
       targetId: postId,
       targetType: 'post' as const,
       isRead: false,
@@ -7823,22 +9600,52 @@ app.post('/api/posts/:id/save', ah(async (req: Request, res: Response) => {
   res.json({ isSaved });
 }));
 
-// Share Post to Feed
+// Share Post to Feed (supports both native MOTHERLAND posts and external TikTok/Instagram/YouTube items)
 app.post('/api/posts/:id/share', ah(async (req: Request, res: Response) => {
   const user = requireAuth(req, res);
   if (!user) return;
-  const postId = req.params.id;
-  const { caption } = req.body || {};
+  const postId = String(req.params.id || '').trim();
+  const { caption, postSnapshot } = req.body || {};
 
-  const original = await db.findPostById(postId);
-  if (!original) {
-    return res.json({ success: true, shares: 1 });
-  }
-  if (!(await db.canViewerSeePost(user.id, original))) {
+  const nativeOriginal = await db.findPostById(postId);
+  if (nativeOriginal && !(await db.canViewerSeePost(user.id, nativeOriginal))) {
     return res.status(403).json({ error: 'Not authorized to share this post' });
   }
 
-  const sharesCount = await db.incrementPostShare(postId);
+  const resolvedSourcePost: Post | undefined =
+    nativeOriginal ||
+    findSocialPostById(postId) ||
+    (postSnapshot && typeof postSnapshot === 'object'
+      ? ({
+          id: String(postSnapshot.id || postId),
+          source: (postSnapshot.source || 'youtube') as PlatformSource,
+          externalId: postSnapshot.externalId ? String(postSnapshot.externalId) : undefined,
+          author: {
+            id: String(postSnapshot.author?.id || postId),
+            displayName: String(postSnapshot.author?.displayName || 'Creator'),
+            username: String(postSnapshot.author?.username || 'creator'),
+            avatar: String(postSnapshot.author?.avatar || ''),
+            isVerified: Boolean(postSnapshot.author?.isVerified),
+          },
+          content: String(postSnapshot.content || ''),
+          mediaType: (postSnapshot.mediaType === 'video' || postSnapshot.mediaType === 'image'
+            ? postSnapshot.mediaType
+            : 'none') as Post['mediaType'],
+          mediaUrl: postSnapshot.mediaUrl ? String(postSnapshot.mediaUrl) : undefined,
+          images: Array.isArray(postSnapshot.images) ? postSnapshot.images.map(String) : undefined,
+          thumbnailUrl: postSnapshot.thumbnailUrl ? String(postSnapshot.thumbnailUrl) : undefined,
+          createdAt: String(postSnapshot.createdAt || new Date().toISOString()),
+          hashtags: [],
+          audience: 'public',
+          stats: { likes: 0, comments: 0, shares: 0, views: 0 },
+        } as Post)
+      : undefined);
+
+  if (!resolvedSourcePost) {
+    return res.json({ success: true, shares: 1 });
+  }
+
+  const sharesCount = nativeOriginal ? await db.incrementPostShare(postId) : (resolvedSourcePost.stats?.shares || 0) + 1;
   const sharedPost: Post = {
     id: `post_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
     source: 'motherland',
@@ -7852,16 +9659,16 @@ app.post('/api/posts/:id/share', ah(async (req: Request, res: Response) => {
     content: caption ? String(caption).trim() : '',
     mediaType: 'none',
     sharedPost: {
-      id: original.id,
-      source: original.source,
-      externalId: original.externalId,
-      author: original.author,
-      content: original.content,
-      mediaType: original.mediaType,
-      mediaUrl: original.mediaUrl,
-      images: original.images,
-      thumbnailUrl: original.thumbnailUrl,
-      createdAt: original.createdAt,
+      id: resolvedSourcePost.id,
+      source: resolvedSourcePost.source,
+      externalId: resolvedSourcePost.externalId,
+      author: resolvedSourcePost.author,
+      content: resolvedSourcePost.content,
+      mediaType: resolvedSourcePost.mediaType,
+      mediaUrl: resolvedSourcePost.mediaUrl,
+      images: resolvedSourcePost.images,
+      thumbnailUrl: resolvedSourcePost.thumbnailUrl,
+      createdAt: resolvedSourcePost.createdAt,
     },
     hashtags: [],
     audience: 'public',
@@ -7875,11 +9682,18 @@ app.post('/api/posts/:id/share', ah(async (req: Request, res: Response) => {
   };
 
   await db.addPost(sharedPost);
+  void db.recordRecommendationSignal(user.id, {
+    signalType: 'share',
+    postId,
+    creatorId: resolvedSourcePost.author?.id,
+    creatorName: resolvedSourcePost.author?.displayName,
+    title: resolvedSourcePost.content,
+  }).catch(() => {});
 
-  if (original.author.id !== user.id) {
+  if (nativeOriginal && nativeOriginal.author.id !== user.id) {
     const notif = {
       id: `notif_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
-      recipientId: original.author.id,
+      recipientId: nativeOriginal.author.id,
       category: 'motherland' as const,
       type: 'like' as const,
       sender: {
@@ -7896,7 +9710,7 @@ app.post('/api/posts/:id/share', ah(async (req: Request, res: Response) => {
       createdAt: new Date().toISOString(),
     };
     await db.addNotification(notif);
-    sendWsToUser(original.author.id, 'notification:new', notif);
+    sendWsToUser(nativeOriginal.author.id, 'notification:new', notif);
   }
 
   res.status(201).json({
@@ -8242,20 +10056,36 @@ app.get('/api/videos/shorts', ah(async (req: Request, res: Response) => {
         nextCursor = { mode: 'api_popular', qIdx: 0, rIdx: 0, pageToken: '', offset: 0 };
       }
     } else if (cursor.mode === 'api_popular') {
-      const rIdx = Math.max(0, Number(cursor.rIdx) || 0);
+      const rIdx = Math.max(0, Number(cursor.rIdx) || 0) % POPULAR_REGION_CODES.length;
       const regionCode = POPULAR_REGION_CODES[rIdx] || 'BD';
+      const batchRegions = Array.from(new Set(['BD', 'IN', 'PK', regionCode])).slice(0, 3);
       try {
-        const popData = await fetchFromYouTubeApi('videos', {
-          part: 'snippet,contentDetails,statistics',
-          chart: 'mostPopular',
-          maxResults: '25',
-          regionCode,
-          ...(cursor.pageToken ? { pageToken: cursor.pageToken } : {}),
-        });
-        const channelMetaMap = await fetchChannelMetaMap(
-          (popData.items || []).map((item: any) => item.snippet?.channelId || '').filter(Boolean)
+        const popSettled = await Promise.allSettled(
+          batchRegions.map((reg, idx) =>
+            fetchFromYouTubeApi('videos', {
+              part: 'snippet,contentDetails,statistics',
+              chart: 'mostPopular',
+              maxResults: '12',
+              regionCode: reg,
+              ...(idx === 0 && cursor.pageToken ? { pageToken: cursor.pageToken } : {}),
+            })
+          )
         );
-        for (const item of popData.items || []) {
+        const lists: any[][] = [];
+        for (const r of popSettled) {
+          if (r.status === 'fulfilled') lists.push(r.value?.items || []);
+        }
+        const rawCombined: any[] = [];
+        const maxL = lists.reduce((m, l) => Math.max(m, l.length), 0);
+        for (let li = 0; li < maxL; li++) {
+          for (const l of lists) {
+            if (li < l.length) rawCombined.push(l[li]);
+          }
+        }
+        const channelMetaMap = await fetchChannelMetaMap(
+          rawCombined.map((item: any) => item.snippet?.channelId || '').filter(Boolean)
+        );
+        for (const item of rawCombined) {
           if (seenYtIds.has(item.id) || suppressed.has(item.id)) continue;
           const dur = parseIsoDurationToSeconds(item.contentDetails?.duration);
           if (!Number.isFinite(dur) || dur <= 0 || dur > 180) continue;
@@ -8272,8 +10102,6 @@ app.get('/api/videos/shorts', ah(async (req: Request, res: Response) => {
         }
         if (rIdx + 1 < POPULAR_REGION_CODES.length) {
           nextCursor = { mode: 'api_popular', qIdx: 0, rIdx: rIdx + 1, pageToken: '', offset: 0 };
-        } else if (popData.nextPageToken) {
-          nextCursor = { mode: 'api_popular', qIdx: 0, rIdx, pageToken: popData.nextPageToken, offset: 0 };
         } else {
           nextCursor = { mode: 'catalog', qIdx: 0, rIdx: 0, pageToken: '', offset: 0 };
         }
@@ -8376,6 +10204,17 @@ app.get('/api/videos/shorts', ah(async (req: Request, res: Response) => {
   const merged = [...localSlice, ...distributedYtShorts.filter((s) => !seen.has(s.id))];
   const nextPageToken = nextCursor ? encodeFeedCursor(nextCursor) : null;
   const hasMore = localStart + localSlice.length < filteredLocal.length || Boolean(nextPageToken);
+  if (page === 1) {
+    prewarmFeedVideosBackground(
+      merged.slice(0, 2).map((s) => ({
+        videoId: s.id,
+        youtubeId: s.youtubeId,
+        mediaUrl: s.source !== 'youtube' ? s.videoUrl : undefined,
+        title: s.title,
+        creatorName: s.creator?.name,
+      }))
+    );
+  }
   res.json({
     shorts: merged,
     page,
@@ -8523,6 +10362,10 @@ app.get('/api/helper-bd/stream', ah(async (req: Request, res: Response) => {
   await proxyHelperBdStream(req, res);
 }));
 
+app.get('/api/helper-bd/resolve-stream', ah(async (req: Request, res: Response) => {
+  await streamResolvedSocialVideo(req, res);
+}));
+
 // MOTHERLAND-Native Video, Short & Post Deep-Link Resolver
 app.get('/api/videos/resolve/:videoId', ah(async (req: Request, res: Response) => {
   const rawId = decodeURIComponent(String(req.params.videoId || '')).trim();
@@ -8600,6 +10443,71 @@ app.get('/api/videos/resolve/:videoId', ah(async (req: Request, res: Response) =
     );
   if (matchedLong && preferredType !== 'short') {
     return res.json({ found: true, kind: 'long', video: matchedLong });
+  }
+
+  // 3b. Check cached TikTok / Instagram / Social videos & posts
+  const matchedSocial = findSocialPostById(rawId);
+  if (matchedSocial) {
+    const hydratedSocial = await db.hydratePostForUser(matchedSocial, currentUserId);
+    if (preferredType === 'post') {
+      return res.json({ found: true, kind: 'post', post: hydratedSocial });
+    }
+    const durParts = String(matchedSocial.videoDuration || '0:24').split(':');
+    const durSec = durParts.length === 2 ? Number(durParts[0]) * 60 + Number(durParts[1]) : Number(durParts[0]) || 24;
+    const isShortKind = preferredType === 'short' || (preferredType !== 'long' && preferredType !== 'video');
+    const shortObj: ShortVideo = {
+      id: matchedSocial.id,
+      source: matchedSocial.source,
+      videoUrl: matchedSocial.mediaUrl || '',
+      thumbnailUrl: matchedSocial.thumbnailUrl || '',
+      title: matchedSocial.content || `${matchedSocial.author.displayName} Video`,
+      caption: matchedSocial.content || '',
+      hashtags: matchedSocial.hashtags || [],
+      durationSeconds: Math.max(5, durSec),
+      aspectRatio: matchedSocial.mediaAspectRatio === '16:9' ? '16:9' : '9:16',
+      creator: {
+        id: matchedSocial.author.id,
+        name: matchedSocial.author.displayName,
+        username: matchedSocial.author.username,
+        avatar: matchedSocial.author.avatar,
+        isVerified: matchedSocial.author.isVerified,
+      },
+      stats: {
+        likes: hydratedSocial.stats.likes || 0,
+        comments: hydratedSocial.stats.comments || 0,
+        shares: hydratedSocial.stats.shares || 0,
+        views: hydratedSocial.stats.views || 0,
+      },
+      createdAt: matchedSocial.createdAt,
+    };
+    const longObj: LongVideo = {
+      id: matchedSocial.id,
+      source: matchedSocial.source,
+      videoUrl: matchedSocial.mediaUrl || '',
+      thumbnailUrl: matchedSocial.thumbnailUrl || '',
+      title: matchedSocial.content || `${matchedSocial.author.displayName} Video`,
+      description: matchedSocial.content || '',
+      duration: matchedSocial.videoDuration || '0:24',
+      channel: {
+        id: matchedSocial.author.id,
+        title: matchedSocial.author.displayName,
+        avatar: matchedSocial.author.avatar,
+        isVerified: matchedSocial.author.isVerified,
+      },
+      stats: {
+        views: hydratedSocial.stats.views || 0,
+        likes: hydratedSocial.stats.likes || 0,
+        comments: hydratedSocial.stats.comments || 0,
+      },
+      publishedAt: matchedSocial.createdAt,
+    };
+    return res.json({
+      found: true,
+      kind: isShortKind ? 'short' : 'long',
+      short: isShortKind ? shortObj : undefined,
+      video: longObj,
+      post: hydratedSocial,
+    });
   }
 
   // 4. Resolve real metadata via YouTube Data API v3 for YouTube video/short links
@@ -8846,15 +10754,48 @@ app.post('/api/videos/save', ah(async (req: Request, res: Response) => {
   res.json(result);
 }));
 
+app.get('/api/videos/interactions', ah(async (req: Request, res: Response) => {
+  const currentUserId = (req as any).userId as string | undefined;
+  const rawIds = String(req.query.ids || '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .slice(0, 80);
+  const state = await db.getBatchInteractionState(rawIds, currentUserId);
+  const likedSet = new Set(state.likedIds || []);
+  const savedSet = new Set(state.savedIds || []);
+  const interactions: Record<string, { liked: boolean; likes: number; saved: boolean; comments: number }> = {};
+  for (const id of rawIds) {
+    interactions[id] = {
+      liked: likedSet.has(id),
+      likes: Number(state.likeCounts?.[id] ?? 0),
+      saved: savedSet.has(id),
+      comments: Number(state.commentCounts?.[id] ?? 0),
+    };
+  }
+  res.json({ ...state, interactions });
+}));
+
 app.get('/api/saved', ah(async (req: Request, res: Response) => {
   const user = requireAuth(req, res);
   if (!user) return;
-  const savedPostIds = new Set(await db.getUserSavedPostIds(user.id));
+  const savedIds = await db.getUserSavedPostIds(user.id);
+  const savedPostIdSet = new Set(savedIds);
   const allPosts = await db.getAllPosts();
   const visibleSaved: Post[] = [];
+  const seenSaved = new Set<string>();
   for (const p of allPosts) {
-    if (savedPostIds.has(p.id) && (await db.canViewerSeePost(user.id, p))) {
+    if (savedPostIdSet.has(p.id) && (await db.canViewerSeePost(user.id, p))) {
       visibleSaved.push(p);
+      seenSaved.add(p.id);
+    }
+  }
+  for (const sid of savedIds) {
+    if (seenSaved.has(sid)) continue;
+    const socialPost = findSocialPostById(sid);
+    if (socialPost) {
+      visibleSaved.push(socialPost);
+      seenSaved.add(sid);
     }
   }
   const posts = await db.hydratePostsForUserBatch(visibleSaved, user.id);
@@ -9146,6 +11087,73 @@ app.post('/api/users/:id/follow', ah(async (req: Request, res: Response) => {
     targetFollowersCount: updatedTarget.followersCount,
     targetFollowingCount: updatedTarget.followingCount,
   });
+}));
+
+// Universal Creator Support / Follow (MOTHERLAND, YouTube, TikTok, Instagram, Facebook)
+app.get('/api/creators/following', ah(async (req: Request, res: Response) => {
+  const user = requireAuth(req, res);
+  if (!user) return;
+  const creators = await db.getFollowedCreators(user.id);
+  res.json({ creators });
+}));
+
+app.post('/api/creators/follow', ah(async (req: Request, res: Response) => {
+  const user = requireAuth(req, res);
+  if (!user) return;
+  const { creatorId, source, displayName, username, avatar, channelId } = req.body || {};
+  const cleanId = String(creatorId || channelId || username || '').trim();
+  const cleanName = String(displayName || username || '').trim();
+  if (!cleanId && !cleanName) {
+    return res.status(400).json({ error: 'creatorId or displayName is required' });
+  }
+  const validSources: PlatformSource[] = ['motherland', 'youtube', 'tiktok', 'instagram', 'facebook'];
+  const resolvedSource: PlatformSource = validSources.includes(source) ? source : 'motherland';
+
+  const result = await db.toggleFollowCreator(user.id, {
+    creatorId: cleanId || cleanName,
+    source: resolvedSource,
+    displayName: cleanName || cleanId,
+    username: username ? String(username) : undefined,
+    avatar: avatar ? String(avatar) : undefined,
+    channelId: channelId ? String(channelId) : undefined,
+  });
+
+  if (result.isFollowing) {
+    void db.recordRecommendationSignal(user.id, {
+      signalType: 'follow',
+      creatorId: channelId || cleanId,
+      creatorName: cleanName || cleanId,
+    }).catch(() => {});
+
+    if (resolvedSource === 'motherland' && cleanId && cleanId !== user.id) {
+      const targetUser = await db.findUserById(cleanId);
+      if (targetUser) {
+        const notif = {
+          id: `notif_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
+          recipientId: targetUser.id,
+          category: 'motherland' as const,
+          type: 'follow' as const,
+          sender: {
+            id: user.id,
+            displayName: user.displayName,
+            avatar: user.avatar,
+            username: user.username,
+          },
+          title: 'New Supporter',
+          body: `${user.displayName} started supporting you on MOTHERLAND.`,
+          targetId: user.id,
+          targetType: 'profile' as const,
+          isRead: false,
+          createdAt: new Date().toISOString(),
+        };
+        await db.addNotification(notif);
+        sendWsToUser(targetUser.id, 'notification:new', notif);
+      }
+    }
+  }
+
+  const creators = await db.getFollowedCreators(user.id);
+  res.json({ ...result, creators });
 }));
 
 app.get('/api/users/:id/network', ah(async (req: Request, res: Response) => {
@@ -11732,9 +13740,77 @@ app.use(['/api', '/uploads'], (err: any, _req: Request, res: Response, _next: Ne
 // VITE DEV SERVER OR STATIC ASSET SERVING
 // ==========================================
 
+async function syncOwnerCredentialsFromEnv(): Promise<void> {
+  const ownerNumber = (process.env.OWNER_LOGIN_NUMBER || '').trim();
+  const ownerPassword = (process.env.OWNER_PASSWORD || '').trim();
+  const ownerEmail = (process.env.OWNER_EMAIL || '').trim().toLowerCase();
+  if (!ownerNumber && !ownerPassword && !ownerEmail) return;
+
+  const allUsers = await db.getAllUsers();
+  const existingOwner = allUsers.find((u) => u.role === 'owner');
+  if (existingOwner) {
+    const updates: Partial<UserAccount> = { isVerified: true };
+    if (ownerNumber) {
+      updates.phoneNumber = ownerNumber;
+      updates.isPhoneVerified = true;
+    }
+    if (ownerEmail) {
+      updates.googleEmail = ownerEmail;
+      if (!existingOwner.email) updates.email = ownerEmail;
+      updates.isEmailVerified = true;
+    }
+    if (ownerPassword && ownerPassword.length >= 6) {
+      const { hash, salt, iterations } = hashPassword(ownerPassword);
+      updates.passwordHash = hash;
+      updates.passwordSalt = salt;
+      updates.passwordIterations = iterations;
+      updates.hasPassword = true;
+    }
+    await db.updateUser(existingOwner.id, updates);
+  } else if (ownerPassword && ownerPassword.length >= 6) {
+    const { hash, salt, iterations } = hashPassword(ownerPassword);
+    const nowIso = new Date().toISOString();
+    await db.createUser({
+      id: `usr_owner_${Date.now()}`,
+      username: 'motherland',
+      email: ownerEmail || '',
+      googleEmail: ownerEmail || undefined,
+      phoneNumber: ownerNumber || undefined,
+      passwordHash: hash,
+      passwordSalt: salt,
+      passwordIterations: iterations,
+      hasPassword: true,
+      authProvider: 'password',
+      authProviders: ['password', 'google'],
+      displayName: 'Motherland',
+      avatar: '',
+      coverImage: '',
+      bio: 'Welcome to MOTHERLAND',
+      joinedDate: 'November 2026',
+      isVerified: true,
+      role: 'owner',
+      isEmailVerified: Boolean(ownerEmail),
+      isPhoneVerified: Boolean(ownerNumber),
+      twoFactorEnabled: false,
+      isPrivate: false,
+      privacy: {
+        profileVisibility: 'public',
+        showOnlineStatus: true,
+        allowDirectMessages: 'everyone',
+        showContactInfo: true,
+      },
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    });
+  }
+}
+
 async function startServer() {
   // Initialize active database backend (PostgreSQL + migrations OR persistent JSON adapter)
   await initDatabase();
+  await syncOwnerCredentialsFromEnv().catch((err) => {
+    console.warn('[MOTHERLAND] Owner env sync skipped:', err?.message || err);
+  });
 
   const isDev = process.env.NODE_ENV !== 'production';
   const httpServer = http.createServer(app);
@@ -12309,6 +14385,8 @@ async function startServer() {
     console.log(
       `[MOTHERLAND] Super App Engine (HTTP + WebSocket | DB=${selectDatabaseDriver()} | S3=${isS3Configured() ? 'enabled' : 'disabled'}) running on http://0.0.0.0:${PORT}`
     );
+    // Warm mixed social feed & creators cache immediately in background
+    void fetchMixedSocialDiscoveryFeed().catch(() => {});
   });
 }
 

@@ -13,10 +13,14 @@ import {
   Film,
   Flame,
   AlertCircle,
+  Music2,
+  Camera,
+  Globe,
 } from 'lucide-react';
 import { api } from '../api';
 import type { LongVideo, PlatformSource, Post, ShortVideo, UserProfile } from '../types';
 import { useBackHandler } from '../hooks/useBackNavigation';
+import { warmVideoStreamFast } from '../utils/instantVideoPreloader';
 
 export interface CreatorProfileTarget {
   userId?: string;
@@ -73,13 +77,49 @@ export const CreatorProfileModal: React.FC<CreatorProfileModalProps> = ({
   const [ytChannel, setYtChannel] = useState<YouTubeChannelDetails | null>(null);
   const [ytVideos, setYtVideos] = useState<(LongVideo & { isShort?: boolean })[]>([]);
   const [ytSmallVideos, setYtSmallVideos] = useState<(LongVideo & { isShort?: boolean })[]>([]);
+  const [ytNextPageToken, setYtNextPageToken] = useState<string | null>(null);
+  const [ytLoadingMore, setYtLoadingMore] = useState(false);
   const [ytSubscribed, setYtSubscribed] = useState(false);
   const [ytActiveTab, setYtActiveTab] = useState<'videos' | 'small'>('videos');
   const [ytNotice, setYtNotice] = useState('');
+  const [mlLoadingMore, setMlLoadingMore] = useState(false);
+
+  const [socialCreator, setSocialCreator] = useState<{
+    id: string;
+    source: 'tiktok' | 'instagram' | 'facebook';
+    displayName: string;
+    username: string;
+    avatar: string;
+    bio: string;
+    isVerified: boolean;
+    followerCount: number;
+    followingCount: number;
+    heartCount: number;
+    videoCount: number;
+    profileUrl: string;
+  } | null>(null);
+  const [socialVideos, setSocialVideos] = useState<
+    Array<{
+      id: string;
+      title: string;
+      thumbnailUrl: string;
+      videoUrl: string;
+      duration: string;
+      durationSeconds: number;
+      aspectRatio?: '9:16' | '16:9';
+      views: number;
+      likes: number;
+      comments: number;
+      shares: number;
+      createdAt: string;
+      source: 'tiktok' | 'instagram' | 'facebook';
+    }>
+  >([]);
 
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState('');
   const [togglingSupport, setTogglingSupport] = useState(false);
+  const [socialFollowing, setSocialFollowing] = useState(false);
 
   useBackHandler('creator-profile-modal', Boolean(target), onClose, 64);
 
@@ -93,6 +133,8 @@ export const CreatorProfileModal: React.FC<CreatorProfileModalProps> = ({
       setYtSmallVideos([]);
       setYtSubscribed(false);
       setYtNotice('');
+      setSocialCreator(null);
+      setSocialVideos([]);
       setLoadError('');
       return;
     }
@@ -111,10 +153,17 @@ export const CreatorProfileModal: React.FC<CreatorProfileModalProps> = ({
       }
       setProfile(null);
       setPosts([]);
+      setSocialCreator(null);
+      setSocialVideos([]);
       setYtActiveTab('videos');
+
+      setYtNextPageToken(null);
+      setYtLoadingMore(false);
+      setMlLoadingMore(false);
 
       Promise.all([
         api.getYouTubeChannel(channelId),
+        api.getFollowedCreators().catch(() => ({ creators: [] })),
         api.getYouTubeSubscriptionStatus(channelId).catch(() => ({
           connected: false,
           hasScope: false,
@@ -122,17 +171,120 @@ export const CreatorProfileModal: React.FC<CreatorProfileModalProps> = ({
           subscriptionId: null,
         })),
       ])
-        .then(([channelRes, subStatus]) => {
+        .then(async ([channelRes, followedRes, subStatus]) => {
           if (!active) return;
+          const initialVideos = channelRes.videos || [];
+          const initialSmalls = channelRes.smallVideos || [];
           setYtChannel(channelRes.channel);
-          setYtVideos(channelRes.videos || []);
-          setYtSmallVideos(channelRes.smallVideos || []);
-          setYtSubscribed(Boolean(subStatus.subscribed));
+          setYtVideos(initialVideos);
+          setYtSmallVideos(initialSmalls);
+          const isFollowedInMl = (followedRes.creators || []).some(
+            (c) =>
+              c.source === 'youtube' &&
+              (c.creatorId === channelId ||
+                c.channelId === channelId ||
+                (channelRes.channel?.title &&
+                  c.displayName.toLowerCase() === channelRes.channel.title.toLowerCase()))
+          );
+          setYtSubscribed(Boolean(isFollowedInMl || subStatus.subscribed));
+          setLoading(false);
+
+          // Automatically paginate remaining uploads sequentially (up to 500 items) so creator libraries feel complete
+          let nextToken: string | null = channelRes.nextPageToken || null;
+          setYtNextPageToken(nextToken);
+          const seenIds = new Set<string>([
+            ...initialVideos.map((v) => v.id),
+            ...initialSmalls.map((v) => v.id),
+          ]);
+          let totalLoaded = seenIds.size;
+
+          if (nextToken) {
+            setYtLoadingMore(true);
+            try {
+              while (active && nextToken && totalLoaded < 500) {
+                const pageRes = await api.getYouTubeChannel(channelId, nextToken);
+                if (!active) break;
+                const newLongs = (pageRes.videos || []).filter((v) => {
+                  if (seenIds.has(v.id)) return false;
+                  seenIds.add(v.id);
+                  return true;
+                });
+                const newSmalls = (pageRes.smallVideos || []).filter((v) => {
+                  if (seenIds.has(v.id)) return false;
+                  seenIds.add(v.id);
+                  return true;
+                });
+                totalLoaded += newLongs.length + newSmalls.length;
+                if (newLongs.length > 0) {
+                  setYtVideos((prev) => [...prev, ...newLongs]);
+                }
+                if (newSmalls.length > 0) {
+                  setYtSmallVideos((prev) => [...prev, ...newSmalls]);
+                }
+                const prevToken: string = nextToken;
+                nextToken = pageRes.nextPageToken || null;
+                setYtNextPageToken(nextToken);
+                if (!nextToken || nextToken === prevToken || (newLongs.length === 0 && newSmalls.length === 0)) {
+                  if (!nextToken) setYtNextPageToken(null);
+                  break;
+                }
+              }
+            } catch {
+              // Keep already loaded videos cleanly on transient quota/network stop
+            } finally {
+              if (active) setYtLoadingMore(false);
+            }
+          }
         })
         .catch((err: any) => {
           if (!active) return;
           setYtChannel(null);
           setLoadError(err?.message || 'Unable to load YouTube channel details.');
+          setLoading(false);
+        });
+    } else if (target.source === 'tiktok' || target.source === 'instagram' || target.source === 'facebook') {
+      setYtChannel(null);
+      setYtVideos([]);
+      setYtSmallVideos([]);
+      setProfile(null);
+      setPosts([]);
+      setSocialCreator(null);
+      setSocialVideos([]);
+      setSocialFollowing(false);
+
+      Promise.all([
+        api.getSocialCreatorProfile({
+          source: target.source,
+          username: target.username,
+          userId: target.userId,
+          displayName: target.displayName,
+          avatar: target.avatar,
+        }),
+        api.getFollowedCreators().catch(() => ({ creators: [] })),
+      ])
+        .then(([res, followedRes]) => {
+          if (!active) return;
+          setSocialCreator(res.creator || null);
+          const list = Array.isArray(res.videos) ? res.videos : [];
+          setSocialVideos(list);
+          list.slice(0, 8).forEach((v) => {
+            if (v.videoUrl) warmVideoStreamFast(v.videoUrl);
+          });
+          const targetUsername = (res.creator?.username || target.username || '').toLowerCase().replace(/^@+/, '');
+          const targetId = (res.creator?.id || target.userId || '').toLowerCase();
+          const targetName = (res.creator?.displayName || target.displayName || '').toLowerCase();
+          const matchedFollow = (followedRes.creators || []).some(
+            (c) =>
+              c.source === target.source &&
+              ((targetId && c.creatorId.toLowerCase() === targetId) ||
+                (targetUsername && (c.username || '').toLowerCase().replace(/^@+/, '') === targetUsername) ||
+                (targetName && c.displayName.toLowerCase() === targetName))
+          );
+          setSocialFollowing(matchedFollow);
+        })
+        .catch((err: any) => {
+          if (!active) return;
+          setLoadError(err?.message || 'Unable to load creator videos right now.');
         })
         .finally(() => {
           if (active) setLoading(false);
@@ -141,22 +293,52 @@ export const CreatorProfileModal: React.FC<CreatorProfileModalProps> = ({
       setYtChannel(null);
       setYtVideos([]);
       setYtSmallVideos([]);
+      setSocialCreator(null);
+      setSocialVideos([]);
       api
         .getUserById(target.userId)
-        .then((res) => {
+        .then(async (res) => {
           if (!active) return;
+          const initialPosts = res.posts || [];
           setProfile(res.user);
-          setPosts(res.posts || []);
+          setPosts(initialPosts);
           setIsFollowing(Boolean(res.isFollowing));
+          setLoading(false);
+
+          // Automatically fetch all uploaded creator posts/videos sequentially across pages
+          const targetUid = res.user?.id || target.userId!;
+          const seenPostIds = new Set(initialPosts.map((p) => p.id));
+          let pageNum = 1;
+          let hasMore = true;
+          setMlLoadingMore(true);
+          try {
+            while (active && hasMore && seenPostIds.size < 500) {
+              const pageRes = await api.getUserPosts(targetUid, pageNum, 30);
+              if (!active) break;
+              const freshPosts = (pageRes.posts || []).filter((p) => {
+                if (seenPostIds.has(p.id)) return false;
+                seenPostIds.add(p.id);
+                return true;
+              });
+              if (freshPosts.length > 0) {
+                setPosts((prev) => [...prev, ...freshPosts]);
+              }
+              hasMore = Boolean(pageRes.hasMore);
+              pageNum += 1;
+              if (!pageRes.posts || pageRes.posts.length === 0) break;
+            }
+          } catch {
+            // Keep loaded posts cleanly
+          } finally {
+            if (active) setMlLoadingMore(false);
+          }
         })
         .catch((err: any) => {
           if (active) {
             setProfile(null);
             setLoadError(err?.message || 'Unable to load MOTHERLAND profile.');
+            setLoading(false);
           }
-        })
-        .finally(() => {
-          if (active) setLoading(false);
         });
     } else {
       setLoading(false);
@@ -165,17 +347,56 @@ export const CreatorProfileModal: React.FC<CreatorProfileModalProps> = ({
     return () => {
       active = false;
     };
-  }, [target?.userId, target?.channelId, target?.source]);
+  }, [target?.userId, target?.channelId, target?.username, target?.displayName, target?.source]);
 
   if (!target) return null;
 
   const isMotherland = target.source === 'motherland';
+  const isYouTube = target.source === 'youtube';
+  const isExternalSocial = !isMotherland && !isYouTube;
   const displayName = isMotherland
     ? profile?.displayName || target.displayName || 'Creator'
-    : ytChannel?.title || target.displayName || 'YouTube Channel';
-  const avatar = isMotherland ? profile?.avatar || target.avatar || '' : ytChannel?.avatar || target.avatar || '';
-  const username = isMotherland ? profile?.username || target.username || '' : ytChannel?.customUrl || '';
+    : isYouTube
+      ? ytChannel?.title || target.displayName || 'YouTube Channel'
+      : socialCreator?.displayName || target.displayName || target.username || 'Social Creator';
+  const avatar = isMotherland
+    ? profile?.avatar || target.avatar || ''
+    : isYouTube
+      ? ytChannel?.avatar || target.avatar || ''
+      : socialCreator?.avatar || target.avatar || '';
+  const username = isMotherland
+    ? profile?.username || target.username || ''
+    : isYouTube
+      ? ytChannel?.customUrl || ''
+      : socialCreator?.username || target.username || '';
   const isSelf = Boolean(currentUser && profile && currentUser.id === profile.id);
+
+  const handleToggleSocialSupport = async () => {
+    if (!currentUser) {
+      onOpenAuth();
+      return;
+    }
+    if (togglingSupport) return;
+    const creatorId =
+      socialCreator?.id || target.userId || target.username || target.displayName || '';
+    if (!creatorId) return;
+    setTogglingSupport(true);
+    try {
+      const res = await api.toggleFollowCreator({
+        creatorId,
+        source: target.source,
+        displayName,
+        username: username || undefined,
+        avatar: avatar || undefined,
+      });
+      setSocialFollowing(Boolean(res.isFollowing));
+      onSupportChanged?.();
+    } catch {
+      // ignore transient errors
+    } finally {
+      setTogglingSupport(false);
+    }
+  };
 
   const handleToggleMotherlandSupport = async () => {
     if (!currentUser) {
@@ -207,7 +428,7 @@ export const CreatorProfileModal: React.FC<CreatorProfileModalProps> = ({
   };
 
   const handleToggleYouTubeSupport = async () => {
-    const channelId = ytChannel?.id || target.channelId;
+    const channelId = ytChannel?.id || target.channelId || target.userId;
     if (!channelId || togglingSupport) return;
     if (!currentUser) {
       onOpenAuth();
@@ -216,15 +437,22 @@ export const CreatorProfileModal: React.FC<CreatorProfileModalProps> = ({
     setTogglingSupport(true);
     setYtNotice('');
     try {
-      const res = await api.subscribeYouTubeChannel(channelId, ytSubscribed ? 'unsubscribe' : 'subscribe');
-      if (res.success) {
-        setYtSubscribed(Boolean(res.subscribed));
-      }
+      const res = await api.toggleFollowCreator({
+        creatorId: channelId,
+        source: 'youtube',
+        displayName: ytChannel?.title || target.displayName || 'YouTube Creator',
+        username: (ytChannel?.customUrl || target.username || '').replace(/^@+/, ''),
+        avatar: ytChannel?.avatar || target.avatar || '',
+        channelId,
+      });
+      setYtSubscribed(Boolean(res.isFollowing));
+      onSupportChanged?.();
+      // Optional best-effort silent YouTube sync if user happens to have YouTube OAuth active
+      api
+        .subscribeYouTubeChannel(channelId, res.isFollowing ? 'subscribe' : 'unsubscribe')
+        .catch(() => {});
     } catch (err: any) {
-      setYtNotice(
-        err?.message ||
-          'YouTube subscription requires Google OAuth with YouTube authorization scope. Open the channel on YouTube below to subscribe directly.'
-      );
+      setYtNotice(err?.message || 'Unable to update Support status right now.');
     } finally {
       setTogglingSupport(false);
     }
@@ -274,11 +502,25 @@ export const CreatorProfileModal: React.FC<CreatorProfileModalProps> = ({
           <div className="flex items-center gap-2 min-w-0">
             {isMotherland ? (
               <Shield className="w-4 h-4 text-[var(--accent-primary)] shrink-0" />
+            ) : target.source === 'tiktok' ? (
+              <Music2 className="w-4 h-4 text-pink-400 shrink-0" />
+            ) : target.source === 'instagram' ? (
+              <Camera className="w-4 h-4 text-amber-400 shrink-0" />
+            ) : target.source === 'facebook' ? (
+              <Globe className="w-4 h-4 text-blue-400 shrink-0" />
             ) : (
               <Youtube className="w-4 h-4 text-red-500 shrink-0" />
             )}
             <span className="text-sm font-extrabold text-[var(--text-primary)] truncate">
-              {isMotherland ? 'MOTHERLAND Creator' : 'YouTube Channel'}
+              {isMotherland
+                ? 'MOTHERLAND Creator'
+                : target.source === 'tiktok'
+                  ? 'TikTok Creator'
+                  : target.source === 'instagram'
+                    ? 'Instagram Creator'
+                    : target.source === 'facebook'
+                      ? 'Facebook Creator'
+                      : 'YouTube Channel'}
             </span>
           </div>
           <button
@@ -296,7 +538,11 @@ export const CreatorProfileModal: React.FC<CreatorProfileModalProps> = ({
             <div className="py-12 flex flex-col items-center justify-center gap-2">
               <Loader2 className="w-6 h-6 animate-spin text-[var(--accent-primary)]" />
               <span className="text-xs text-[var(--text-secondary)]">
-                {isMotherland ? 'Loading MOTHERLAND profile...' : 'Loading live YouTube channel...'}
+                {isMotherland
+                  ? 'Loading MOTHERLAND profile...'
+                  : isYouTube
+                    ? 'Loading live YouTube channel...'
+                    : 'Loading creator profile & videos...'}
               </span>
             </div>
           ) : (
@@ -314,6 +560,7 @@ export const CreatorProfileModal: React.FC<CreatorProfileModalProps> = ({
                   <img
                     src={avatar}
                     alt={displayName}
+                    referrerPolicy="no-referrer"
                     className="w-16 h-16 rounded-2xl object-cover border border-[var(--border-subtle)] flex-shrink-0"
                   />
                 ) : (
@@ -327,7 +574,7 @@ export const CreatorProfileModal: React.FC<CreatorProfileModalProps> = ({
                     <h3 className="font-extrabold text-base text-[var(--text-primary)] truncate">
                       {displayName}
                     </h3>
-                    {profile?.isVerified && (
+                    {(profile?.isVerified || socialCreator?.isVerified) && (
                       <span className="w-4 h-4 rounded-full bg-[var(--accent-primary)] text-[var(--accent-primary-contrast)] flex items-center justify-center text-[9px] font-bold">
                         ✓
                       </span>
@@ -344,10 +591,24 @@ export const CreatorProfileModal: React.FC<CreatorProfileModalProps> = ({
                       className={`text-[10px] font-bold px-2 py-0.5 rounded-md border ${
                         isMotherland
                           ? 'bg-[var(--accent-primary-soft)] text-[var(--accent-primary)] border-[var(--accent-primary-border)]'
-                          : 'bg-red-500/10 text-red-400 border-red-500/30'
+                          : target.source === 'tiktok'
+                            ? 'bg-pink-500/10 text-pink-400 border-pink-500/30'
+                            : target.source === 'instagram'
+                              ? 'bg-amber-500/10 text-amber-400 border-amber-500/30'
+                              : target.source === 'facebook'
+                                ? 'bg-blue-500/10 text-blue-400 border-blue-500/30'
+                                : 'bg-red-500/10 text-red-400 border-red-500/30'
                       }`}
                     >
-                      {isMotherland ? 'MOTHERLAND Creator' : 'YouTube Channel · External Creator'}
+                      {isMotherland
+                        ? 'MOTHERLAND Creator'
+                        : target.source === 'tiktok'
+                          ? 'TikTok Creator'
+                          : target.source === 'instagram'
+                            ? 'Instagram Creator'
+                            : target.source === 'facebook'
+                              ? 'Facebook Creator'
+                              : 'YouTube Channel · External Creator'}
                     </span>
                   </div>
 
@@ -361,6 +622,15 @@ export const CreatorProfileModal: React.FC<CreatorProfileModalProps> = ({
                       <span>{profile.followingCount.toLocaleString()} Supporting</span>
                       <span>·</span>
                       <span>{profile.friendsCount.toLocaleString()} Friends</span>
+                    </p>
+                  ) : isExternalSocial ? (
+                    <p className="text-xs text-[var(--text-muted)] mt-1.5 tabular-nums">
+                      {socialCreator?.followerCount
+                        ? `${socialCreator.followerCount.toLocaleString()} Followers`
+                        : target.subscriberCount || 'Social Creator'}
+                      {(socialCreator?.videoCount || socialVideos.length) > 0
+                        ? ` · ${(socialCreator?.videoCount || socialVideos.length).toLocaleString()} videos`
+                        : ''}
                     </p>
                   ) : (
                     <p className="text-xs text-[var(--text-muted)] mt-1.5 tabular-nums">
@@ -378,9 +648,9 @@ export const CreatorProfileModal: React.FC<CreatorProfileModalProps> = ({
                 </div>
               )}
 
-              {(isMotherland ? profile?.bio : ytChannel?.description) && (
+              {(isMotherland ? profile?.bio : isYouTube ? ytChannel?.description : socialCreator?.bio) && (
                 <p className="text-xs text-[var(--text-secondary)] leading-relaxed p-3 rounded-2xl bg-[var(--bg-surface-alt)] border border-[var(--border-subtle)] whitespace-pre-wrap line-clamp-4">
-                  {isMotherland ? profile?.bio : ytChannel?.description}
+                  {isMotherland ? profile?.bio : isYouTube ? ytChannel?.description : socialCreator?.bio}
                 </p>
               )}
 
@@ -418,7 +688,7 @@ export const CreatorProfileModal: React.FC<CreatorProfileModalProps> = ({
                   </>
                 )}
 
-                {!isMotherland && (ytChannel?.id || target.channelId) && (
+                {isYouTube && (ytChannel?.id || target.channelId) && (
                   <>
                     <button
                       type="button"
@@ -437,7 +707,7 @@ export const CreatorProfileModal: React.FC<CreatorProfileModalProps> = ({
                       ) : (
                         <UserPlus className="w-4 h-4" />
                       )}
-                      <span>{ytSubscribed ? 'Supporting on YouTube' : 'Support'}</span>
+                      <span>{ytSubscribed ? 'Supporting' : 'Support'}</span>
                     </button>
 
                     <a
@@ -454,6 +724,35 @@ export const CreatorProfileModal: React.FC<CreatorProfileModalProps> = ({
                     </a>
                   </>
                 )}
+
+                {isExternalSocial && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={handleToggleSocialSupport}
+                      className={`flex-1 min-h-[42px] px-4 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 transition-colors ${
+                        socialFollowing
+                          ? 'ml-flame-box-active'
+                          : 'bg-[var(--accent-primary)] hover:bg-[var(--accent-primary-hover)] text-[var(--accent-primary-contrast)]'
+                      }`}
+                    >
+                      {socialFollowing ? <UserCheck className="w-4 h-4" /> : <UserPlus className="w-4 h-4" />}
+                      <span>{socialFollowing ? 'Following Creator' : 'Follow Creator'}</span>
+                    </button>
+
+                    {socialCreator?.profileUrl && (
+                      <a
+                        href={socialCreator.profileUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="min-h-[42px] px-3.5 rounded-xl ml-glass text-xs font-bold text-[var(--text-primary)] flex items-center justify-center gap-1.5"
+                      >
+                        <ExternalLink className="w-4 h-4" />
+                        <span>Profile</span>
+                      </a>
+                    )}
+                  </>
+                )}
               </div>
 
               {ytNotice && (
@@ -462,7 +761,154 @@ export const CreatorProfileModal: React.FC<CreatorProfileModalProps> = ({
                 </div>
               )}
 
-              {/* MOTHERLAND Creator Stats & Posts */}
+              {/* External Social Creator Stats & Clickable Video Library (TikTok, Instagram, Facebook) */}
+              {isExternalSocial && (
+                <div className="space-y-3 pt-2 border-t border-[var(--border-subtle)]">
+                  <div className="grid grid-cols-3 gap-2 text-center">
+                    <div className="p-2.5 rounded-xl bg-[var(--bg-surface-alt)] border border-[var(--border-subtle)]">
+                      <span className="text-sm font-extrabold text-[var(--text-primary)] block tabular-nums">
+                        {(socialCreator?.videoCount ?? socialVideos.length).toLocaleString()}
+                      </span>
+                      <span className="text-[10px] text-[var(--text-secondary)]">Total Videos</span>
+                    </div>
+                    <div className="p-2.5 rounded-xl bg-[var(--bg-surface-alt)] border border-[var(--border-subtle)]">
+                      <span className="text-sm font-extrabold text-[var(--text-primary)] block tabular-nums">
+                        {(socialCreator?.followerCount || 0).toLocaleString()}
+                      </span>
+                      <span className="text-[10px] text-[var(--text-secondary)]">Followers</span>
+                    </div>
+                    <div className="p-2.5 rounded-xl bg-[var(--bg-surface-alt)] border border-[var(--border-subtle)]">
+                      <span className="text-sm font-extrabold text-[var(--text-primary)] block tabular-nums">
+                        {(socialCreator?.heartCount || 0).toLocaleString()}
+                      </span>
+                      <span className="text-[10px] text-[var(--text-secondary)]">Likes</span>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center justify-between">
+                    <h4 className="text-xs font-bold text-[var(--text-secondary)] uppercase tracking-wider flex items-center gap-1.5">
+                      <Film className="w-3.5 h-3.5 text-[var(--accent-primary)]" />
+                      <span>
+                        Videos ({socialVideos.length}
+                        {socialCreator?.videoCount && socialCreator.videoCount > socialVideos.length
+                          ? ` / ${socialCreator.videoCount}`
+                          : ''}
+                        )
+                      </span>
+                    </h4>
+                  </div>
+
+                  {socialVideos.length === 0 ? (
+                    <div className="p-6 text-center text-xs text-[var(--text-secondary)] rounded-2xl bg-[var(--bg-surface-alt)] border border-[var(--border-subtle)]">
+                      No public videos found for this creator right now.
+                    </div>
+                  ) : (
+                    <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
+                      {socialVideos.map((vid, idx) => (
+                        <button
+                          key={vid.id}
+                          type="button"
+                          onMouseEnter={() => {
+                            if (vid.videoUrl) warmVideoStreamFast(vid.videoUrl);
+                          }}
+                          onTouchStart={() => {
+                            if (vid.videoUrl) warmVideoStreamFast(vid.videoUrl);
+                          }}
+                          onClick={() => {
+                            if (vid.videoUrl) warmVideoStreamFast(vid.videoUrl);
+                            const shortsList: ShortVideo[] = socialVideos.map((item) => ({
+                              id: item.id,
+                              source: item.source,
+                              videoUrl: item.videoUrl,
+                              thumbnailUrl: item.thumbnailUrl,
+                              title: item.title,
+                              caption: item.title,
+                              durationSeconds: item.durationSeconds || 24,
+                              aspectRatio: item.aspectRatio === '16:9' ? '16:9' : '9:16',
+                              hashtags: [item.source],
+                              creator: {
+                                id: socialCreator?.id || target.userId || displayName,
+                                name: displayName,
+                                username: (username || displayName).replace(/^@/, ''),
+                                avatar,
+                                isVerified: Boolean(socialCreator?.isVerified),
+                                isFollowing: socialFollowing,
+                              },
+                              stats: {
+                                likes: item.likes || 0,
+                                comments: item.comments || 0,
+                                shares: item.shares || 0,
+                                views: item.views || 0,
+                              },
+                              createdAt: item.createdAt,
+                            }));
+                            if (onPlayShort) {
+                              onClose();
+                              onPlayShort(shortsList, idx);
+                            } else if (onPlayVideo) {
+                              onClose();
+                              onPlayVideo({
+                                id: vid.id,
+                                source: vid.source,
+                                videoUrl: vid.videoUrl,
+                                thumbnailUrl: vid.thumbnailUrl,
+                                title: vid.title,
+                                description: vid.title,
+                                duration: vid.duration,
+                                channel: {
+                                  id: socialCreator?.id || target.userId || displayName,
+                                  title: displayName,
+                                  avatar,
+                                  isVerified: Boolean(socialCreator?.isVerified),
+                                },
+                                stats: {
+                                  views: vid.views || 0,
+                                  likes: vid.likes || 0,
+                                  comments: vid.comments || 0,
+                                },
+                                publishedAt: 'Recently',
+                              });
+                            }
+                          }}
+                          className="group relative aspect-[9/14] rounded-2xl overflow-hidden bg-black border border-[var(--border-subtle)] hover:border-[var(--accent-primary-border)] text-left cursor-pointer"
+                        >
+                          {vid.thumbnailUrl ? (
+                            <img
+                              src={vid.thumbnailUrl}
+                              alt={vid.title}
+                              referrerPolicy="no-referrer"
+                              className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-200"
+                            />
+                          ) : (
+                            <div className="w-full h-full bg-gradient-to-br from-slate-800 to-slate-950 flex items-center justify-center">
+                              <Film className="w-7 h-7 text-white/40" />
+                            </div>
+                          )}
+                          <div className="absolute inset-0 bg-gradient-to-t from-black/90 via-black/15 to-transparent" />
+                          <span className="absolute top-2 right-2 w-7 h-7 rounded-full bg-black/60 backdrop-blur-sm border border-white/20 flex items-center justify-center text-white group-hover:scale-110 transition-transform">
+                            <Play className="w-3.5 h-3.5 fill-current ml-0.5" />
+                          </span>
+                          <span className="absolute top-2 left-2 px-1.5 py-0.5 rounded bg-black/70 text-[10px] text-white font-mono tabular-nums">
+                            {vid.duration}
+                          </span>
+                          <div className="absolute inset-x-0 bottom-0 p-2 space-y-0.5">
+                            <p className="text-[11px] font-bold text-white line-clamp-2 leading-tight">
+                              {vid.title}
+                            </p>
+                            {vid.views > 0 && (
+                              <p className="text-[10px] text-white/75 tabular-nums">
+                                {vid.views.toLocaleString()} views
+                              </p>
+                            )}
+                          </div>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* MOTHERLAND Creator Stats & Clickable Video / Media Posts */}
               {isMotherland && profile && (
                 <>
                   <div className="grid grid-cols-3 gap-2 text-center">
@@ -488,23 +934,105 @@ export const CreatorProfileModal: React.FC<CreatorProfileModalProps> = ({
 
                   {posts.length > 0 && (
                     <div className="space-y-2 pt-2 border-t border-[var(--border-subtle)]">
-                      <h4 className="text-xs font-bold text-[var(--text-secondary)] uppercase tracking-wider">
-                        Recent Posts ({posts.length})
-                      </h4>
+                      <div className="flex items-center justify-between">
+                        <h4 className="text-xs font-bold text-[var(--text-secondary)] uppercase tracking-wider">
+                          Posts & Videos ({posts.length})
+                        </h4>
+                        {mlLoadingMore && (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--accent-primary)]" />
+                        )}
+                      </div>
                       <div className="space-y-2">
-                        {posts.slice(0, 6).map((p) => (
-                          <div
-                            key={p.id}
-                            className="p-3 rounded-2xl bg-[var(--bg-surface-alt)] border border-[var(--border-subtle)] space-y-1.5"
-                          >
-                            <p className="text-xs text-[var(--text-primary)] line-clamp-3">
-                              {p.content || 'Media post'}
-                            </p>
-                            <p className="text-[10px] text-[var(--text-muted)]">
-                              {new Date(p.createdAt).toLocaleDateString()} · {p.stats.likes} reactions
-                            </p>
-                          </div>
-                        ))}
+                        {posts.map((p) => {
+                          const isPlayable = p.mediaType === 'video' && Boolean(p.mediaUrl);
+                          return (
+                            <button
+                              key={p.id}
+                              type="button"
+                              disabled={!isPlayable}
+                              onClick={() => {
+                                if (!isPlayable) return;
+                                const videoPosts = posts.filter((x) => x.mediaType === 'video' && Boolean(x.mediaUrl));
+                                const idx = Math.max(0, videoPosts.findIndex((x) => x.id === p.id));
+                                if (onPlayShort && videoPosts.length > 0) {
+                                  const shortsList: ShortVideo[] = videoPosts.map((vp) => ({
+                                    id: vp.id,
+                                    source: 'motherland',
+                                    videoUrl: vp.mediaUrl || '',
+                                    thumbnailUrl: vp.thumbnailUrl || '',
+                                    title: vp.content || 'Video',
+                                    caption: vp.content || '',
+                                    durationSeconds: 30,
+                                    aspectRatio: vp.mediaAspectRatio === '9:16' ? '9:16' : '16:9',
+                                    hashtags: vp.hashtags || [],
+                                    creator: {
+                                      id: profile.id,
+                                      name: profile.displayName,
+                                      username: profile.username,
+                                      avatar: profile.avatar,
+                                      isVerified: profile.isVerified,
+                                      isFollowing,
+                                    },
+                                    stats: {
+                                      likes: vp.stats.likes,
+                                      comments: vp.stats.comments,
+                                      shares: vp.stats.shares,
+                                      views: vp.stats.views || 0,
+                                    },
+                                    createdAt: vp.createdAt,
+                                  }));
+                                  onClose();
+                                  onPlayShort(shortsList, idx);
+                                } else if (onPlayVideo && p.mediaUrl) {
+                                  onClose();
+                                  onPlayVideo({
+                                    id: p.id,
+                                    source: 'motherland',
+                                    videoUrl: p.mediaUrl,
+                                    thumbnailUrl: p.thumbnailUrl || '',
+                                    title: p.content || 'Video',
+                                    description: p.content || '',
+                                    duration: p.videoDuration || '0:30',
+                                    channel: {
+                                      id: profile.id,
+                                      title: profile.displayName,
+                                      avatar: profile.avatar,
+                                      isVerified: profile.isVerified,
+                                    },
+                                    stats: {
+                                      views: p.stats.views || 0,
+                                      likes: p.stats.likes,
+                                      comments: p.stats.comments,
+                                    },
+                                    publishedAt: new Date(p.createdAt).toLocaleDateString(),
+                                  });
+                                }
+                              }}
+                              className={`w-full text-left p-3 rounded-2xl bg-[var(--bg-surface-alt)] border border-[var(--border-subtle)] flex gap-3 items-center ${
+                                isPlayable ? 'hover:border-[var(--accent-primary-border)] cursor-pointer' : 'cursor-default'
+                              }`}
+                            >
+                              {isPlayable && (
+                                <div className="relative w-20 aspect-video rounded-xl overflow-hidden bg-black shrink-0 flex items-center justify-center">
+                                  {p.thumbnailUrl ? (
+                                    <img src={p.thumbnailUrl} alt={p.content} className="w-full h-full object-cover" />
+                                  ) : null}
+                                  <span className="absolute inset-0 bg-black/35 flex items-center justify-center text-white">
+                                    <Play className="w-4 h-4 fill-current" />
+                                  </span>
+                                </div>
+                              )}
+                              <div className="flex-1 min-w-0 space-y-1">
+                                <p className="text-xs text-[var(--text-primary)] line-clamp-2">
+                                  {p.content || 'Media post'}
+                                </p>
+                                <p className="text-[10px] text-[var(--text-muted)]">
+                                  {new Date(p.createdAt).toLocaleDateString()} · {p.stats.likes} reactions
+                                </p>
+                              </div>
+                            </button>
+                          );
+                        })}
                       </div>
                     </div>
                   )}
@@ -588,6 +1116,45 @@ export const CreatorProfileModal: React.FC<CreatorProfileModalProps> = ({
                           </div>
                         </button>
                       ))}
+
+                      {(ytLoadingMore || ytNextPageToken) && (
+                        <div className="pt-1 flex justify-center">
+                          {ytLoadingMore ? (
+                            <div className="inline-flex items-center gap-2 text-xs text-[var(--text-secondary)] py-2">
+                              <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--accent-primary)]" />
+                              <span>Loading full video library...</span>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                const cid = ytChannel?.id || target.channelId || target.userId || '';
+                                if (!cid || !ytNextPageToken) return;
+                                setYtLoadingMore(true);
+                                try {
+                                  const pageRes = await api.getYouTubeChannel(cid, ytNextPageToken);
+                                  const existingIds = new Set([
+                                    ...ytVideos.map((v) => v.id),
+                                    ...ytSmallVideos.map((v) => v.id),
+                                  ]);
+                                  const moreLong = (pageRes.videos || []).filter((v) => !existingIds.has(v.id));
+                                  const moreSmall = (pageRes.smallVideos || []).filter((v) => !existingIds.has(v.id));
+                                  if (moreLong.length > 0) setYtVideos((prev) => [...prev, ...moreLong]);
+                                  if (moreSmall.length > 0) setYtSmallVideos((prev) => [...prev, ...moreSmall]);
+                                  setYtNextPageToken(pageRes.nextPageToken || null);
+                                } catch {
+                                  // ignore transient error
+                                } finally {
+                                  setYtLoadingMore(false);
+                                }
+                              }}
+                              className="w-full min-h-[38px] rounded-xl ml-glass text-xs font-bold text-[var(--text-primary)] hover:border-[var(--accent-primary-border)]"
+                            >
+                              Load More Videos
+                            </button>
+                          )}
+                        </div>
+                      )}
                     </div>
                   )}
                 </div>

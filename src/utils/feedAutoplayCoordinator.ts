@@ -203,7 +203,7 @@ function scheduleRecompute(withSettle = false): void {
     settleTimer = window.setTimeout(() => {
       settleTimer = null;
       recomputeActiveCandidate();
-    }, 110);
+    }, 35);
   }
 }
 

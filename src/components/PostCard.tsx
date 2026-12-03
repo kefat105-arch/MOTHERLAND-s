@@ -20,6 +20,9 @@ import {
   CheckCircle2,
   WifiOff,
   Play,
+  Camera,
+  Music2,
+  Globe,
 } from 'lucide-react';
 import {
   savePostVideoOffline,
@@ -29,7 +32,7 @@ import {
   useOfflineMediaSrc,
   useOfflineConnectivity,
 } from '../services/offlineVideoEngine';
-import type { Post, ReactionType, UserProfile } from '../types';
+import type { PlatformSource, Post, ReactionType, UserProfile } from '../types';
 import { useBackHandler } from '../hooks/useBackNavigation';
 import { FIRE_REACTIONS } from '../data/fireEmojiCatalog';
 import {
@@ -66,12 +69,14 @@ import { api } from '../api';
 import {
   canUseNativeVocalCanceler,
   prefetchVideoDubbing,
+  unlockVideoDubbingAudio,
   useVideoVoiceDubbing,
 } from '../services/videoVoiceDubbingService';
 import {
   VideoVoiceLanguageMenuItem,
   VideoDubbingSubtitleBar,
 } from './video/VideoVoiceMenuSection';
+import { warmVideoStreamFast } from '../utils/instantVideoPreloader';
 
 interface PostCardProps {
   post: Post;
@@ -84,7 +89,7 @@ interface PostCardProps {
   onEditPost?: (postId: string, content: string, audience?: Post['audience']) => Promise<void> | void;
   onReportPost?: (postId: string, reason: string) => Promise<void> | void;
   onBlockUser?: (userId: string) => Promise<void> | void;
-  onOpenCreator?: (creator: { id: string; name: string; username?: string; avatar?: string; source?: 'motherland' | 'youtube' }) => void;
+  onOpenCreator?: (creator: { id: string; name: string; username?: string; avatar?: string; source?: PlatformSource }) => void;
 }
 
 export const PostCard: React.FC<PostCardProps> = ({
@@ -120,6 +125,7 @@ export const PostCard: React.FC<PostCardProps> = ({
   const [isVideoPlaying, setIsVideoPlaying] = useState(false);
   const [isVideoBuffering, setIsVideoBuffering] = useState(false);
   const [isFeedActive, setIsFeedActive] = useState(false);
+  const [isNearViewport, setIsNearViewport] = useState(false);
   const [ytFrameReady, setYtFrameReady] = useState(false);
   const [isYtPaused, setIsYtPaused] = useState(false);
   const [ytEmbedSrc, setYtEmbedSrc] = useState<string>('');
@@ -144,6 +150,9 @@ export const PostCard: React.FC<PostCardProps> = ({
   const inlineYtPlayingRef = useRef(false);
   const ytRevealTimerRef = useRef<number | null>(null);
   const isFeedActiveRef = useRef(false);
+  const isNearViewportRef = useRef(false);
+  const ytEmbedSrcRef = useRef('');
+  ytEmbedSrcRef.current = ytEmbedSrc;
   const inlineWatchedSecRef = useRef(0);
   const inlineSuppressedRef = useRef(false);
   const carouselStartXRef = useRef<number | null>(null);
@@ -207,6 +216,7 @@ export const PostCard: React.FC<PostCardProps> = ({
             dubKey,
             videoId: post.id,
             youtubeId: post.externalId,
+            mediaUrl: post.source !== 'youtube' ? post.mediaUrl : undefined,
             title: post.content || post.author.displayName,
             description: post.content,
             creatorName: post.author.displayName,
@@ -221,17 +231,30 @@ export const PostCard: React.FC<PostCardProps> = ({
             window.clearTimeout(ytRevealTimerRef.current);
             ytRevealTimerRef.current = null;
           }
-          setYtFrameReady(false);
           setIsYtPaused(false);
-          setYtEmbedSrc(
-            buildYouTubeEmbedUrl(post.externalId, {
-              autoplay: true,
-              controls: false,
-              loop: false,
-              mute: currentMuted || silenceOriginalRef.current,
-              nocookie: false,
-            })
-          );
+          if (ytEmbedSrcRef.current && inlineYtIframeRef.current) {
+            // Already pre-cued near viewport -> play & reveal instantaneously without iframe reload!
+            setYtFrameReady(true);
+            if (currentMuted || silenceOriginalRef.current) {
+              sendYTCommand(inlineYtIframeRef.current, 'setVolume', [0]);
+              sendYTCommand(inlineYtIframeRef.current, 'mute');
+            } else {
+              sendYTCommand(inlineYtIframeRef.current, 'setVolume', [duckVolumeRef.current]);
+              sendYTCommand(inlineYtIframeRef.current, 'unMute');
+            }
+            sendYTCommand(inlineYtIframeRef.current, 'playVideo');
+          } else {
+            setYtFrameReady(false);
+            setYtEmbedSrc(
+              buildYouTubeEmbedUrl(post.externalId, {
+                autoplay: true,
+                controls: false,
+                loop: false,
+                mute: currentMuted || silenceOriginalRef.current,
+                nocookie: false,
+              })
+            );
+          }
           markInlineVideoActive(post.id, post.externalId);
         } else if (inlineVideoRef.current) {
           const vid = inlineVideoRef.current;
@@ -267,7 +290,9 @@ export const PostCard: React.FC<PostCardProps> = ({
           sendYTCommand(inlineYtIframeRef.current, 'pauseVideo');
           sendYTCommand(inlineYtIframeRef.current, 'mute');
         }
-        setYtEmbedSrc('');
+        if (!isNearViewportRef.current) {
+          setYtEmbedSrc('');
+        }
         if (inlineVideoRef.current && !inlineVideoRef.current.paused) {
           inlineVideoRef.current.pause();
         }
@@ -276,32 +301,56 @@ export const PostCard: React.FC<PostCardProps> = ({
     });
   }, [autoplayCandidateId, post.id, post.source, post.externalId, post.mediaType, post.mediaUrl, post.content, post.author.displayName, dubKey, isOnline]);
 
-  // Near-viewport pre-warming so captions + first TTS phrases are cached before video hits center
+  // Near-viewport pre-warming & YouTube pre-cueing so every video starts instantaneously on scroll!
   useEffect(() => {
     const el = mediaContainerRef.current;
     if (!el || !isVideoPost || !isOnline || typeof IntersectionObserver === 'undefined') return;
     let warmed = false;
     const observer = new IntersectionObserver(
       (entries) => {
-        if (warmed) return;
-        if (entries.some((entry) => entry.isIntersecting)) {
-          warmed = true;
-          prefetchVideoDubbing({
-            dubKey,
-            videoId: post.id,
-            youtubeId: post.externalId,
-            title: post.content || post.author.displayName,
-            description: post.content,
-            creatorName: post.author.displayName,
-          });
-          observer.disconnect();
+        const entry = entries[0];
+        if (!entry) return;
+        const near = entry.isIntersecting;
+        isNearViewportRef.current = near;
+        setIsNearViewport(near);
+
+        if (near) {
+          if (!warmed) {
+            warmed = true;
+            if (post.source !== 'youtube' && post.mediaUrl) {
+              warmVideoStreamFast(post.mediaUrl);
+            }
+            prefetchVideoDubbing({
+              dubKey,
+              videoId: post.id,
+              youtubeId: post.externalId,
+              mediaUrl: post.source !== 'youtube' ? post.mediaUrl : undefined,
+              title: post.content || post.author.displayName,
+              description: post.content,
+              creatorName: post.author.displayName,
+            });
+          }
+          if (post.source === 'youtube' && post.externalId && !ytEmbedSrcRef.current) {
+            setYtEmbedSrc(
+              buildYouTubeEmbedUrl(post.externalId, {
+                autoplay: false,
+                controls: false,
+                loop: false,
+                mute: true,
+                nocookie: false,
+              })
+            );
+          }
+        } else if (!isFeedActiveRef.current) {
+          setYtFrameReady(false);
+          setYtEmbedSrc('');
         }
       },
-      { rootMargin: '360px 0px' }
+      { rootMargin: '1400px 0px' }
     );
     observer.observe(el);
     return () => observer.disconnect();
-  }, [isVideoPost, isOnline, dubKey, post.id, post.externalId, post.content, post.author.displayName]);
+  }, [isVideoPost, isOnline, dubKey, post.id, post.source, post.externalId, post.mediaUrl, post.content, post.author.displayName]);
 
   // Reset fallback Blob URL and clean up inline video activity tracking on unmount
   useEffect(() => {
@@ -426,13 +475,14 @@ export const PostCard: React.FC<PostCardProps> = ({
 
   const isInlineDubPlaying =
     post.source === 'youtube'
-      ? isFeedActive && ytFrameReady && !isYtPaused && isOnline
+      ? isFeedActive && !isYtPaused && isOnline
       : isVideoPlaying;
 
   const { language: voiceLang, silenceOriginalAudio, hardMuteOriginalVideo, activeSubtitle } = useVideoVoiceDubbing({
     dubKey: isVideoPost ? dubKey : null,
     videoId: post.id,
     youtubeId: post.externalId,
+    mediaUrl: post.source !== 'youtube' ? post.mediaUrl : undefined,
     title: post.content || post.author.displayName,
     description: post.content,
     creatorName: post.author.displayName,
@@ -526,7 +576,7 @@ export const PostCard: React.FC<PostCardProps> = ({
                 name: post.author.displayName,
                 username: post.author.username,
                 avatar: post.author.avatar,
-                source: post.source === 'youtube' ? 'youtube' : 'motherland',
+                source: post.source || 'motherland',
               })
             }
             className="flex items-center gap-3 min-w-0 text-left hover:opacity-90 cursor-pointer"
@@ -535,6 +585,7 @@ export const PostCard: React.FC<PostCardProps> = ({
               <img
                 src={post.author.avatar}
                 alt={post.author.displayName}
+                referrerPolicy="no-referrer"
                 className="w-10 h-10 rounded-xl object-cover border border-[var(--border-subtle)] flex-shrink-0"
               />
             ) : (
@@ -563,6 +614,18 @@ export const PostCard: React.FC<PostCardProps> = ({
                   {post.source === 'youtube' ? (
                     <>
                       <Youtube className="w-3 h-3 text-red-500" /> YouTube
+                    </>
+                  ) : post.source === 'tiktok' ? (
+                    <>
+                      <Music2 className="w-3 h-3 text-pink-400" /> TikTok
+                    </>
+                  ) : post.source === 'instagram' ? (
+                    <>
+                      <Camera className="w-3 h-3 text-amber-400" /> Instagram
+                    </>
+                  ) : post.source === 'facebook' ? (
+                    <>
+                      <Globe className="w-3 h-3 text-blue-400" /> Facebook
                     </>
                   ) : (
                     <>
@@ -611,18 +674,11 @@ export const PostCard: React.FC<PostCardProps> = ({
                       creatorName={post.author.displayName}
                       variant="glass"
                       onAfterSelect={(lang) => {
+                        unlockVideoDubbingAudio();
                         if (lang !== 'original') {
                           if (isMuted) {
                             setHomeFeedMuted(false);
                             setIsMuted(false);
-                          }
-                          if (inlineVideoRef.current) {
-                            inlineVideoRef.current.volume = 0;
-                            inlineVideoRef.current.muted = true;
-                          }
-                          if (inlineYtIframeRef.current && isFeedActiveRef.current) {
-                            sendYTCommand(inlineYtIframeRef.current, 'setVolume', [0]);
-                            sendYTCommand(inlineYtIframeRef.current, 'mute');
                           }
                         } else {
                           if (inlineVideoRef.current) {
@@ -948,13 +1004,15 @@ export const PostCard: React.FC<PostCardProps> = ({
                 />
               )}
 
-              {isFeedActive && ytEmbedSrc ? (
-                <>
-                  <iframe
-                    ref={inlineYtIframeRef}
-                    src={ytEmbedSrc}
-                    onLoad={() => {
-                      registerYTListeningHandshake(inlineYtIframeRef.current, 101);
+              {(isFeedActive || isNearViewport) && ytEmbedSrc && (
+                <iframe
+                  ref={inlineYtIframeRef}
+                  src={ytEmbedSrc}
+                  loading="eager"
+                  onLoad={() => {
+                    registerYTListeningHandshake(inlineYtIframeRef.current, 101);
+                    if (isFeedActiveRef.current) {
+                      sendYTCommand(inlineYtIframeRef.current, 'playVideo');
                       if (silenceOriginalRef.current || getHomeFeedMuted()) {
                         sendYTCommand(inlineYtIframeRef.current, 'setVolume', [0]);
                         sendYTCommand(inlineYtIframeRef.current, 'mute');
@@ -968,13 +1026,23 @@ export const PostCard: React.FC<PostCardProps> = ({
                       ytRevealTimerRef.current = window.setTimeout(() => {
                         ytRevealTimerRef.current = null;
                         if (isFeedActiveRef.current) setYtFrameReady(true);
-                      }, 1500);
-                    }}
-                    title={post.content || 'YouTube Video'}
-                    allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
-                    allowFullScreen
-                    className="absolute left-0 -top-[68px] z-[2] w-full h-[calc(100%+136px)] border-0 pointer-events-none"
-                  />
+                      }, 80);
+                    } else if (post.externalId) {
+                      sendYTCommand(inlineYtIframeRef.current, 'mute');
+                      sendYTCommand(inlineYtIframeRef.current, 'cueVideoById', [
+                        { videoId: post.externalId, startSeconds: 0 },
+                      ]);
+                    }
+                  }}
+                  title={post.content || 'YouTube Video'}
+                  allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
+                  allowFullScreen
+                  className="absolute left-0 -top-[68px] z-[2] w-full h-[calc(100%+136px)] border-0 pointer-events-none"
+                />
+              )}
+
+              {isFeedActive && ytEmbedSrc ? (
+                <>
                   {/* Scroll-friendly tap shield: allows vertical finger scrolling anywhere over the playing video; tap toggles pause/play */}
                   <button
                     type="button"
@@ -1009,6 +1077,7 @@ export const PostCard: React.FC<PostCardProps> = ({
                     type="button"
                     onClick={(e) => {
                       e.stopPropagation();
+                      unlockVideoDubbingAudio();
                       const next = !isMuted;
                       setHomeFeedMuted(next);
                       setIsMuted(next);
@@ -1036,6 +1105,7 @@ export const PostCard: React.FC<PostCardProps> = ({
                 <button
                   type="button"
                   onClick={() => {
+                    unlockVideoDubbingAudio();
                     setHomeFeedMuted(false);
                     setIsMuted(false);
                     claimManualFeedPlayback(autoplayCandidateId);
@@ -1051,12 +1121,20 @@ export const PostCard: React.FC<PostCardProps> = ({
             </div>
           )
         ) : post.mediaType === 'video' && post.mediaUrl ? (
-          <div ref={mediaContainerRef} className="relative aspect-video w-full bg-black overflow-hidden touch-pan-y">
+          <div className="w-full bg-black overflow-hidden">
+            <div
+              ref={mediaContainerRef}
+              className={`relative bg-black overflow-hidden touch-pan-y ${
+                post.mediaAspectRatio === '9:16'
+                  ? 'aspect-[9/16] max-h-[470px] w-full max-w-[340px] mx-auto'
+                  : 'aspect-video w-full'
+              }`}
+            >
             <video
               ref={inlineVideoRef}
               src={fallbackVideoUrl || resolvedVideoUrl || post.mediaUrl}
               poster={resolvedThumbUrl || post.thumbnailUrl || undefined}
-              preload="metadata"
+              preload="auto"
               playsInline
               loop
               muted={isMuted || hardMuteOriginalVideo}
@@ -1090,15 +1168,18 @@ export const PostCard: React.FC<PostCardProps> = ({
                 setIsVideoPlaying(false);
                 markInlineVideoInactive(post.id);
               }}
-              onWaiting={() => setIsVideoBuffering(true)}
+              onLoadedData={() => {
+                setHasVideoStarted(true);
+                setIsVideoBuffering(false);
+              }}
               onCanPlay={() => setIsVideoBuffering(false)}
               onTimeUpdate={(e) => setPlaybackTime(e.currentTarget.currentTime)}
               className="w-full h-full object-contain"
             />
             <VideoBrandOverlay
               compact
-              mode={isVideoPlaying && isVideoBuffering ? 'buffering' : 'paused'}
-              visible={hasVideoStarted && (!isVideoPlaying || isVideoBuffering)}
+              mode="paused"
+              visible={hasVideoStarted && !isVideoPlaying}
               interactive={!isVideoPlaying}
               onResume={() => {
                 claimManualFeedPlayback(autoplayCandidateId);
@@ -1126,6 +1207,7 @@ export const PostCard: React.FC<PostCardProps> = ({
             >
               {isMuted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
             </button>
+            </div>
           </div>
         ) : postImages.length > 0 ? (
           <div
@@ -1301,7 +1383,7 @@ export const PostCard: React.FC<PostCardProps> = ({
 
             {shareMenuOpen && (
               <div className="absolute right-0 bottom-11 z-30 w-44 bg-[var(--bg-elevated)] border border-[var(--border-subtle)] rounded-xl shadow-xl py-1 text-xs text-[var(--text-primary)]">
-                {onSharePost && post.source === 'motherland' && (
+                {onSharePost && (
                   <button
                     type="button"
                     onClick={handleRepost}

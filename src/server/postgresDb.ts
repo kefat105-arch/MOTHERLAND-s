@@ -27,6 +27,7 @@ import type {
   AdminConfigChatMessage,
   UserRecommendationProfile,
   RecommendationSignalPayload,
+  FollowedCreatorRecord,
 } from '../types';
 import {
   createEmptyRecommendationProfile,
@@ -511,22 +512,30 @@ export class MotherlandPostgresDb implements DatabaseBackend {
     const clean = identifier.trim();
     if (!clean) return undefined;
     const term = clean.toLowerCase();
+    const digitsOnly = clean.replace(/[\s\-()+]/g, '').trim();
+    const hasPhoneDigits = digitsOnly.length >= 6 && /^\d+$/.test(digitsOnly);
     const res = await pgQuery(
       `SELECT * FROM users
-       WHERE LOWER(email) = $1 OR LOWER(username) = $1 OR phone_number = $2
+       WHERE LOWER(email) = $1
+          OR LOWER(username) = $1
+          OR LOWER(COALESCE(google_email, '')) = $1
+          OR phone_number = $2
+          OR ($3::boolean AND phone_number IS NOT NULL AND REGEXP_REPLACE(phone_number, '[\\s\\-()+]', '', 'g') = $4)
+       ORDER BY CASE WHEN role = 'owner' THEN 0 ELSE 1 END, created_at ASC
        LIMIT 1`,
-      [term, clean]
+      [term, clean, hasPhoneDigits, digitsOnly]
     );
     return res.rows[0] ? mapUserRow(res.rows[0]) : undefined;
   }
 
   public async findUserByPhone(phone: string): Promise<UserAccount | undefined> {
-    const clean = phone.replace(/[\s\-()]/g, '').trim();
+    const clean = phone.replace(/[\s\-()+]/g, '').trim();
     if (!clean) return undefined;
     const res = await pgQuery(
       `SELECT * FROM users
        WHERE phone_number IS NOT NULL
-         AND REGEXP_REPLACE(phone_number, '[\\s\\-()]', '', 'g') = $1
+         AND REGEXP_REPLACE(phone_number, '[\\s\\-()+]', '', 'g') = $1
+       ORDER BY CASE WHEN role = 'owner' THEN 0 ELSE 1 END, created_at ASC
        LIMIT 1`,
       [clean]
     );
@@ -685,6 +694,7 @@ export class MotherlandPostgresDb implements DatabaseBackend {
       longsRes,
       rel,
       isBlockedByViewer,
+      extFollowingRes,
     ] = await Promise.all([
       this.getFriendIds(user.id),
       pgQuery<{ cnt: string }>(
@@ -722,6 +732,7 @@ export class MotherlandPostgresDb implements DatabaseBackend {
         ? this.getRelationshipStatus(requestingUserId, user.id)
         : Promise.resolve({ status: 'none' as RelationshipStatus, requestId: undefined }),
       requestingUserId ? this.isBlocked(requestingUserId, user.id) : Promise.resolve(false),
+      pgQuery<{ cnt: string }>('SELECT COUNT(*) AS cnt FROM followed_creators WHERE user_id = $1', [user.id]),
     ]);
 
     const visiblePosts: Post[] = [];
@@ -776,7 +787,7 @@ export class MotherlandPostgresDb implements DatabaseBackend {
       isVerified: user.isVerified || user.role === 'owner',
       friendsCount: friendIds.length,
       followersCount: Number(followersRes.rows[0]?.cnt || 0),
-      followingCount: Number(followingRes.rows[0]?.cnt || 0),
+      followingCount: Number(followingRes.rows[0]?.cnt || 0) + Number(extFollowingRes.rows[0]?.cnt || 0),
       postsCount: visiblePosts.length,
       videosCount: Number(longsRes.rows[0]?.cnt || 0) + postLongVideosCount,
       smallVideosCount: Number(shortsRes.rows[0]?.cnt || 0) + postSmallVideosCount,
@@ -811,19 +822,22 @@ export class MotherlandPostgresDb implements DatabaseBackend {
     viewerId?: string,
     onlineUserIds?: Set<string>
   ): Promise<{ friends: UserProfile[]; supporters: UserProfile[]; supporting: UserProfile[] }> {
-    const [friendIds, followersRes, followingRes] = await Promise.all([
+    const [friendIds, followersRes, followingRes, extFollowedRes] = await Promise.all([
       this.getFriendIds(targetUserId),
       pgQuery<{ follower_id: string }>('SELECT follower_id FROM follows WHERE following_id = $1', [targetUserId]),
       pgQuery<{ following_id: string }>('SELECT following_id FROM follows WHERE follower_id = $1', [targetUserId]),
+      pgQuery('SELECT * FROM followed_creators WHERE user_id = $1 ORDER BY created_at DESC', [targetUserId]),
     ]);
 
     const supporterIds = followersRes.rows.map((r) => r.follower_id);
     const supportingIds = followingRes.rows.map((r) => r.following_id);
     const allIds = Array.from(new Set([...friendIds, ...supporterIds, ...supportingIds]));
-    if (allIds.length === 0) return { friends: [], supporters: [], supporting: [] };
 
-    const usersRes = await pgQuery('SELECT * FROM users WHERE id = ANY($1::text[])', [allIds]);
-    const userMap = new Map(usersRes.rows.map((r: any) => [r.id, mapUserRow(r)]));
+    const userMap = new Map<string, UserAccount>();
+    if (allIds.length > 0) {
+      const usersRes = await pgQuery('SELECT * FROM users WHERE id = ANY($1::text[])', [allIds]);
+      usersRes.rows.forEach((r: any) => userMap.set(r.id, mapUserRow(r)));
+    }
 
     const filterUnblocked = async (ids: string[]) => {
       const out: UserProfile[] = [];
@@ -845,6 +859,40 @@ export class MotherlandPostgresDb implements DatabaseBackend {
       filterUnblocked(supporterIds),
       filterUnblocked(supportingIds),
     ]);
+
+    const seenExt = new Set<string>();
+    for (const r of extFollowedRes.rows) {
+      if (seenExt.has(r.creator_key)) continue;
+      seenExt.add(r.creator_key);
+      const src = (r.source || 'youtube') as PlatformSource;
+      supporting.push({
+        id: r.channel_id || r.creator_id || r.creator_key,
+        username: r.username || String(r.display_name || 'creator').toLowerCase().replace(/\s+/g, '_'),
+        displayName: r.display_name || 'Creator',
+        avatar: r.avatar || '',
+        coverImage: '',
+        bio: `${src.toUpperCase()} Creator`,
+        joinedDate: toIso(r.created_at),
+        isVerified: false,
+        friendsCount: 0,
+        followersCount: 0,
+        followingCount: 0,
+        followedSource: src,
+        followedChannelId: r.channel_id || r.creator_id,
+        privacy: {
+          profileVisibility: 'public',
+          showOnlineStatus: false,
+          showLastSeen: false,
+          showReadReceipts: false,
+          allowDirectMessages: 'none',
+          allowCalls: 'none',
+          showContactInfo: false,
+        },
+        role: 'user',
+        isPrivate: false,
+      });
+    }
+
     return { friends, supporters, supporting };
   }
 
@@ -2254,6 +2302,216 @@ export class MotherlandPostgresDb implements DatabaseBackend {
       followingId,
     ]);
     return (res.rowCount || 0) > 0;
+  }
+
+  public async getFollowedCreators(userId: string): Promise<FollowedCreatorRecord[]> {
+    if (!userId) return [];
+    const [extRes, nativeRes] = await Promise.all([
+      pgQuery(
+        'SELECT * FROM followed_creators WHERE user_id = $1 ORDER BY created_at DESC',
+        [userId]
+      ),
+      pgQuery(
+        `SELECT f.created_at, u.id, u.display_name, u.username, u.avatar
+         FROM follows f
+         JOIN users u ON u.id = f.following_id
+         WHERE f.follower_id = $1
+           AND NOT EXISTS (
+             SELECT 1 FROM blocks b
+             WHERE (b.user_id = $1 AND b.blocked_user_id = f.following_id)
+                OR (b.user_id = f.following_id AND b.blocked_user_id = $1)
+           )
+         ORDER BY f.created_at DESC`,
+        [userId]
+      ),
+    ]);
+
+    const ext: FollowedCreatorRecord[] = extRes.rows.map((r: any) => ({
+      userId: r.user_id,
+      creatorKey: r.creator_key,
+      creatorId: r.creator_id,
+      source: (r.source || 'youtube') as PlatformSource,
+      displayName: r.display_name,
+      username: r.username || '',
+      avatar: r.avatar || '',
+      channelId: r.channel_id || undefined,
+      createdAt: toIso(r.created_at),
+    }));
+
+    const native: FollowedCreatorRecord[] = nativeRes.rows.map((r: any) => ({
+      userId,
+      creatorKey: `motherland:${String(r.id).toLowerCase()}`,
+      creatorId: r.id,
+      source: 'motherland',
+      displayName: r.display_name,
+      username: r.username || '',
+      avatar: r.avatar || '',
+      channelId: r.id,
+      createdAt: toIso(r.created_at),
+    }));
+
+    return [...ext, ...native];
+  }
+
+  public async toggleFollowCreator(
+    userId: string,
+    creator: {
+      creatorId: string;
+      source: PlatformSource;
+      displayName: string;
+      username?: string;
+      avatar?: string;
+      channelId?: string;
+    }
+  ): Promise<{ isFollowing: boolean; creator?: FollowedCreatorRecord; followingCount: number }> {
+    const source: PlatformSource = creator.source || 'motherland';
+
+    if (source === 'motherland' && creator.creatorId) {
+      const targetUser = await this.findUserById(creator.creatorId);
+      if (targetUser && creator.creatorId !== userId && !(await this.isBlocked(userId, creator.creatorId))) {
+        const was = await this.isFollowing(userId, creator.creatorId);
+        if (was) {
+          await this.unfollow(userId, creator.creatorId);
+        } else {
+          await this.follow(userId, creator.creatorId);
+        }
+        const me = await this.findUserById(userId);
+        const pub = me ? await this.toPublicProfile(me, userId) : null;
+        return {
+          isFollowing: !was,
+          followingCount: pub?.followingCount || 0,
+        };
+      }
+    }
+
+    const keyToken = String(
+      creator.channelId || creator.creatorId || creator.username || creator.displayName || ''
+    )
+      .trim()
+      .toLowerCase();
+    const creatorKey = `${source}:${keyToken}`;
+    const existing = await pgQuery(
+      'SELECT 1 FROM followed_creators WHERE user_id = $1 AND creator_key = $2 LIMIT 1',
+      [userId, creatorKey]
+    );
+    let isFollowing = false;
+    let record: FollowedCreatorRecord | undefined;
+
+    if (existing.rows.length > 0) {
+      await pgQuery('DELETE FROM followed_creators WHERE user_id = $1 AND creator_key = $2', [
+        userId,
+        creatorKey,
+      ]);
+      isFollowing = false;
+    } else {
+      const nowIso = new Date().toISOString();
+      const cid = String(creator.creatorId || creator.channelId || keyToken);
+      const disp = String(creator.displayName || creator.username || 'Creator').trim();
+      const uname = String(creator.username || '').replace(/^@/, '').trim();
+      const avatar = String(creator.avatar || '');
+      const chanId = creator.channelId || null;
+      await pgQuery(
+        `INSERT INTO followed_creators (
+          user_id, creator_key, creator_id, source, display_name, username, avatar, channel_id, created_at
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+        ON CONFLICT (user_id, creator_key) DO UPDATE SET
+          display_name = EXCLUDED.display_name,
+          username = EXCLUDED.username,
+          avatar = EXCLUDED.avatar,
+          channel_id = COALESCE(EXCLUDED.channel_id, followed_creators.channel_id)`,
+        [userId, creatorKey, cid, source, disp, uname, avatar, chanId, nowIso]
+      );
+      record = {
+        userId,
+        creatorKey,
+        creatorId: cid,
+        source,
+        displayName: disp,
+        username: uname,
+        avatar,
+        channelId: chanId || undefined,
+        createdAt: nowIso,
+      };
+      isFollowing = true;
+    }
+
+    const me = await this.findUserById(userId);
+    const pub = me ? await this.toPublicProfile(me, userId) : null;
+    return {
+      isFollowing,
+      creator: record,
+      followingCount: pub?.followingCount || 0,
+    };
+  }
+
+  public async getBatchInteractionState(
+    ids: string[],
+    userId?: string
+  ): Promise<{
+    likedIds: string[];
+    savedIds: string[];
+    likeCounts: Record<string, number>;
+    commentCounts: Record<string, number>;
+  }> {
+    const cleanIds = Array.from(new Set(ids.map((x) => String(x || '').trim()).filter(Boolean)));
+    if (cleanIds.length === 0) {
+      return { likedIds: [], savedIds: [], likeCounts: {}, commentCounts: {} };
+    }
+
+    const [reactCountsRes, cmtCountsRes, userReactRes, userSavedPostsRes, userSavedVideosRes] = await Promise.all([
+      pgQuery<{ post_id: string; cnt: string }>(
+        'SELECT post_id, COUNT(*) AS cnt FROM post_reactions WHERE post_id = ANY($1::text[]) GROUP BY post_id',
+        [cleanIds]
+      ),
+      pgQuery<{ post_id: string; cnt: string }>(
+        'SELECT post_id, COUNT(*) AS cnt FROM post_comments WHERE post_id = ANY($1::text[]) GROUP BY post_id',
+        [cleanIds]
+      ),
+      userId
+        ? pgQuery<{ post_id: string }>(
+            'SELECT post_id FROM post_reactions WHERE user_id = $1 AND post_id = ANY($2::text[])',
+            [userId, cleanIds]
+          )
+        : Promise.resolve({ rows: [] as { post_id: string }[] }),
+      userId
+        ? pgQuery<{ post_id: string }>(
+            'SELECT post_id FROM saved_posts WHERE user_id = $1 AND post_id = ANY($2::text[])',
+            [userId, cleanIds]
+          )
+        : Promise.resolve({ rows: [] as { post_id: string }[] }),
+      userId
+        ? pgQuery<{ video_id: string; youtube_id: string | null }>(
+            'SELECT video_id, youtube_id FROM saved_videos WHERE user_id = $1',
+            [userId]
+          )
+        : Promise.resolve({ rows: [] as { video_id: string; youtube_id: string | null }[] }),
+    ]);
+
+    const likeCounts: Record<string, number> = {};
+    reactCountsRes.rows.forEach((r) => {
+      likeCounts[r.post_id] = Number(r.cnt || 0);
+    });
+    const commentCounts: Record<string, number> = {};
+    cmtCountsRes.rows.forEach((r) => {
+      commentCounts[r.post_id] = Number(r.cnt || 0);
+    });
+
+    const likedIds = userReactRes.rows.map((r) => r.post_id);
+    const savedSet = new Set<string>(userSavedPostsRes.rows.map((r) => r.post_id));
+    for (const sv of userSavedVideosRes.rows) {
+      if (cleanIds.includes(sv.video_id)) savedSet.add(sv.video_id);
+      if (sv.youtube_id) {
+        if (cleanIds.includes(sv.youtube_id)) savedSet.add(sv.youtube_id);
+        if (cleanIds.includes(`yt_${sv.youtube_id}`)) savedSet.add(`yt_${sv.youtube_id}`);
+      }
+    }
+
+    return {
+      likedIds,
+      savedIds: Array.from(savedSet),
+      likeCounts,
+      commentCounts,
+    };
   }
 
   public async isBlocked(userId: string, targetUserId: string): Promise<boolean> {

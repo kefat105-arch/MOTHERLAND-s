@@ -21,6 +21,9 @@ import {
   Download,
   CheckCircle2,
   WifiOff,
+  Music2,
+  Camera,
+  Globe,
 } from 'lucide-react';
 import {
   saveShortOffline,
@@ -40,6 +43,7 @@ import {
   recordVideoSwitchMetric,
 } from '../utils/youtubePlayerBridge';
 import { buildMotherlandVideoShareUrl, warmVideoThumbnail } from '../utils/videoShareLinks';
+import { warmVideoStreamFast } from '../utils/instantVideoPreloader';
 import { useBackHandler } from '../hooks/useBackNavigation';
 import { recordShownFeedIds, recordWatchedSuppression } from '../services/watchSuppression';
 import { recordFeedSignal } from '../services/feedIntelligence';
@@ -69,6 +73,7 @@ interface ShortsPlayerModalProps {
   exhaustedNotice?: string;
   onOpenComments: (info: { postId?: string; youtubeVideoId?: string; title?: string }) => void;
   onOpenCreator?: (target: CreatorProfileTarget) => void;
+  onSupportChanged?: () => void;
 }
 
 function formatShortTime(sec: number): string {
@@ -89,6 +94,7 @@ export const ShortsPlayerModal: React.FC<ShortsPlayerModalProps> = ({
   exhaustedNotice = '',
   onOpenComments,
   onOpenCreator,
+  onSupportChanged,
 }) => {
   const filterStrictShorts = (list: ShortVideo[]) =>
     list.filter((s) =>
@@ -229,6 +235,68 @@ export const ShortsPlayerModal: React.FC<ShortsPlayerModalProps> = ({
     reportedShortRef.current = false;
   }, [currentIndex]);
 
+  // Hydrate persistent MOTHERLAND likes, saves, comment counts, and creator support status on active Shorts
+  useEffect(() => {
+    if (!isOpen || items.length === 0) return;
+    let active = true;
+    const windowItems = items.slice(Math.max(0, currentIndex - 1), currentIndex + 5);
+    const canonicalIds = windowItems.map((s) => (s.youtubeId ? `yt_${s.youtubeId}` : s.id));
+
+    Promise.all([
+      api.getVideoInteractions(canonicalIds),
+      api.getToken() ? api.getFollowedCreators() : Promise.resolve({ creators: [] }),
+    ])
+      .then(([interRes, followedRes]) => {
+        if (!active) return;
+        const interMap = interRes.interactions || {};
+        const followedList = followedRes.creators || [];
+
+        setSavedMap((prev) => {
+          const next = { ...prev };
+          for (const s of windowItems) {
+            const cid = s.youtubeId ? `yt_${s.youtubeId}` : s.id;
+            const entry = interMap[cid] || interMap[s.id];
+            if (entry?.saved) next[s.id] = true;
+          }
+          return next;
+        });
+
+        setItems((prev) =>
+          prev.map((item) => {
+            const cid = item.youtubeId ? `yt_${item.youtubeId}` : item.id;
+            const entry = interMap[cid] || interMap[item.id];
+            const isCreatorFollowed = followedList.some(
+              (f) =>
+                (f.creatorId && item.creator?.id && f.creatorId.toLowerCase() === item.creator.id.toLowerCase()) ||
+                (f.displayName && item.creator?.name && f.displayName.toLowerCase() === item.creator.name.toLowerCase())
+            );
+            if (!entry && !isCreatorFollowed) return item;
+            return {
+              ...item,
+              creator: {
+                ...item.creator,
+                isFollowing: isCreatorFollowed ? true : item.creator.isFollowing,
+              },
+              stats: {
+                ...item.stats,
+                likes: entry ? Math.max(item.stats.likes, entry.likes || 0) : item.stats.likes,
+                comments: entry ? Math.max(item.stats.comments, entry.comments || 0) : item.stats.comments,
+              },
+              userInteractions: {
+                ...item.userInteractions,
+                isLiked: entry ? Boolean(entry.liked || item.userInteractions?.isLiked) : item.userInteractions?.isLiked,
+              },
+            };
+          })
+        );
+      })
+      .catch(() => {});
+
+    return () => {
+      active = false;
+    };
+  }, [isOpen, currentIndex, items.length]);
+
   // Track genuine Shorts watch (>=4s) for Watch History & 14-day discovery suppression (both guests & signed-in users)
   useEffect(() => {
     const activeShort = items[currentIndex];
@@ -282,11 +350,13 @@ export const ShortsPlayerModal: React.FC<ShortsPlayerModalProps> = ({
     };
   }, [isOpen, currentIndex, isPlaying, items, duration, currentTime]);
 
-  // Preload next 3 Shorts thumbnails for zero-flash vertical swipe
+  // Preload active + next 3 Shorts thumbnails & native streams for zero-flash vertical swipe
   useEffect(() => {
     if (!isOpen) return;
-    [items[currentIndex + 1], items[currentIndex + 2], items[currentIndex + 3]].forEach((nextItem) => {
-      if (nextItem?.thumbnailUrl) warmVideoThumbnail(nextItem.thumbnailUrl);
+    [items[currentIndex], items[currentIndex + 1], items[currentIndex + 2], items[currentIndex + 3]].forEach((item) => {
+      if (!item) return;
+      if (item.thumbnailUrl) warmVideoThumbnail(item.thumbnailUrl);
+      if (item.source !== 'youtube' && item.videoUrl) warmVideoStreamFast(item.videoUrl);
     });
   }, [isOpen, currentIndex, items]);
 
@@ -363,7 +433,7 @@ export const ShortsPlayerModal: React.FC<ShortsPlayerModalProps> = ({
       : nativeSlotReadyIdRef.current[activeSlot] === currentShort.id;
 
     setFrameReady(alreadyCued);
-    setIsBuffering(!alreadyCued);
+    setIsBuffering(false);
 
     // 1) Activate current Short on activeSlot
     if (isYouTube && currentShort.youtubeId && isOnline) {
@@ -440,6 +510,7 @@ export const ShortsPlayerModal: React.FC<ShortsPlayerModalProps> = ({
         dubKey: nextShortItem.youtubeId || nextShortItem.id,
         videoId: nextShortItem.id,
         youtubeId: nextShortItem.youtubeId,
+        mediaUrl: nextShortItem.source !== 'youtube' ? nextShortItem.videoUrl : undefined,
         title: nextShortItem.title,
         description: nextShortItem.caption,
         creatorName: nextShortItem.creator.name,
@@ -467,15 +538,16 @@ export const ShortsPlayerModal: React.FC<ShortsPlayerModalProps> = ({
           sendYTCommand(ytSlotRefs.current[preloadSlot], 'cueVideoById', [{ videoId: nextYtId, startSeconds: 0 }]);
         }
       } else if (nextShortItem.source !== 'youtube' && nextShortItem.videoUrl && videoSlotRefs.current[preloadSlot]) {
+        warmVideoStreamFast(nextShortItem.videoUrl);
         videoSlotRefs.current[preloadSlot]!.load();
       }
-    }, 220);
+    }, 0);
 
-    // Safety reveal fallback if a browser blocks YouTube infoDelivery messages
+    // Reveal frame immediately (90ms max safety fallback so poster never holds back active playback)
     const revealTimer = window.setTimeout(() => {
       setFrameReady(true);
       setIsBuffering(false);
-    }, 1800);
+    }, 90);
 
     return () => {
       window.clearTimeout(preloadTimer);
@@ -592,6 +664,7 @@ export const ShortsPlayerModal: React.FC<ShortsPlayerModalProps> = ({
     dubKey: isOpen ? shortDubKey : null,
     videoId: currentShort?.id,
     youtubeId: currentShort?.youtubeId,
+    mediaUrl: currentShort && !isYouTube ? currentShort.videoUrl : undefined,
     title: currentShort?.title,
     description: currentShort?.caption,
     creatorName: currentShort?.creator.name,
@@ -686,66 +759,26 @@ export const ShortsPlayerModal: React.FC<ShortsPlayerModalProps> = ({
 
   const toggleLike = async (forceLike = false) => {
     if (!currentShort) return;
-    if (isYouTube) {
-      const alreadyLiked = Boolean(currentShort.userInteractions?.isLiked);
-      const nextLiked = forceLike ? true : !alreadyLiked;
-      const applyOptimisticYouTubeLike = () => {
-        setItems((prev) =>
-          prev.map((item, idx) =>
-            idx === currentIndex
-              ? {
-                  ...item,
-                  stats: {
-                    ...item.stats,
-                    likes: Math.max(
-                      0,
-                      item.stats.likes + (nextLiked === Boolean(item.userInteractions?.isLiked) ? 0 : nextLiked ? 1 : -1)
-                    ),
-                  },
-                  userInteractions: { ...item.userInteractions, isLiked: nextLiked },
-                }
-              : item
-          )
-        );
-      };
+    const targetIdx = currentIndex;
+    const canonicalId = currentShort.youtubeId ? `yt_${currentShort.youtubeId}` : currentShort.id;
+    const alreadyLiked = Boolean(currentShort.userInteractions?.isLiked);
+    if (forceLike && alreadyLiked) return;
+    const nextLiked = forceLike ? true : !alreadyLiked;
 
-      if (!api.getToken()) {
-        if (forceLike) {
-          applyOptimisticYouTubeLike();
-          return;
-        }
-        setActionNotice({
-          text: 'Sign in and connect Google YouTube permission to like on YouTube.',
-          url: currentShort.youtubeId ? `https://youtube.com/shorts/${currentShort.youtubeId}` : undefined,
-        });
-        return;
-      }
-      try {
-        await api.rateYouTubeVideo(currentShort.youtubeId || currentShort.id, nextLiked ? 'like' : 'none');
-        setActionNotice(null);
-        applyOptimisticYouTubeLike();
-      } catch (err: any) {
-        if (forceLike) {
-          applyOptimisticYouTubeLike();
-          return;
-        }
-        setActionNotice({
-          text: err?.message || 'YouTube OAuth authorization required to like on YouTube.',
-          url: currentShort.youtubeId ? `https://youtube.com/shorts/${currentShort.youtubeId}` : undefined,
-        });
-      }
+    if (!api.getToken()) {
+      setActionNotice({
+        text: 'Sign in on MOTHERLAND to save your reactions permanently.',
+      });
       return;
+    }
+
+    if (nextLiked && dislikedMap[currentShort.id]) {
+      setDislikedMap((d) => ({ ...d, [currentShort.id]: false }));
     }
 
     setItems((prev) =>
       prev.map((item, idx) => {
-        if (idx !== currentIndex) return item;
-        const alreadyLiked = Boolean(item.userInteractions?.isLiked);
-        if (forceLike && alreadyLiked) return item;
-        const nextLiked = forceLike ? true : !alreadyLiked;
-        if (nextLiked && dislikedMap[item.id]) {
-          setDislikedMap((d) => ({ ...d, [item.id]: false }));
-        }
+        if (idx !== targetIdx) return item;
         return {
           ...item,
           stats: {
@@ -759,6 +792,36 @@ export const ShortsPlayerModal: React.FC<ShortsPlayerModalProps> = ({
         };
       })
     );
+
+    try {
+      const res = await api.reactToPost(canonicalId, 'like', {
+        creatorId: currentShort.creator.id,
+        creatorName: currentShort.creator.name,
+        title: currentShort.title,
+      });
+      setActionNotice(null);
+      setItems((prev) =>
+        prev.map((item, idx) => {
+          if (idx !== targetIdx) return item;
+          return {
+            ...item,
+            stats: {
+              ...item.stats,
+              likes: Math.max(item.stats.likes, res.likes || 0),
+            },
+            userInteractions: {
+              ...item.userInteractions,
+              isLiked: Boolean(res.userInteractions?.isLiked ?? nextLiked),
+            },
+          };
+        })
+      );
+      if (isYouTube && currentShort.youtubeId) {
+        api.rateYouTubeVideo(currentShort.youtubeId, nextLiked ? 'like' : 'none').catch(() => {});
+      }
+    } catch {
+      // Keep UI responsive cleanly
+    }
   };
 
   const toggleDislike = () => {
@@ -772,53 +835,49 @@ export const ShortsPlayerModal: React.FC<ShortsPlayerModalProps> = ({
 
   const toggleFollow = async () => {
     if (!currentShort) return;
-    if (isYouTube) {
-      if (!api.getToken()) {
-        setActionNotice({
-          text: 'Sign in and connect YouTube permission to Support this channel on YouTube.',
-          url: `https://www.youtube.com/channel/${encodeURIComponent(currentShort.creator.id)}`,
-        });
-        return;
-      }
-      const nextSub = !currentShort.creator.isFollowing;
-      try {
-        const res = await api.subscribeYouTubeChannel(
-          currentShort.creator.id,
-          nextSub ? 'subscribe' : 'unsubscribe'
-        );
-        if (res.success) {
-          setActionNotice(null);
-          setItems((prev) =>
-            prev.map((item, idx) =>
-              idx === currentIndex
-                ? { ...item, creator: { ...item.creator, isFollowing: Boolean(res.subscribed) } }
-                : item
-            )
-          );
-        }
-      } catch (err: any) {
-        setActionNotice({
-          text: err?.message || 'YouTube OAuth scope required to Support this channel.',
-          url: `https://www.youtube.com/channel/${encodeURIComponent(currentShort.creator.id)}`,
-        });
-      }
-      return;
-    }
-
     if (!api.getToken()) {
-      setActionNotice({ text: 'Sign in to Support MOTHERLAND creators.' });
+      setActionNotice({ text: 'Sign in to Support creators on MOTHERLAND.' });
       return;
     }
     try {
-      const res = await api.toggleFollow(currentShort.creator.id);
-      setActionNotice(null);
-      setItems((prev) =>
-        prev.map((item, idx) =>
-          idx === currentIndex
-            ? { ...item, creator: { ...item.creator, isFollowing: Boolean(res.isFollowing) } }
-            : item
-        )
-      );
+      if (currentShort.source === 'motherland') {
+        const res = await api.toggleFollow(currentShort.creator.id);
+        setActionNotice(null);
+        setItems((prev) =>
+          prev.map((item) =>
+            item.creator.id === currentShort.creator.id
+              ? { ...item, creator: { ...item.creator, isFollowing: Boolean(res.isFollowing) } }
+              : item
+          )
+        );
+        onSupportChanged?.();
+      } else {
+        const res = await api.toggleFollowCreator({
+          creatorId: currentShort.creator.id,
+          source: currentShort.source,
+          displayName: currentShort.creator.name,
+          username: currentShort.creator.username,
+          avatar: currentShort.creator.avatar,
+          channelId: currentShort.source === 'youtube' ? currentShort.creator.id : undefined,
+        });
+        setActionNotice(null);
+        setItems((prev) =>
+          prev.map((item) =>
+            item.creator.id === currentShort.creator.id
+              ? { ...item, creator: { ...item.creator, isFollowing: Boolean(res.isFollowing) } }
+              : item
+          )
+        );
+        onSupportChanged?.();
+        if (currentShort.source === 'youtube') {
+          api
+            .subscribeYouTubeChannel(
+              currentShort.creator.id,
+              res.isFollowing ? 'subscribe' : 'unsubscribe'
+            )
+            .catch(() => {});
+        }
+      }
     } catch (err: any) {
       setActionNotice({ text: err?.message || 'Could not update Support status.' });
     }
@@ -1192,6 +1251,7 @@ export const ShortsPlayerModal: React.FC<ShortsPlayerModalProps> = ({
                       ytSlotRefs.current[slot] = el;
                     }}
                     src={ytSlotUrls[slot]}
+                    loading="eager"
                     onLoad={() => {
                       registerYTListeningHandshake(ytSlotRefs.current[slot], slot + 1);
                       if (
@@ -1205,6 +1265,10 @@ export const ShortsPlayerModal: React.FC<ShortsPlayerModalProps> = ({
                           isActive ? 'loadVideoById' : 'cueVideoById',
                           [{ videoId: slotShort.youtubeId, startSeconds: 0 }]
                         );
+                      }
+                      if (isActive) {
+                        setFrameReady(true);
+                        setIsBuffering(false);
                       }
                       if (isActive && (silenceOriginalRef.current || isMutedRef.current)) {
                         sendYTCommand(ytSlotRefs.current[slot], 'setVolume', [0]);
@@ -1246,15 +1310,19 @@ export const ShortsPlayerModal: React.FC<ShortsPlayerModalProps> = ({
                         });
                       }
                     }}
-                    onCanPlay={() => {
+                    onLoadedData={() => {
                       nativeSlotReadyIdRef.current[slot] = slotShort.id;
                       if (isActive) {
                         setFrameReady(true);
                         setIsBuffering(false);
                       }
                     }}
-                    onWaiting={() => {
-                      if (isActive) setIsBuffering(true);
+                    onCanPlay={() => {
+                      nativeSlotReadyIdRef.current[slot] = slotShort.id;
+                      if (isActive) {
+                        setFrameReady(true);
+                        setIsBuffering(false);
+                      }
                     }}
                     onPlaying={() => {
                       nativeSlotReadyIdRef.current[slot] = slotShort.id;
@@ -1314,12 +1382,12 @@ export const ShortsPlayerModal: React.FC<ShortsPlayerModalProps> = ({
             }}
           />
 
-          {/* MOTHERLAND Branded Paused (Rotating Original Logo) vs Genuine Buffering Indicator */}
+          {/* MOTHERLAND Branded Paused Indicator (Zero blocking buffering spinners) */}
           <VideoBrandOverlay
-            mode={isPlaying && isBuffering ? 'buffering' : 'paused'}
+            mode="paused"
             visible={
               !(isYouTube && !isOnline) &&
-              (!isPlaying || (isPlaying && isBuffering && !frameReady) || playPulseIcon === 'pause')
+              (!isPlaying || playPulseIcon === 'pause')
             }
           />
 
@@ -1490,9 +1558,21 @@ export const ShortsPlayerModal: React.FC<ShortsPlayerModalProps> = ({
                   <span className="w-1.5 h-1.5 rounded-full bg-red-500 animate-pulse" />
                   {isYouTube ? 'YouTube Live' : 'MOTHERLAND Live'}
                 </span>
-              ) : isYouTube ? (
+              ) : currentShort.source === 'youtube' ? (
                 <span className="inline-flex items-center gap-1 text-red-400 font-semibold">
                   <Youtube className="w-3.5 h-3.5" /> YouTube Small Video
+                </span>
+              ) : currentShort.source === 'tiktok' ? (
+                <span className="inline-flex items-center gap-1 text-pink-400 font-semibold">
+                  <Music2 className="w-3.5 h-3.5" /> TikTok Small Video
+                </span>
+              ) : currentShort.source === 'instagram' ? (
+                <span className="inline-flex items-center gap-1 text-amber-400 font-semibold">
+                  <Camera className="w-3.5 h-3.5" /> Instagram Small Video
+                </span>
+              ) : currentShort.source === 'facebook' ? (
+                <span className="inline-flex items-center gap-1 text-blue-400 font-semibold">
+                  <Globe className="w-3.5 h-3.5" /> Facebook Small Video
                 </span>
               ) : (
                 <span className="inline-flex items-center gap-1 text-[#2B8A86] font-semibold">
@@ -1705,16 +1785,6 @@ export const ShortsPlayerModal: React.FC<ShortsPlayerModalProps> = ({
                   onAfterSelect={(lang) => {
                     if (lang !== 'original') {
                       if (isMuted) setIsMuted(false);
-                      const ytFrame = ytSlotRefs.current[activeSlot];
-                      if (isYouTube && ytFrame) {
-                        sendYTCommand(ytFrame, 'setVolume', [0]);
-                        sendYTCommand(ytFrame, 'mute');
-                      }
-                      const vidEl = videoSlotRefs.current[activeSlot];
-                      if (vidEl) {
-                        vidEl.volume = 0;
-                        vidEl.muted = true;
-                      }
                     } else {
                       const ytFrame = ytSlotRefs.current[activeSlot];
                       if (isYouTube && ytFrame) {

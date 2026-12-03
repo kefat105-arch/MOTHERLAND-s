@@ -77,17 +77,27 @@ export function sendYTCommand(
 
 export function registerYTListeningHandshake(iframe: HTMLIFrameElement | null, id = 1) {
   if (!iframe?.contentWindow) return;
-  try {
-    iframe.contentWindow.postMessage(
-      JSON.stringify({
-        event: 'listening',
-        id,
-        channel: 'widget',
-      }),
-      '*'
-    );
-  } catch {
-    // Ignore if frame not ready
+  const sendPing = () => {
+    if (!iframe?.contentWindow) return;
+    try {
+      iframe.contentWindow.postMessage(
+        JSON.stringify({
+          event: 'listening',
+          id,
+          channel: 'widget',
+        }),
+        '*'
+      );
+    } catch {
+      // Ignore if frame not ready
+    }
+  };
+  sendPing();
+  if (typeof window !== 'undefined') {
+    window.setTimeout(sendPing, 80);
+    window.setTimeout(sendPing, 250);
+    window.setTimeout(sendPing, 750);
+    window.setTimeout(sendPing, 1600);
   }
 }
 

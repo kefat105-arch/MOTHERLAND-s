@@ -22,9 +22,10 @@ export const GLOBAL_VIDEO_CATEGORIES: GlobalVideoCategoryDef[] = [
     discoveryQueries: [
       'live acoustic concert session 4K',
       'Bangla folk band studio live',
+      'Coke Studio Pakistan Pasoori live session',
       'world instrumental guitar piano concert',
       'indie music live performance',
-      'Coke Studio acoustic session',
+      'Coke Studio Bangla acoustic session',
     ],
   },
   {
@@ -48,6 +49,7 @@ export const GLOBAL_VIDEO_CATEGORIES: GlobalVideoCategoryDef[] = [
     keywords: ['cricket', 'wicket', 'century', 'batsman', 'bowler', 'icc', 'ipl', 'bpl', 'tigers', 'tennis', 'badminton', 'olympics', 'ক্রিকেট', 'সাকিব', 'তামিম'],
     discoveryQueries: [
       'Bangladesh cricket highlights',
+      'Pakistan India cricket thriller match highlights',
       'cricket thriller match last over',
       'international cricket bowling masterclass',
       'olympics badminton table tennis highlights',
@@ -126,8 +128,9 @@ export const GLOBAL_VIDEO_CATEGORIES: GlobalVideoCategoryDef[] = [
     keywords: ['travel', 'tour', 'tourism', 'vlog', 'trip', 'journey', 'sajek', 'cox', 'sylhet', 'bandarban', 'dhaka', 'peru', 'japan', 'europe', 'ভ্রমণ', 'সাজেক', 'সিলেট'],
     discoveryQueries: [
       'Sajek Valley Bandarban Bangladesh travel 4K',
+      'Hunza Valley Skardu Pakistan travel 4K',
       'world travel cinema 4K scenic journey',
-      'Japan Kyoto rural train travel 4K',
+      'Kashmir Manali India mountain travel 4K',
       'Sylhet tea garden Bangladesh drone tour',
     ],
   },
@@ -178,9 +181,10 @@ export const GLOBAL_VIDEO_CATEGORIES: GlobalVideoCategoryDef[] = [
     keywords: ['cook', 'cooking', 'food', 'recipe', 'kitchen', 'street food', 'biryani', 'chef', 'dish', 'meal', 'baking', 'রান্না', 'খাবার', 'বিরিয়ানি'],
     discoveryQueries: [
       'Dhaka Old Town street food tour',
+      'Karachi Lahore Pakistani street food 4K',
       'authentic Bengali curry cooking recipe',
+      'Mumbai Delhi Indian street food 4K',
       'artisan bakery pastry chef kitchen',
-      'world street food night market tour',
     ],
   },
   {
@@ -635,8 +639,8 @@ export function detectContentLanguage(text: string): 'bn' | 'hi' | 'en' | 'globa
   if (/\b(bangladesh|bangla|bengali|dhaka|kolkata|west bengal|sylhet|chattogram|rajshahi|sundarbans|sajek|natok|tollywood)\b/i.test(s)) {
     return 'bn';
   }
-  if (/[\u0900-\u097F]/.test(s)) return 'hi';
-  if (/\b(hindi|bollywood|india|indian|mumbai|delhi|nepal|kathmandu|nepali|arijit|shreya|bhajan|qawwali)\b/i.test(s)) {
+  if (/[\u0900-\u0963\u0966-\u097F]/.test(s) || /[ٹڈڑںےھ]/.test(s)) return 'hi';
+  if (/\b(hindi|bollywood|india|indian|mumbai|delhi|nepal|kathmandu|nepali|pakistan|pakistani|lahore|karachi|islamabad|urdu|punjabi|pasoori|ary|hum tv|geo tv|babar azam|shaheen|arijit|shreya|bhajan|qawwali|coke studio)\b/i.test(s)) {
     return 'hi';
   }
   if (/[a-zA-Z]{3,}/.test(s)) return 'en';

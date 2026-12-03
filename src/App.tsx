@@ -22,6 +22,9 @@ import {
   AlertCircle,
   WifiOff,
   PlusCircle,
+  Music2,
+  Camera,
+  Globe,
 } from 'lucide-react';
 import {
   useOfflineConnectivity,
@@ -34,6 +37,7 @@ import {
 import { api } from './api';
 import type {
   UserProfile,
+  PlatformSource,
   Post,
   Story,
   ShortVideo,
@@ -86,7 +90,11 @@ import {
   setWatchSuppressionUserId,
   WATCH_SUPPRESSED_EVENT,
 } from './services/watchSuppression';
-import { setFeedIntelUserId, recordFeedSignal } from './services/feedIntelligence';
+import {
+  setFeedIntelUserId,
+  recordFeedSignal,
+  setFollowedCreatorsForFeed,
+} from './services/feedIntelligence';
 import { parseGoogleOAuthHashRedirect } from './services/youtubeAuthService';
 import { setTranslationPrefs } from './services/translationService';
 import { TranslatableText } from './components/common/ExpandableTranslatableText';
@@ -202,6 +210,17 @@ export default function App() {
     pendingRequests: FriendRequest[];
     loaded: boolean;
   }>({ suggested: [], pendingRequests: [], loaded: false });
+  const [socialCreators, setSocialCreators] = useState<
+    Array<{
+      id: string;
+      displayName: string;
+      username: string;
+      avatar: string;
+      source: PlatformSource;
+      followersCount?: number;
+    }>
+  >([]);
+  const [followedSocialCreators, setFollowedSocialCreators] = useState<Record<string, boolean>>({});
   const [sentRequestIds, setSentRequestIds] = useState<Record<string, boolean>>({});
   const [expiredSessionHint, setExpiredSessionHint] = useState<{
     displayName?: string;
@@ -606,25 +625,71 @@ export default function App() {
   const refreshPeopleDiscovery = useCallback(async (userOverride?: UserProfile | null) => {
     const activeUser = userOverride !== undefined ? userOverride : currentUserRef.current;
     try {
+      const socialPromise = api.getSocialMixedFeed(1, 24).catch(() => ({
+        posts: [] as Post[],
+        creators: [] as Array<{
+          id: string;
+          displayName: string;
+          username: string;
+          avatar: string;
+          source: PlatformSource;
+          bio?: string;
+          followersCount?: number;
+        }>,
+        hasMore: false,
+      }));
+      let suggestedList: UserProfile[] = [];
+      let pendingList: FriendRequest[] = [];
+
       if (activeUser || api.getToken()) {
         const fr = await api.getFriendsData().catch(() => null);
         if (fr) {
-          setPeopleDiscovery({
-            suggested: fr.suggested || [],
-            pendingRequests: fr.pendingRequests || [],
-            loaded: true,
-          });
-          return;
+          suggestedList = fr.suggested || [];
+          pendingList = fr.pendingRequests || [];
+        } else {
+          const res = await api.searchUsers('').catch(() => ({ users: [] as UserProfile[] }));
+          suggestedList = (res.users || []).filter((u) => u.id !== activeUser?.id);
         }
+      } else {
+        const res = await api.searchUsers('').catch(() => ({ users: [] as UserProfile[] }));
+        suggestedList = res.users || [];
       }
-      const res = await api.searchUsers('').catch(() => ({ users: [] }));
+
       setPeopleDiscovery({
-        suggested: (res.users || []).filter((u) => u.id !== activeUser?.id),
-        pendingRequests: [],
+        suggested: suggestedList,
+        pendingRequests: pendingList,
         loaded: true,
       });
+
+      const socialRes = await socialPromise;
+      const existingUserIds = new Set(suggestedList.map((u) => u.id));
+      if (activeUser?.id) existingUserIds.add(activeUser.id);
+      const filteredCreators = (socialRes.creators || []).filter(
+        (c) => Boolean(c && c.id && c.displayName && !existingUserIds.has(c.id))
+      );
+      setSocialCreators(filteredCreators);
     } catch {
       setPeopleDiscovery((prev) => ({ ...prev, loaded: true }));
+    }
+  }, []);
+
+  const syncFollowedCreatorsState = useCallback(async () => {
+    if (!api.getToken()) {
+      setFollowedSocialCreators({});
+      setFollowedCreatorsForFeed([]);
+      return;
+    }
+    try {
+      const res = await api.getFollowedCreators();
+      const map: Record<string, boolean> = {};
+      for (const c of res.creators || []) {
+        if (c.username) map[`${c.source}:${c.username}`] = true;
+        if (c.creatorId) map[`${c.source}:${c.creatorId}`] = true;
+        if (c.displayName) map[`${c.source}:${c.displayName}`] = true;
+      }
+      setFollowedSocialCreators(map);
+    } catch {
+      // ignore transient errors
     }
   }, []);
 
@@ -890,7 +955,11 @@ export default function App() {
       }
 
       setWatchSuppressionUserId(resolvedUser?.id || null);
+      setFeedIntelUserId(resolvedUser?.id || null);
       setAuthToken(api.getToken() || '');
+      if (resolvedUser) {
+        void syncFollowedCreatorsState();
+      }
 
       if (resolvedUser) {
         if (resolvedUser.translationPrefs) {
@@ -1462,7 +1531,11 @@ export default function App() {
       });
     }
     try {
-      const res = await api.reactToPost(postId, reaction);
+      const res = await api.reactToPost(postId, reaction, {
+        creatorId: targetPost?.author?.id,
+        creatorName: targetPost?.author?.displayName,
+        title: targetPost?.content,
+      });
       setPosts((prev) =>
         prev.map((p) =>
           p.id === postId
@@ -1522,7 +1595,22 @@ export default function App() {
       });
     }
     try {
-      const res = await api.sharePost(postId);
+      const res = await api.sharePost(
+        postId,
+        undefined,
+        targetPost
+          ? {
+              content: targetPost.content,
+              mediaType: targetPost.mediaType,
+              mediaUrl: targetPost.mediaUrl,
+              thumbnailUrl: targetPost.thumbnailUrl,
+              mediaAspectRatio: targetPost.mediaAspectRatio,
+              hashtags: targetPost.hashtags,
+              source: targetPost.source,
+              authorName: targetPost.author?.displayName,
+            }
+          : undefined
+      );
       if (res.success && res.post) {
         const sharedItem = res.post;
         setPosts((prev) => [
@@ -1623,6 +1711,8 @@ export default function App() {
       setNotifications([]);
       setUnreadMessagesCount(0);
       setExpiredSessionHint(null);
+      setFollowedSocialCreators({});
+      setFollowedCreatorsForFeed([]);
       clearUserFeedCaches();
       if (feedFilterRef.current === 'saved') {
         setFeedFilter('all');
@@ -1645,6 +1735,8 @@ export default function App() {
     setNotifications([]);
     setUnreadMessagesCount(0);
     setExpiredSessionHint(null);
+    setFollowedSocialCreators({});
+    setFollowedCreatorsForFeed([]);
     clearUserFeedCaches();
     if (feedFilterRef.current === 'saved') {
       setFeedFilter('all');
@@ -1712,7 +1804,41 @@ export default function App() {
   // Render inline horizontal People Discovery & Friend Requests strip inside Home feed
   const renderHomePeopleStrip = () => {
     const hasRequests = peopleDiscovery.pendingRequests.length > 0;
-    const hasSuggested = peopleDiscovery.suggested.length > 0;
+    const suggestedIds = new Set(peopleDiscovery.suggested.map((p) => p.id));
+
+    // Combine real social creators from /api/social/mixed + distinct YouTube/social authors in loaded homePosts
+    const creatorCards: Array<{
+      id: string;
+      displayName: string;
+      username: string;
+      avatar: string;
+      source: PlatformSource;
+      followersCount?: number;
+    }> = [];
+    const seenCreatorKeys = new Set<string>();
+    for (const c of socialCreators) {
+      if (!c?.id || suggestedIds.has(c.id) || seenCreatorKeys.has(c.id)) continue;
+      seenCreatorKeys.add(c.id);
+      creatorCards.push(c);
+    }
+    for (const p of posts) {
+      if (creatorCards.length >= 24) break;
+      const author = p?.author;
+      if (!author?.id || author.id === currentUser?.id || suggestedIds.has(author.id) || seenCreatorKeys.has(author.id)) {
+        continue;
+      }
+      if (!author.displayName) continue;
+      seenCreatorKeys.add(author.id);
+      creatorCards.push({
+        id: author.id,
+        displayName: author.displayName,
+        username: author.username || author.displayName.toLowerCase().replace(/\s+/g, '_'),
+        avatar: author.avatar || '',
+        source: p.source || 'motherland',
+      });
+    }
+
+    const hasSuggested = peopleDiscovery.suggested.length > 0 || creatorCards.length > 0;
 
     return (
       <section
@@ -1727,7 +1853,7 @@ export default function App() {
               <Users className="w-4 h-4" />
             </div>
             <h3 className="font-bold text-sm text-[var(--text-primary)] truncate">
-              {hasRequests ? 'Friend Requests & People' : 'People You May Know'}
+              {hasRequests ? 'Friend Requests & People' : 'People & Creators You May Know'}
             </h3>
           </div>
           <button
@@ -1850,14 +1976,26 @@ export default function App() {
                   )}
                 </button>
                 <div className="p-2.5 flex-1 flex flex-col justify-between gap-2">
-                  <div className="min-w-0">
-                    <p className="text-xs font-bold text-[var(--text-primary)] truncate">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setCreatorTarget({
+                        userId: person.id,
+                        displayName: person.displayName,
+                        username: person.username,
+                        avatar: person.avatar,
+                        source: 'motherland',
+                      })
+                    }
+                    className="min-w-0 text-left hover:opacity-85 cursor-pointer"
+                  >
+                    <p className="text-xs font-bold text-[var(--text-primary)] truncate hover:underline">
                       {person.displayName}
                     </p>
                     <p className="text-[10px] text-[var(--text-secondary)] truncate">
                       @{person.username}
                     </p>
-                  </div>
+                  </button>
                   <button
                     type="button"
                     disabled={isSent}
@@ -1885,6 +2023,133 @@ export default function App() {
                       <>
                         <UserPlus className="w-3.5 h-3.5" />
                         <span>Add Friend</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+              </div>
+            );
+          })}
+
+          {creatorCards.map((creator) => {
+            const isFollowingSocial = Boolean(
+              (creator.username && followedSocialCreators[`${creator.source}:${creator.username}`]) ||
+                followedSocialCreators[`${creator.source}:${creator.id}`] ||
+                (creator.displayName && followedSocialCreators[`${creator.source}:${creator.displayName}`])
+            );
+            return (
+              <div
+                key={`cr-${creator.source}-${creator.id}`}
+                className="flex-shrink-0 w-[166px] rounded-2xl bg-[var(--bg-surface-alt)] border border-[var(--border-subtle)] overflow-hidden snap-start flex flex-col"
+              >
+                <button
+                  type="button"
+                  onClick={() =>
+                    setCreatorTarget({
+                      userId: creator.source === 'youtube' ? undefined : creator.id,
+                      channelId: creator.source === 'youtube' ? creator.id : undefined,
+                      displayName: creator.displayName,
+                      username: creator.username,
+                      avatar: creator.avatar,
+                      source: creator.source,
+                      subscriberCount: creator.followersCount
+                        ? `${creator.followersCount.toLocaleString()} followers`
+                        : undefined,
+                    })
+                  }
+                  className="relative w-full h-28 bg-black/20 overflow-hidden block"
+                >
+                  {creator.avatar ? (
+                    <img
+                      src={creator.avatar}
+                      alt={creator.displayName}
+                      referrerPolicy="no-referrer"
+                      className="w-full h-full object-cover"
+                    />
+                  ) : (
+                    <div className="w-full h-full bg-[var(--accent-primary-soft)] flex items-center justify-center text-2xl font-bold text-[var(--accent-primary)]">
+                      {creator.displayName?.[0] || 'C'}
+                    </div>
+                  )}
+                  <span className="absolute top-1.5 right-1.5 w-6 h-6 rounded-lg bg-black/70 backdrop-blur-sm flex items-center justify-center">
+                    {creator.source === 'youtube' ? (
+                      <Youtube className="w-3.5 h-3.5 text-red-500" />
+                    ) : creator.source === 'tiktok' ? (
+                      <Music2 className="w-3.5 h-3.5 text-pink-400" />
+                    ) : creator.source === 'instagram' ? (
+                      <Camera className="w-3.5 h-3.5 text-amber-400" />
+                    ) : creator.source === 'facebook' ? (
+                      <Globe className="w-3.5 h-3.5 text-blue-400" />
+                    ) : (
+                      <Shield className="w-3.5 h-3.5 text-[var(--accent-primary)]" />
+                    )}
+                  </span>
+                </button>
+                <div className="p-2.5 flex-1 flex flex-col justify-between gap-2">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setCreatorTarget({
+                        userId: creator.source === 'youtube' ? undefined : creator.id,
+                        channelId: creator.source === 'youtube' ? creator.id : undefined,
+                        displayName: creator.displayName,
+                        username: creator.username,
+                        avatar: creator.avatar,
+                        source: creator.source,
+                        subscriberCount: creator.followersCount
+                          ? `${creator.followersCount.toLocaleString()} followers`
+                          : undefined,
+                      })
+                    }
+                    className="min-w-0 text-left hover:opacity-85 cursor-pointer"
+                  >
+                    <p className="text-xs font-bold text-[var(--text-primary)] truncate hover:underline">
+                      {creator.displayName}
+                    </p>
+                    <p className="text-[10px] text-[var(--text-secondary)] truncate">
+                      @{creator.username}
+                    </p>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      if (!requireSignedIn()) return;
+                      try {
+                        const res = await api.toggleFollowCreator({
+                          creatorId: creator.id,
+                          source: creator.source,
+                          displayName: creator.displayName,
+                          username: creator.username,
+                          avatar: creator.avatar,
+                          channelId: creator.source === 'youtube' ? creator.id : undefined,
+                        });
+                        const nextMap: Record<string, boolean> = {};
+                        for (const c of res.creators || []) {
+                          if (c.username) nextMap[`${c.source}:${c.username}`] = true;
+                          if (c.creatorId) nextMap[`${c.source}:${c.creatorId}`] = true;
+                          if (c.displayName) nextMap[`${c.source}:${c.displayName}`] = true;
+                        }
+                        setFollowedSocialCreators(nextMap);
+                        void refreshCurrentUserCounts();
+                      } catch {
+                        // ignore transient error
+                      }
+                    }}
+                    className={`w-full min-h-[34px] rounded-xl text-[11px] font-bold flex items-center justify-center gap-1 ${
+                      isFollowingSocial
+                        ? 'ml-flame-box-active text-[var(--text-primary)]'
+                        : 'bg-[var(--accent-primary)] text-[var(--accent-primary-contrast)]'
+                    }`}
+                  >
+                    {isFollowingSocial ? (
+                      <>
+                        <UserCheck className="w-3.5 h-3.5" />
+                        <span>Following</span>
+                      </>
+                    ) : (
+                      <>
+                        <UserPlus className="w-3.5 h-3.5" />
+                        <span>Follow</span>
                       </>
                     )}
                   </button>
@@ -2494,6 +2759,10 @@ export default function App() {
               if (requireSignedIn()) setIsWatchHistoryOpen(true);
             }}
             onOpenCreator={(target) => setCreatorTarget(target)}
+            onSupportChanged={() => {
+              void refreshCurrentUserCounts();
+              void syncFollowedCreatorsState();
+            }}
             refreshSignal={videoRefreshSignal}
           />
         </div>
@@ -2590,7 +2859,7 @@ export default function App() {
                 username: c.username,
                 avatar: c.avatar,
                 source: c.source || 'motherland',
-                channelId: c.id,
+                channelId: c.channelId || c.id,
               })
             }
             onOpenAuthModal={() => setIsAuthOpen(true)}
@@ -2823,6 +3092,10 @@ export default function App() {
               setCommentsDrawerState({ isOpen: true, postId, youtubeVideoId, title })
             }
             onOpenCreator={(target) => setCreatorTarget(target)}
+            onSupportChanged={() => {
+              void refreshCurrentUserCounts();
+              void syncFollowedCreatorsState();
+            }}
           />
         );
       })()}
@@ -3020,6 +3293,7 @@ export default function App() {
         }}
         onSupportChanged={() => {
           void refreshCurrentUserCounts();
+          void syncFollowedCreatorsState();
         }}
       />
 

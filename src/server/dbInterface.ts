@@ -25,6 +25,7 @@ import type {
   AdminConfigChatMessage,
   UserRecommendationProfile,
   RecommendationSignalPayload,
+  FollowedCreatorRecord,
 } from '../types';
 import type {
   UserAccount,
@@ -199,6 +200,27 @@ export interface DatabaseBackend {
   getUserFollowingIds(userId: string): Promise<string[]>;
   follow(followerId: string, followingId: string): Promise<boolean>;
   unfollow(followerId: string, followingId: string): Promise<boolean>;
+  getFollowedCreators(userId: string): Promise<FollowedCreatorRecord[]>;
+  toggleFollowCreator(
+    userId: string,
+    creator: {
+      creatorId: string;
+      source: PlatformSource;
+      displayName: string;
+      username?: string;
+      avatar?: string;
+      channelId?: string;
+    }
+  ): Promise<{ isFollowing: boolean; creator?: FollowedCreatorRecord; followingCount: number }>;
+  getBatchInteractionState(
+    ids: string[],
+    userId?: string
+  ): Promise<{
+    likedIds: string[];
+    savedIds: string[];
+    likeCounts: Record<string, number>;
+    commentCounts: Record<string, number>;
+  }>;
   isBlocked(userId: string, targetUserId: string): Promise<boolean>;
   toggleBlock(userId: string, targetUserId: string): Promise<boolean>;
   getBlockedUserIds(userId: string): Promise<string[]>;

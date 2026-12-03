@@ -23,24 +23,19 @@ import { getSessionSeed, normalizeSuppressId } from './watchSuppression';
 
 const FEED_INTEL_STORAGE_PREFIX = 'motherland_feed_intel_v1';
 
-// Primary South Asia + Global Top Video Creator & Viewer Countries
-export const PRIORITY_SOUTH_ASIA_REGIONS = ['BD', 'IN', 'NP'] as const;
+// Primary South Asia + Global Top Video Creator & Viewer Countries (Bangladesh, India, Pakistan prominent)
+export const PRIORITY_SOUTH_ASIA_REGIONS = ['BD', 'IN', 'PK', 'NP'] as const;
 export const TOP_GLOBAL_CREATOR_REGIONS = [
   'US',
   'GB',
-  'PK',
   'AE',
+  'ID',
   'SA',
   'MY',
   'SG',
-  'KR',
-  'JP',
-  'ID',
-  'BR',
   'CA',
   'AU',
-  'DE',
-  'FR',
+  'BR',
 ] as const;
 
 export const ALL_PRIORITY_REGIONS = [
@@ -48,22 +43,25 @@ export const ALL_PRIORITY_REGIONS = [
   ...TOP_GLOBAL_CREATOR_REGIONS,
 ] as const;
 
-// Regional & South Asian + Global balanced seed queries (Bangla, Kolkata, Hindi/India, Nepal)
+// Regional & South Asian + Global balanced seed queries (Bangladesh, India/Kolkata, Pakistan, Nepal)
 export const REGIONAL_BANGLA_HINDI_QUERIES: string[] = [
   'Bangladesh trending music coke studio bangla',
   'Bangla natok comedy drama latest Bangladesh',
   'Kolkata Bengali vlog travel food music',
+  'Pakistan trending song Coke Studio Pasoori',
   'Bangladesh cricket highlights Tigers',
   'Old Dhaka street food Sylhet Sajek Bandarban 4K',
+  'Pakistani street food Karachi Lahore 4K',
   'Hindi trending song Bollywood acoustic India',
   'India street food travel documentary 4K',
+  'Pakistan Northern Areas Hunza Skardu travel 4K',
+  'Pakistan cricket highlights thriller match',
   'Nepal Himalayas Kathmandu travel vlog 4K',
   'Bangla motivational podcast tech review',
   'Kolkata comedy standup Bengali cinema',
   'Bangladesh village life agriculture river fishing',
   'India science space ISRO technology documentary',
   'Bangla folk Baul Warfaze Artcell James song',
-  'Nepal trekking Mount Everest nature 4K',
   'Hindi comedy sketch family entertainment India',
   'Bangladesh Padma bridge Dhaka metro rail 4K',
 ];
@@ -72,17 +70,97 @@ export const REGIONAL_SHORTS_QUERIES: string[] = [
   'Bangla song status Bangladesh #shorts',
   'Bangla funny comedy natok clip #shorts',
   'Kolkata Bengali street food vlog #shorts',
+  'Pakistan cricket viral moments #shorts',
   'Bangladesh cricket amazing moments #shorts',
   'Hindi trending song Bollywood India #shorts',
+  'Pakistani street food Karachi Lahore #shorts',
   'Nepal Himalayas mountains scenic #shorts',
   'Dhaka village nature river #shorts',
   'Indian street food cooking amazing #shorts',
 ];
 
 let activeIntelUserId: string | null = null;
+const FOLLOWED_CREATORS_FEED_PREFIX = 'motherland_followed_creators_feed_v1';
+
+interface FollowedCreatorLookupEntry {
+  creatorId: string;
+  channelId: string;
+  displayName: string;
+  username: string;
+}
+
+let inMemoryFollowedCreators: FollowedCreatorLookupEntry[] = [];
+
+function getFollowedFeedKey(): string {
+  return activeIntelUserId
+    ? `${FOLLOWED_CREATORS_FEED_PREFIX}_${activeIntelUserId}`
+    : `${FOLLOWED_CREATORS_FEED_PREFIX}_guest`;
+}
+
+export function setFollowedCreatorsForFeed(
+  creators: Array<{
+    creatorId?: string;
+    channelId?: string;
+    displayName?: string;
+    username?: string;
+  }>
+): void {
+  const normalized = (Array.isArray(creators) ? creators : [])
+    .map((c) => ({
+      creatorId: String(c.creatorId || '').trim().toLowerCase(),
+      channelId: String(c.channelId || '').trim().toLowerCase(),
+      displayName: String(c.displayName || '').trim().toLowerCase(),
+      username: String(c.username || '').trim().toLowerCase().replace(/^@+/, ''),
+    }))
+    .filter((c) => c.creatorId || c.channelId || c.displayName || c.username);
+  inMemoryFollowedCreators = normalized;
+  if (typeof window !== 'undefined') {
+    try {
+      localStorage.setItem(getFollowedFeedKey(), JSON.stringify(normalized));
+    } catch {
+      // ignore storage quota errors
+    }
+  }
+}
+
+function getFollowedCreatorsLookup(): FollowedCreatorLookupEntry[] {
+  if (inMemoryFollowedCreators.length > 0) return inMemoryFollowedCreators;
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = localStorage.getItem(getFollowedFeedKey());
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      inMemoryFollowedCreators = parsed;
+      return parsed;
+    }
+  } catch {
+    // ignore
+  }
+  return [];
+}
+
+export function isFollowedCreatorForFeed(
+  creatorId?: string | null,
+  creatorName?: string | null,
+  username?: string | null
+): boolean {
+  const list = getFollowedCreatorsLookup();
+  if (list.length === 0) return false;
+  const cid = String(creatorId || '').trim().toLowerCase();
+  const cname = String(creatorName || '').trim().toLowerCase();
+  const uname = String(username || '').trim().toLowerCase().replace(/^@+/, '');
+  return list.some(
+    (f) =>
+      (cid && (f.creatorId === cid || f.channelId === cid)) ||
+      (cname && f.displayName === cname) ||
+      (uname && f.username === uname)
+  );
+}
 
 export function setFeedIntelUserId(userId?: string | null): void {
   activeIntelUserId = userId ? String(userId).trim() : null;
+  inMemoryFollowedCreators = [];
 }
 
 function getIntelStorageKey(): string {
@@ -597,6 +675,9 @@ export function scoreAndRankDirectFeed<
     score += Math.max(-25, Math.min(38, catAffinity * 0.7 * stageMult));
     score += Math.max(-12, Math.min(18, subAffinity * 0.55 * stageMult));
     score += Math.max(-20, Math.min(28, creatorAffinity * 0.75 * stageMult));
+    if (isFollowedCreatorForFeed(creatorId, item.channel?.title)) {
+      score += 48;
+    }
 
     // 2. Language & Regional Priority (Bangla + India/Kolkata/Hindi + Nepal baseline, shifting dynamically if user prefers English)
     const learnedLang = profile.languageScores?.[cls.language] || 0;
@@ -638,6 +719,16 @@ export function scoreAndRankDirectFeed<
     const engagement = likes * 1.5 + comments * 2.5 + views * 0.002;
     score += Math.log10(engagement + 1) * 4.2;
     if (views > 0 && views < 250_000) score += 3.5;
+
+    // 5b. Prevent repetitive daily TV soap drama serial episodes from flooding Home mix unless explicitly searched
+    const titleAndChannel = `${item.title || ''} ${item.channel?.title || ''}`;
+    const isSoapDramaSerial =
+      /\b(ep(?:isode)?\s*\d+|mega\s*ep|ost|teaser|promo|drama\s*serial|har pal geo|hum tv|ary digital|green tv|natok)\b/i.test(
+        titleAndChannel
+      ) && !profile.searchInterests?.some((q) => titleAndChannel.toLowerCase().includes(q.toLowerCase()));
+    if (isSoapDramaSerial) {
+      score -= 22;
+    }
 
     // 6. Freshness + Session Jitter so every refresh varies cleanly
     const pubMs = item.publishedAt ? new Date(item.publishedAt).getTime() : now;

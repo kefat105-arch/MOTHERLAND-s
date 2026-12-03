@@ -25,6 +25,7 @@ import type {
   AdminConfigChatMessage,
   UserRecommendationProfile,
   RecommendationSignalPayload,
+  FollowedCreatorRecord,
 } from '../types';
 import {
   MotherlandDatabase,
@@ -870,6 +871,36 @@ export class MotherlandJsonAdapter implements DatabaseBackend {
 
   public async getUserFollowingIds(userId: string): Promise<string[]> {
     return this.inner.getUserFollowingIds(userId);
+  }
+
+  public async getFollowedCreators(userId: string): Promise<FollowedCreatorRecord[]> {
+    return this.inner.getFollowedCreators(userId);
+  }
+
+  public async toggleFollowCreator(
+    userId: string,
+    creator: {
+      creatorId: string;
+      source: PlatformSource;
+      displayName: string;
+      username?: string;
+      avatar?: string;
+      channelId?: string;
+    }
+  ): Promise<{ isFollowing: boolean; creator?: FollowedCreatorRecord; followingCount: number }> {
+    return this.inner.toggleFollowCreator(userId, creator);
+  }
+
+  public async getBatchInteractionState(
+    ids: string[],
+    userId?: string
+  ): Promise<{
+    likedIds: string[];
+    savedIds: string[];
+    likeCounts: Record<string, number>;
+    commentCounts: Record<string, number>;
+  }> {
+    return this.inner.getBatchInteractionState(ids, userId);
   }
 
   public async getRecommendationProfile(userId?: string): Promise<UserRecommendationProfile | null> {

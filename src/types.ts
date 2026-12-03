@@ -85,6 +85,8 @@ export interface UserProfile {
   friendsCount: number;
   followersCount: number;
   followingCount: number;
+  followedSource?: PlatformSource;
+  followedChannelId?: string;
   postsCount?: number;
   videosCount?: number;
   smallVideosCount?: number;
@@ -514,12 +516,13 @@ export interface NotificationItem {
 }
 
 export interface RegisterPayload {
-  fullName: string;
-  username: string;
+  identifier?: string; // phone number or Gmail/email
+  fullName?: string;
+  username?: string;
   email?: string;
   phoneNumber?: string;
   password: string;
-  dateOfBirth: string;
+  dateOfBirth?: string;
   otpCode?: string;
   gender?: string;
   address?: string;
@@ -944,4 +947,17 @@ export interface ActiveFeedVideoState {
   currentQueuePosition: number;
   updatedAt: number;
 }
+
+export interface FollowedCreatorRecord {
+  userId: string;
+  creatorKey: string;
+  creatorId: string;
+  source: PlatformSource;
+  displayName: string;
+  username: string;
+  avatar: string;
+  channelId?: string;
+  createdAt: string;
+}
+
 

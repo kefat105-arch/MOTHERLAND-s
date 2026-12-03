@@ -4,6 +4,7 @@
 
 import type {
   UserProfile,
+  PlatformSource,
   Post,
   Story,
   ShortVideo,
@@ -38,6 +39,7 @@ import type {
   LiveSpyPublicState,
   LiveSpySecretAssignment,
   RecommendationSignalPayload,
+  FollowedCreatorRecord,
 } from './types';
 import type {
   CoinTransaction,
@@ -58,7 +60,11 @@ import {
   getSessionSeed,
   recordShownFeedIds,
 } from './services/watchSuppression';
-import { recordFeedSignal } from './services/feedIntelligence';
+import {
+  isFollowedCreatorForFeed,
+  recordFeedSignal,
+  setFollowedCreatorsForFeed,
+} from './services/feedIntelligence';
 import { detectContentLanguage } from './shared/videoCategories';
 import {
   isAppOnline,
@@ -76,6 +82,8 @@ import {
   mirrorOnlineLongVideos,
 } from './services/offlineVideoEngine';
 import { directYouTubeService } from './services/directYouTubeService';
+import { prefetchVideoDubbing } from './services/videoVoiceDubbingService';
+import { warmVideoStreamFast } from './utils/instantVideoPreloader';
 import {
   addLocalLiveComment,
   addLocalPostComment,
@@ -1169,7 +1177,93 @@ export const api = {
     return parseJsonOrThrow(res);
   },
 
-  // Posts & Feed (MOTHERLAND Backend Native + Direct Browser YouTube Decoupled Parallel Merge)
+  async getSocialMixedFeed(
+    page = 1,
+    pageSize = 8,
+    signal?: AbortSignal
+  ): Promise<{
+    posts: Post[];
+    creators: Array<{
+      id: string;
+      displayName: string;
+      username: string;
+      avatar: string;
+      source: PlatformSource;
+      bio?: string;
+      followersCount?: number;
+    }>;
+    hasMore: boolean;
+  }> {
+    if (!isAppOnline()) {
+      return { posts: [], creators: [], hasMore: false };
+    }
+    try {
+      const params = new URLSearchParams({
+        page: String(page),
+        pageSize: String(pageSize),
+        seed: getSessionSeed(),
+      });
+      const res = await authFetch(`${API_BASE}/social/mixed?${params.toString()}`, { signal });
+      if (!res.ok) return { posts: [], creators: [], hasMore: false };
+      const data = await res.json();
+      return {
+        posts: Array.isArray(data?.posts) ? data.posts : [],
+        creators: Array.isArray(data?.creators) ? data.creators : [],
+        hasMore: Boolean(data?.hasMore),
+      };
+    } catch (err: any) {
+      if (err?.name === 'AbortError') throw err;
+      return { posts: [], creators: [], hasMore: false };
+    }
+  },
+
+  async getSocialCreatorProfile(params: {
+    source: 'tiktok' | 'instagram' | 'facebook';
+    username?: string;
+    userId?: string;
+    displayName?: string;
+    avatar?: string;
+  }): Promise<{
+    creator: {
+      id: string;
+      source: 'tiktok' | 'instagram' | 'facebook';
+      displayName: string;
+      username: string;
+      avatar: string;
+      bio: string;
+      isVerified: boolean;
+      followerCount: number;
+      followingCount: number;
+      heartCount: number;
+      videoCount: number;
+      profileUrl: string;
+    };
+    videos: Array<{
+      id: string;
+      title: string;
+      thumbnailUrl: string;
+      videoUrl: string;
+      duration: string;
+      durationSeconds: number;
+      aspectRatio?: '9:16' | '16:9';
+      views: number;
+      likes: number;
+      comments: number;
+      shares: number;
+      createdAt: string;
+      source: 'tiktok' | 'instagram' | 'facebook';
+    }>;
+  }> {
+    const qs = new URLSearchParams({ source: params.source });
+    if (params.username) qs.set('username', params.username);
+    if (params.userId) qs.set('userId', params.userId);
+    if (params.displayName) qs.set('displayName', params.displayName);
+    if (params.avatar) qs.set('avatar', params.avatar);
+    const res = await authFetch(`${API_BASE}/social/creator?${qs.toString()}`);
+    return parseJsonOrThrow(res);
+  },
+
+  // Posts & Feed (MOTHERLAND Native + BD/IN/PK Mixed Social + Direct YouTube Parallel Merge)
   async getPosts(
     feedType: string = 'all',
     source = 'all',
@@ -1270,12 +1364,13 @@ export const api = {
       }
     }
 
-    // Mixed feeds ('all' | 'for_you'): Run MOTHERLAND backend & Direct YouTube API independently in parallel!
-    // If MOTHERLAND server is down or returns 5xx, YouTube posts STILL load & play smoothly.
-    const ytTarget = Math.max(4, Math.ceil(pageSize * 0.65));
+    // Mixed feeds ('all' | 'for_you'): Run MOTHERLAND Native, BD/IN/PK Multi-Platform Social (TikTok/IG/FB), and Direct YouTube in parallel!
+    const ytTarget = Math.max(4, Math.ceil(pageSize * 0.45));
+    const socialTarget = Math.max(9, Math.ceil(pageSize * 0.85));
     const excludeSet = new Set<string>(getRecentlyShownIds('home'));
-    const [mlSettled, ytSettled] = await Promise.allSettled([
+    const [mlSettled, socialSettled, ytSettled] = await Promise.allSettled([
       fetchMotherlandOnly(),
+      this.getSocialMixedFeed(page, socialTarget, signal),
       directYouTubeService.getDirectHomePosts({
         page,
         pageSize: ytTarget,
@@ -1287,6 +1382,7 @@ export const api = {
 
     if (
       (mlSettled.status === 'rejected' && mlSettled.reason?.name === 'AbortError') ||
+      (socialSettled.status === 'rejected' && socialSettled.reason?.name === 'AbortError') ||
       (ytSettled.status === 'rejected' && ytSettled.reason?.name === 'AbortError')
     ) {
       throw new DOMException('Aborted', 'AbortError');
@@ -1301,7 +1397,6 @@ export const api = {
       mlHasMore = Boolean(mlSettled.value?.hasMore);
     } else {
       markMotherlandServerOffline();
-      // Gracefully pull local & cached offline native MOTHERLAND posts when server is down
       const localCreated = getLocalPosts();
       const offlineNative = (await getOfflinePosts()).filter((p) => p.source === 'motherland');
       if (page === 1) {
@@ -1309,6 +1404,13 @@ export const api = {
           .filter((p, i, arr) => arr.findIndex((x) => x.id === p.id) === i)
           .slice(0, 4);
       }
+    }
+
+    let socialPosts: Post[] = [];
+    let socialHasMore = false;
+    if (socialSettled.status === 'fulfilled') {
+      socialPosts = Array.isArray(socialSettled.value?.posts) ? socialSettled.value.posts : [];
+      socialHasMore = Boolean(socialSettled.value?.hasMore);
     }
 
     let ytPosts: Post[] = [];
@@ -1331,26 +1433,81 @@ export const api = {
       mlPosts = [...unseenMl, ...seenMl];
     }
 
-    // Balanced interleave: 1 Motherland post + 2 YouTube posts
+    const prioritizeFollowedBucket = (list: Post[]): Post[] => {
+      if (list.length <= 1) return list;
+      const followed: Post[] = [];
+      const rest: Post[] = [];
+      for (const p of list) {
+        if (isFollowedCreatorForFeed(p.author?.id, p.author?.displayName, p.author?.username)) {
+          followed.push(p);
+        } else {
+          rest.push(p);
+        }
+      }
+      return followed.length > 0 ? [...followed, ...rest] : list;
+    };
+
+    // Partition social posts strictly into TikTok, Instagram, and Facebook buckets
+    mlPosts = prioritizeFollowedBucket(mlPosts);
+    const tkPosts = prioritizeFollowedBucket(socialPosts.filter((p) => p.source === 'tiktok'));
+    const igPosts = prioritizeFollowedBucket(socialPosts.filter((p) => p.source === 'instagram'));
+    const fbPosts = prioritizeFollowedBucket(socialPosts.filter((p) => p.source === 'facebook'));
+    ytPosts = prioritizeFollowedBucket(ytPosts);
+
+    // Strict continuous 4-platform video rotation:
+    // YouTube -> TikTok -> Instagram -> Facebook -> YouTube -> TikTok -> Instagram -> Facebook ...
     const merged: Post[] = [];
     const seen = new Set<string>();
-    let mi = 0;
+    const pushIfNew = (p: Post | undefined) => {
+      if (!p || seen.has(p.id)) return false;
+      seen.add(p.id);
+      merged.push(p);
+      return true;
+    };
+
     let yi = 0;
-    while (merged.length < pageSize && (mi < mlPosts.length || yi < ytPosts.length)) {
-      if (mi < mlPosts.length) {
-        const p = mlPosts[mi++];
-        if (p && !seen.has(p.id)) {
-          seen.add(p.id);
-          merged.push(p);
+    let ti = 0;
+    let ii = 0;
+    let fi = 0;
+    let mi = 0;
+
+    while (
+      merged.length < pageSize &&
+      (yi < ytPosts.length ||
+        ti < tkPosts.length ||
+        ii < igPosts.length ||
+        fi < fbPosts.length ||
+        mi < mlPosts.length)
+    ) {
+      if (yi < ytPosts.length && merged.length < pageSize) pushIfNew(ytPosts[yi++]);
+      if (ti < tkPosts.length && merged.length < pageSize) pushIfNew(tkPosts[ti++]);
+      if (ii < igPosts.length && merged.length < pageSize) pushIfNew(igPosts[ii++]);
+      if (fi < fbPosts.length && merged.length < pageSize) pushIfNew(fbPosts[fi++]);
+      // Gently weave 1 MOTHERLAND community post after a full 4-platform cycle
+      if (mi < mlPosts.length && merged.length < pageSize) pushIfNew(mlPosts[mi++]);
+    }
+
+    // Space followed-creator posts gently across regular intervals ("মাঝে মাঝে")
+    const isFollowedPost = (p: Post) =>
+      isFollowedCreatorForFeed(p.author?.id, p.author?.displayName, p.author?.username);
+    const followedInMerged = merged.filter(isFollowedPost);
+    if (followedInMerged.length > 0 && merged.length > 3) {
+      const others = merged.filter((p) => !isFollowedPost(p));
+      const spaced: Post[] = [];
+      let fiIdx = 0;
+      let oiIdx = 0;
+      let slot = 0;
+      while (fiIdx < followedInMerged.length || oiIdx < others.length) {
+        if ((slot === 1 || slot % 4 === 1) && fiIdx < followedInMerged.length) {
+          spaced.push(followedInMerged[fiIdx++]);
+        } else if (oiIdx < others.length) {
+          spaced.push(others[oiIdx++]);
+        } else if (fiIdx < followedInMerged.length) {
+          spaced.push(followedInMerged[fiIdx++]);
         }
+        slot += 1;
       }
-      for (let k = 0; k < 2 && yi < ytPosts.length && merged.length < pageSize; k++) {
-        const y = ytPosts[yi++];
-        if (y && !seen.has(y.id)) {
-          seen.add(y.id);
-          merged.push(y);
-        }
-      }
+      merged.splice(0, merged.length, ...spaced);
     }
 
     if (merged.length > 0) {
@@ -1359,13 +1516,30 @@ export const api = {
         'home',
         merged.map((p) => p.externalId || p.id)
       );
+      // Warm ALL non-YouTube video streams in RAM + top 2 video dubs so every scroll plays at 0ms
+      const playable = merged.filter((p) => p.mediaType === 'video' && Boolean(p.externalId || p.mediaUrl));
+      playable.slice(0, 9).forEach((p, idx) => {
+        if (p.source !== 'youtube' && p.mediaUrl) {
+          warmVideoStreamFast(p.mediaUrl);
+        }
+        if (page === 1 && idx < 2) {
+          prefetchVideoDubbing({
+            dubKey: p.externalId || p.id,
+            videoId: p.id,
+            youtubeId: p.source === 'youtube' ? p.externalId || null : null,
+            mediaUrl: p.mediaUrl || null,
+            title: p.content,
+            creatorName: p.author?.displayName,
+          });
+        }
+      });
     }
 
     return {
       posts: merged,
-      total: mlTotal + ytPosts.length,
+      total: mlTotal + socialPosts.length + ytPosts.length,
       page,
-      hasMore: mlHasMore || Boolean(nextYtCursor),
+      hasMore: mlHasMore || socialHasMore || Boolean(nextYtCursor),
       nextYtCursor,
       quotaExceeded,
     };
@@ -1425,23 +1599,60 @@ export const api = {
     }
   },
 
-  async sharePost(postId: string, caption?: string): Promise<{ success: boolean; shares: number; post?: Post }> {
-    this.recordRecommendationSignal({ signalType: 'share', postId, title: caption });
-    const res = await authFetch(`${API_BASE}/posts/${postId}/share`, {
+  async sharePost(
+    postId: string,
+    caption?: string,
+    postSnapshot?: {
+      content?: string;
+      mediaType?: 'image' | 'video' | 'none';
+      mediaUrl?: string;
+      thumbnailUrl?: string;
+      mediaAspectRatio?: Post['mediaAspectRatio'];
+      hashtags?: string[];
+      source?: PlatformSource;
+      externalUrl?: string;
+      authorName?: string;
+    }
+  ): Promise<{ success: boolean; shares: number; post?: Post }> {
+    this.recordRecommendationSignal({
+      signalType: 'share',
+      postId,
+      title: caption || postSnapshot?.content,
+      creatorName: postSnapshot?.authorName,
+    });
+    const res = await authFetch(`${API_BASE}/posts/${encodeURIComponent(postId)}/share`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ caption }),
+      body: JSON.stringify({
+        caption,
+        ...(postSnapshot ? { postSnapshot } : {}),
+      }),
     });
     return parseJsonOrThrow(res);
   },
 
-  async reactToPost(postId: string, reaction: string): Promise<{ likes: number; userInteractions: any }> {
-    this.recordRecommendationSignal({ signalType: 'like', postId });
+  async reactToPost(
+    postId: string,
+    reaction: string,
+    meta?: { creatorId?: string; creatorName?: string; title?: string }
+  ): Promise<{ likes: number; userInteractions: any }> {
+    this.recordRecommendationSignal({
+      signalType: 'like',
+      postId,
+      creatorId: meta?.creatorId,
+      creatorName: meta?.creatorName,
+      title: meta?.title,
+    });
     try {
-      const res = await authFetch(`${API_BASE}/posts/${postId}/react`, {
+      const res = await authFetch(`${API_BASE}/posts/${encodeURIComponent(postId)}/react`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ reaction }),
+        body: JSON.stringify({
+          reaction,
+          ...(meta?.creatorId ? { creatorId: meta.creatorId } : {}),
+          ...(meta?.creatorName ? { creatorName: meta.creatorName } : {}),
+          ...(meta?.title ? { title: meta.title } : {}),
+        }),
       });
       if (isBackendUnavailableStatus(res.status)) {
         return toggleLocalPostReaction(postId, reaction);
@@ -1457,7 +1668,7 @@ export const api = {
 
   async getPostComments(postId: string) {
     try {
-      const res = await authFetch(`${API_BASE}/posts/${postId}/comments`);
+      const res = await authFetch(`${API_BASE}/posts/${encodeURIComponent(postId)}/comments`);
       if (isBackendUnavailableStatus(res.status)) {
         return getLocalPostComments(postId);
       }
@@ -1470,13 +1681,30 @@ export const api = {
     }
   },
 
-  async addPostComment(postId: string, text: string, parentId?: string) {
-    this.recordRecommendationSignal({ signalType: 'comment', postId, title: text });
+  async addPostComment(
+    postId: string,
+    text: string,
+    parentId?: string,
+    meta?: { creatorId?: string; creatorName?: string; title?: string }
+  ) {
+    this.recordRecommendationSignal({
+      signalType: 'comment',
+      postId,
+      creatorId: meta?.creatorId,
+      creatorName: meta?.creatorName,
+      title: meta?.title || text,
+    });
     try {
-      const res = await authFetch(`${API_BASE}/posts/${postId}/comments`, {
+      const res = await authFetch(`${API_BASE}/posts/${encodeURIComponent(postId)}/comments`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ text, ...(parentId ? { parentId } : {}) }),
+        body: JSON.stringify({
+          text,
+          ...(parentId ? { parentId } : {}),
+          ...(meta?.creatorId ? { creatorId: meta.creatorId } : {}),
+          ...(meta?.creatorName ? { creatorName: meta.creatorName } : {}),
+          ...(meta?.title ? { title: meta.title } : {}),
+        }),
       });
       if (isBackendUnavailableStatus(res.status)) {
         return addLocalPostComment(postId, text, getCachedUserProfile(), parentId);
@@ -1695,20 +1923,22 @@ export const api = {
     };
 
     const excludeIds = includeWatched ? new Set<string>() : new Set<string>(getRecentlyShownIds('shorts'));
-    const [mlSettled, ytSettled] = await Promise.allSettled([
+    const [mlSettled, ytSettled, socialSettled] = await Promise.allSettled([
       fetchNativeShorts(),
       directYouTubeService.getDirectShortsFeed({
         page,
-        pageSize: Math.max(6, Math.ceil(pageSize * 0.7)),
+        pageSize: Math.max(5, Math.ceil(pageSize * 0.5)),
         pageToken,
         signal,
         excludeIds,
       }),
+      this.getSocialMixedFeed(page, Math.max(10, Math.ceil(pageSize * 0.85)), signal),
     ]);
 
     if (
       (mlSettled.status === 'rejected' && mlSettled.reason?.name === 'AbortError') ||
-      (ytSettled.status === 'rejected' && ytSettled.reason?.name === 'AbortError')
+      (ytSettled.status === 'rejected' && ytSettled.reason?.name === 'AbortError') ||
+      (socialSettled.status === 'rejected' && socialSettled.reason?.name === 'AbortError')
     ) {
       throw new DOMException('Aborted', 'AbortError');
     }
@@ -1734,6 +1964,60 @@ export const api = {
       quotaExceeded = Boolean(ytSettled.value.quotaExceeded);
     }
 
+    const toShortFromPost = (p: Post): ShortVideo => {
+      const parts = String(p.videoDuration || '0:24').split(':');
+      const durSec =
+        parts.length === 2 ? Number(parts[0]) * 60 + Number(parts[1]) : Number(parts[0]) || 24;
+      return {
+        id: p.id,
+        source: p.source,
+        videoUrl: p.mediaUrl || '',
+        thumbnailUrl: p.thumbnailUrl || '',
+        title: p.content || `${p.author.displayName} Reel`,
+        caption: p.content || '',
+        durationSeconds: Math.max(5, durSec),
+        aspectRatio: '9:16',
+        hashtags: p.hashtags || [],
+        creator: {
+          id: p.author.id,
+          name: p.author.displayName,
+          username: p.author.username,
+          avatar: p.author.avatar,
+          isVerified: p.author.isVerified,
+        },
+        stats: {
+          likes: p.stats?.likes || 0,
+          comments: p.stats?.comments || 0,
+          shares: p.stats?.shares || 0,
+          views: p.stats?.views || 0,
+        },
+        createdAt: p.createdAt,
+      };
+    };
+
+    const socialShortPosts =
+      socialSettled.status === 'fulfilled'
+        ? (socialSettled.value?.posts || []).filter((p) => p.mediaType === 'video' && Boolean(p.mediaUrl))
+        : [];
+    const prioritizeFollowedShorts = (list: ShortVideo[]): ShortVideo[] => {
+      if (list.length <= 1) return list;
+      const followed: ShortVideo[] = [];
+      const rest: ShortVideo[] = [];
+      for (const s of list) {
+        if (isFollowedCreatorForFeed(s.creator?.id, s.creator?.name, s.creator?.username)) {
+          followed.push(s);
+        } else {
+          rest.push(s);
+        }
+      }
+      return followed.length > 0 ? [...followed, ...rest] : list;
+    };
+
+    const tkShorts = prioritizeFollowedShorts(socialShortPosts.filter((p) => p.source === 'tiktok').map(toShortFromPost));
+    const igShorts = prioritizeFollowedShorts(socialShortPosts.filter((p) => p.source === 'instagram').map(toShortFromPost));
+    const fbShorts = prioritizeFollowedShorts(socialShortPosts.filter((p) => p.source === 'facebook').map(toShortFromPost));
+    ytShorts = prioritizeFollowedShorts(ytShorts);
+
     // Prioritize unseen native Shorts over recently shown items
     if (!includeWatched && nativeShorts.length > 1 && excludeIds.size > 0) {
       const unseenNative = nativeShorts.filter(
@@ -1744,29 +2028,40 @@ export const api = {
       );
       nativeShorts = [...unseenNative, ...seenNative];
     }
+    nativeShorts = prioritizeFollowedShorts(nativeShorts);
 
+    // Strict YouTube -> TikTok -> Instagram -> Facebook alternation (+ native MOTHERLAND Shorts)
     const combined: ShortVideo[] = [];
     const seen = new Set<string>();
+    const pushShort = (s: ShortVideo | undefined) => {
+      if (!s || seen.has(s.id)) return;
+      seen.add(s.id);
+      combined.push(s);
+    };
     let ni = 0;
     let yi = 0;
-    while (ni < nativeShorts.length || yi < ytShorts.length) {
-      if (ni < nativeShorts.length) {
-        const s = nativeShorts[ni++];
-        if (s && !seen.has(s.id)) {
-          seen.add(s.id);
-          combined.push(s);
-        }
-      }
-      for (let k = 0; k < 2 && yi < ytShorts.length; k++) {
-        const y = ytShorts[yi++];
-        if (y && !seen.has(y.id)) {
-          seen.add(y.id);
-          combined.push(y);
-        }
-      }
+    let ti = 0;
+    let ii = 0;
+    let fi = 0;
+    while (
+      yi < ytShorts.length ||
+      ti < tkShorts.length ||
+      ii < igShorts.length ||
+      fi < fbShorts.length ||
+      ni < nativeShorts.length
+    ) {
+      if (yi < ytShorts.length) pushShort(ytShorts[yi++]);
+      if (ti < tkShorts.length) pushShort(tkShorts[ti++]);
+      if (ii < igShorts.length) pushShort(igShorts[ii++]);
+      if (fi < fbShorts.length) pushShort(fbShorts[fi++]);
+      if (ni < nativeShorts.length) pushShort(nativeShorts[ni++]);
     }
 
     if (combined.length > 0) {
+      combined
+        .filter((s) => s.source !== 'youtube' && s.videoUrl)
+        .slice(0, 8)
+        .forEach((s) => warmVideoStreamFast(s.videoUrl));
       void mirrorOnlineShorts(combined);
       if (!includeWatched) {
         recordShownFeedIds(
@@ -1779,7 +2074,7 @@ export const api = {
       shorts: combined,
       page,
       nextPageToken,
-      hasMore: ytHasMore || Boolean(nextPageToken),
+      hasMore: ytHasMore || Boolean(nextPageToken) || (socialSettled.status === 'fulfilled' && Boolean(socialSettled.value?.hasMore)),
       quotaExceeded,
     };
   },
@@ -3092,5 +3387,76 @@ export const api = {
       body: JSON.stringify(updates),
     });
     return parseJsonOrThrow(res);
+  },
+
+  async getVideoInteractions(ids: string[]): Promise<{
+    interactions: Record<
+      string,
+      { liked: boolean; likes: number; saved: boolean; comments: number }
+    >;
+  }> {
+    const cleaned = Array.from(new Set(ids.map((id) => String(id || '').trim()).filter(Boolean))).slice(0, 60);
+    if (cleaned.length === 0) return { interactions: {} };
+    try {
+      const res = await authFetch(
+        `${API_BASE}/videos/interactions?ids=${encodeURIComponent(cleaned.join(','))}`
+      );
+      if (!res.ok) return { interactions: {} };
+      const data = await res.json();
+      if (data?.interactions && typeof data.interactions === 'object') {
+        return { interactions: data.interactions };
+      }
+      const likedSet = new Set<string>(Array.isArray(data?.likedIds) ? data.likedIds : []);
+      const savedSet = new Set<string>(Array.isArray(data?.savedIds) ? data.savedIds : []);
+      const interactions: Record<string, { liked: boolean; likes: number; saved: boolean; comments: number }> = {};
+      for (const id of cleaned) {
+        interactions[id] = {
+          liked: likedSet.has(id),
+          likes: Number(data?.likeCounts?.[id] ?? 0),
+          saved: savedSet.has(id),
+          comments: Number(data?.commentCounts?.[id] ?? 0),
+        };
+      }
+      return { interactions };
+    } catch {
+      return { interactions: {} };
+    }
+  },
+
+  async getFollowedCreators(): Promise<{ creators: FollowedCreatorRecord[] }> {
+    if (!getStoredAuthToken()) return { creators: [] };
+    try {
+      const res = await authFetch(`${API_BASE}/creators/following`);
+      if (!res.ok) return { creators: [] };
+      const data = (await res.json()) as { creators?: FollowedCreatorRecord[] };
+      const creators = Array.isArray(data?.creators) ? data.creators : [];
+      setFollowedCreatorsForFeed(creators);
+      return { creators };
+    } catch {
+      return { creators: [] };
+    }
+  },
+
+  async toggleFollowCreator(creator: {
+    creatorId: string;
+    source: PlatformSource;
+    displayName: string;
+    username?: string;
+    avatar?: string;
+    channelId?: string;
+  }): Promise<{ isFollowing: boolean; creators: FollowedCreatorRecord[] }> {
+    const res = await authFetch(`${API_BASE}/creators/follow`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(creator),
+    });
+    const data = await parseJsonOrThrow<{
+      isFollowing: boolean;
+      creators: FollowedCreatorRecord[];
+    }>(res);
+    if (Array.isArray(data?.creators)) {
+      setFollowedCreatorsForFeed(data.creators);
+    }
+    return data;
   },
 };

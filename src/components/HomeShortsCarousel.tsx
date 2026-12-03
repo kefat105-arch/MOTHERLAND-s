@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState, useCallback } from 'react';
-import { Flame, ChevronRight, Loader2, RefreshCw, VolumeX } from 'lucide-react';
+import { Flame, ChevronRight, Loader2, RefreshCw, VolumeX, Youtube, Music2, Camera, Globe, Shield } from 'lucide-react';
 import type { ShortVideo } from '../types';
 import { TranslatableText } from './common/ExpandableTranslatableText';
 import {
@@ -12,6 +12,7 @@ import {
   pauseAllFeedAutoplay,
   registerAutoplayCandidate,
 } from '../utils/feedAutoplayCoordinator';
+import { warmVideoStreamFast } from '../utils/instantVideoPreloader';
 
 interface HomeShortsCarouselProps {
   offset: number;
@@ -97,6 +98,7 @@ const ShortPreviewCard: React.FC<ShortPreviewCardProps> = ({
           playsInline
           loop
           preload="auto"
+          onLoadedData={() => setPreviewReady(true)}
           onPlaying={() => setPreviewReady(true)}
           onCanPlay={() => setPreviewReady(true)}
           className="absolute inset-0 w-full h-full object-cover pointer-events-none"
@@ -104,14 +106,39 @@ const ShortPreviewCard: React.FC<ShortPreviewCardProps> = ({
       ) : isActivePreview && ytPreviewUrl ? (
         <iframe
           src={ytPreviewUrl}
+          loading="eager"
           title={short.title || 'Short preview'}
           allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
-          onLoad={() => window.setTimeout(() => setPreviewReady(true), 220)}
-          className={`absolute inset-0 w-full h-full border-0 pointer-events-none scale-[1.28] transition-opacity duration-300 ${
+          onLoad={() => setPreviewReady(true)}
+          className={`absolute inset-0 w-full h-full border-0 pointer-events-none scale-[1.28] transition-opacity duration-150 ${
             previewReady ? 'opacity-100' : 'opacity-0'
           }`}
         />
       ) : null}
+
+      <span className="absolute top-2 left-2 z-10 px-1.5 py-0.5 rounded-md bg-black/65 backdrop-blur-sm border border-white/15 text-white text-[9px] font-semibold inline-flex items-center gap-1 pointer-events-none">
+        {short.source === 'youtube' ? (
+          <>
+            <Youtube className="w-2.5 h-2.5 text-red-400" /> YouTube
+          </>
+        ) : short.source === 'tiktok' ? (
+          <>
+            <Music2 className="w-2.5 h-2.5 text-pink-400" /> TikTok
+          </>
+        ) : short.source === 'instagram' ? (
+          <>
+            <Camera className="w-2.5 h-2.5 text-amber-400" /> Instagram
+          </>
+        ) : short.source === 'facebook' ? (
+          <>
+            <Globe className="w-2.5 h-2.5 text-blue-400" /> Facebook
+          </>
+        ) : (
+          <>
+            <Shield className="w-2.5 h-2.5 text-[#D0AF72]" /> MOTHERLAND
+          </>
+        )}
+      </span>
 
       {/* Muted reel preview badge (Facebook style: silent scroll preview, tap for sound) */}
       {isActivePreview && (
@@ -159,6 +186,14 @@ export const HomeShortsCarousel: React.FC<HomeShortsCarouselProps> = ({
       ? [...shorts.slice(offset % shorts.length), ...shorts.slice(0, offset % shorts.length)]
       : shorts;
   const visibleSlice = rotated.slice(0, 10);
+
+  useEffect(() => {
+    visibleSlice.slice(0, 3).forEach((s) => {
+      if (s.source !== 'youtube' && s.videoUrl) {
+        warmVideoStreamFast(s.videoUrl);
+      }
+    });
+  }, [visibleSlice.length, visibleSlice[0]?.id, visibleSlice[1]?.id, visibleSlice[2]?.id]);
 
   // Register this carousel strip with the global single-active-media coordinator
   useEffect(() => {

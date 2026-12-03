@@ -851,11 +851,11 @@ export const directYouTubeService = {
 
     try {
       if (isMixedFeed && type === 'long' && cursor.mode === 'api_chart') {
-        // Pull 5 distinct YouTube categories across South Asia (BD, IN, NP) + Top Global regions (1 quota unit each)
-        // plus 1 personalized Bangla/Hindi/Global query (when search quota is healthy) so every batch has 6+ mixed categories.
-        const chartOffsets = [0, 1, 2, 3, 4];
+        // Pull diverse creator chart categories (avoid entertainment soap drama overload) + 2 distinct creator searches
+        const diverseChartCats = ['10', '23', '28', '19', '17', '26', '15', '1'];
+        const chartOffsets = [0, 1, 2, 3];
         const chartPromises = chartOffsets.map((offset) => {
-          const cIdx = (cursor.chartIdx + offset) % YOUTUBE_CHART_CATEGORY_IDS.length;
+          const catCode = diverseChartCats[(cursor.chartIdx + offset) % diverseChartCats.length] || '10';
           const rIdx = (cursor.rIdx + offset) % regionOrder.length;
           return callYouTubeDirectApi(
             'videos',
@@ -863,36 +863,51 @@ export const directYouTubeService = {
               part: 'snippet,contentDetails,statistics',
               chart: 'mostPopular',
               regionCode: regionOrder[rIdx] || 'BD',
-              videoCategoryId: YOUTUBE_CHART_CATEGORY_IDS[cIdx] || '0',
-              maxResults: '20',
+              videoCategoryId: catCode,
+              maxResults: '14',
             },
             options.signal
           );
         });
 
-        const searchQuery = queryList[cursor.qIdx % queryList.length] || 'Bangladesh trending music coke studio bangla';
+        const searchQueries = [
+          queryList[cursor.qIdx % Math.max(1, queryList.length)] || 'Dhaka Old Town street food tour',
+          queryList[(cursor.qIdx + 3) % Math.max(1, queryList.length)] || 'Bangladesh travel vlog creator',
+        ];
         const searchPromise = isSearchInQuotaBackoff()
           ? Promise.resolve({ items: [] })
-          : callYouTubeDirectApi(
-              'search',
-              {
-                part: 'snippet',
-                q: searchQuery,
-                type: 'video',
-                videoDuration: (page + cursor.qIdx) % 3 === 0 ? 'long' : 'medium',
-                maxResults: '14',
-                safeSearch: 'moderate',
-              },
-              options.signal
+          : Promise.allSettled(
+              searchQueries.map((sq, idx) =>
+                callYouTubeDirectApi(
+                  'search',
+                  {
+                    part: 'snippet',
+                    q: sq,
+                    type: 'video',
+                    videoDuration: idx === 0 ? 'medium' : 'any',
+                    maxResults: '12',
+                    safeSearch: 'moderate',
+                  },
+                  options.signal
+                )
+              )
             )
-              .then(async (sData) => {
-                const ids = (sData.items || [])
-                  .map((it: any) => it?.id?.videoId)
-                  .filter((id: string | undefined): id is string => Boolean(id) && !isFilteredOut(id));
+              .then(async (searchSettled) => {
+                const ids: string[] = [];
+                for (const sr of searchSettled) {
+                  if (sr.status === 'fulfilled') {
+                    for (const it of sr.value?.items || []) {
+                      const vid = it?.id?.videoId;
+                      if (vid && !isFilteredOut(vid) && !ids.includes(vid)) ids.push(vid);
+                    }
+                  } else if (sr.reason?.status === 403 || /quota/i.test(String(sr.reason?.message || sr.reason?.reason || ''))) {
+                    markSearchQuotaBackoff(15);
+                  }
+                }
                 if (!ids.length) return { items: [] };
                 return callYouTubeDirectApi(
                   'videos',
-                  { part: 'snippet,contentDetails,statistics', id: ids.slice(0, 16).join(',') },
+                  { part: 'snippet,contentDetails,statistics', id: ids.slice(0, 20).join(',') },
                   options.signal
                 );
               })
@@ -1546,7 +1561,7 @@ export const directYouTubeService = {
       const plData = await callYouTubeDirectApi('playlistItems', {
         part: 'snippet,contentDetails',
         playlistId: uploadsPlaylistId,
-        maxResults: '25',
+        maxResults: '50',
         pageToken,
       });
       nextPageToken = plData.nextPageToken || null;

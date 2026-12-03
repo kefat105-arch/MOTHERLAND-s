@@ -56,6 +56,7 @@ import type {
   FieldPrivacyVisibility,
   UserRecommendationProfile,
   RecommendationSignalPayload,
+  FollowedCreatorRecord,
 } from '../types';
 import {
   createEmptyRecommendationProfile,
@@ -260,6 +261,7 @@ export interface DatabaseSchema {
   adminConfigMessages?: AdminConfigChatMessage[];
   bdServicePrefs?: Record<string, { favorites: string[]; recent: string[] }>;
   recommendationProfiles?: Record<string, UserRecommendationProfile>;
+  followedCreators?: FollowedCreatorRecord[];
 }
 
 export const DEFAULT_PBKDF2_ITERATIONS = 120000;
@@ -346,6 +348,7 @@ function getInitialDbData(): DatabaseSchema {
     serverHistory: [],
     adminConfigMessages: [],
     bdServicePrefs: {},
+    followedCreators: [],
   };
 }
 
@@ -779,21 +782,31 @@ export class MotherlandDatabase {
   }
 
   public findUserByEmailOrUsername(identifier: string): UserAccount | undefined {
-    const term = identifier.trim().toLowerCase();
-    return this.data.users.find(
+    const clean = identifier.trim();
+    if (!clean) return undefined;
+    const term = clean.toLowerCase();
+    const digitsOnly = clean.replace(/[\s\-()+]/g, '').trim();
+    const hasPhoneDigits = digitsOnly.length >= 6 && /^\d+$/.test(digitsOnly);
+    const matches = this.data.users.filter(
       (u) =>
         u.email.toLowerCase() === term ||
         u.username.toLowerCase() === term ||
-        (u.phoneNumber && u.phoneNumber.trim() === identifier.trim())
+        (u.googleEmail && u.googleEmail.toLowerCase() === term) ||
+        (u.phoneNumber && u.phoneNumber.trim() === clean) ||
+        (hasPhoneDigits &&
+          u.phoneNumber &&
+          u.phoneNumber.replace(/[\s\-()+]/g, '').trim() === digitsOnly)
     );
+    return matches.find((u) => u.role === 'owner') || matches[0];
   }
 
   public findUserByPhone(phone: string): UserAccount | undefined {
-    const clean = phone.replace(/[\s\-()]/g, '').trim();
+    const clean = phone.replace(/[\s\-()+]/g, '').trim();
     if (!clean) return undefined;
-    return this.data.users.find(
-      (u) => u.phoneNumber && u.phoneNumber.replace(/[\s\-()]/g, '').trim() === clean
+    const matches = this.data.users.filter(
+      (u) => u.phoneNumber && u.phoneNumber.replace(/[\s\-()+]/g, '').trim() === clean
     );
+    return matches.find((u) => u.role === 'owner') || matches[0];
   }
 
   public getAllUsers(): UserAccount[] {
@@ -827,9 +840,11 @@ export class MotherlandDatabase {
     const followersCount = this.data.follows.filter(
       (f) => f.followingId === user.id && Boolean(this.findUserById(f.followerId)) && !this.isBlocked(user.id, f.followerId)
     ).length;
-    const followingCount = this.data.follows.filter(
+    const nativeFollowingCount = this.data.follows.filter(
       (f) => f.followerId === user.id && Boolean(this.findUserById(f.followingId)) && !this.isBlocked(user.id, f.followingId)
     ).length;
+    const extFollowingCount = (this.data.followedCreators || []).filter((c) => c.userId === user.id).length;
+    const followingCount = nativeFollowingCount + extFollowingCount;
     const visibleUserPosts = this.data.posts.filter(
       (p) => p.author?.id === user.id && this.canViewerSeePost(requestingUserId, p)
     );
@@ -961,6 +976,38 @@ export class MotherlandDatabase {
         seenSupportingIds.add(u.id);
         supporting.push(this.toPublicProfile(u, viewerId, onlineUserIds));
       }
+    }
+
+    for (const fc of (this.data.followedCreators || []).filter((c) => c.userId === targetUserId)) {
+      const extId = fc.channelId || fc.creatorId || fc.creatorKey;
+      if (!extId || seenSupportingIds.has(fc.creatorKey)) continue;
+      seenSupportingIds.add(fc.creatorKey);
+      supporting.push({
+        id: extId,
+        username: fc.username || fc.displayName.toLowerCase().replace(/\s+/g, '_'),
+        displayName: fc.displayName,
+        avatar: fc.avatar || '',
+        coverImage: '',
+        bio: `${fc.source.toUpperCase()} Creator`,
+        joinedDate: fc.createdAt,
+        isVerified: false,
+        friendsCount: 0,
+        followersCount: 0,
+        followingCount: 0,
+        followedSource: fc.source,
+        followedChannelId: fc.channelId || fc.creatorId,
+        privacy: {
+          profileVisibility: 'public',
+          showOnlineStatus: false,
+          showLastSeen: false,
+          showReadReceipts: false,
+          allowDirectMessages: 'none',
+          allowCalls: 'none',
+          showContactInfo: false,
+        },
+        role: 'user',
+        isPrivate: false,
+      });
     }
 
     return { friends, supporters, supporting };
@@ -1933,6 +1980,144 @@ export class MotherlandDatabase {
       return true;
     }
     return false;
+  }
+
+  public getFollowedCreators(userId: string): FollowedCreatorRecord[] {
+    if (!userId) return [];
+    const ext = (this.data.followedCreators || [])
+      .filter((c) => c.userId === userId)
+      .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+    const nativeFollows: FollowedCreatorRecord[] = [];
+    for (const f of this.data.follows) {
+      if (f.followerId !== userId) continue;
+      const u = this.findUserById(f.followingId);
+      if (!u || this.isBlocked(userId, u.id)) continue;
+      nativeFollows.push({
+        userId,
+        creatorKey: `motherland:${u.id.toLowerCase()}`,
+        creatorId: u.id,
+        source: 'motherland',
+        displayName: u.displayName,
+        username: u.username,
+        avatar: u.avatar || '',
+        channelId: u.id,
+        createdAt: f.createdAt,
+      });
+    }
+    return [...ext, ...nativeFollows];
+  }
+
+  public toggleFollowCreator(
+    userId: string,
+    creator: {
+      creatorId: string;
+      source: PlatformSource;
+      displayName: string;
+      username?: string;
+      avatar?: string;
+      channelId?: string;
+    }
+  ): { isFollowing: boolean; creator?: FollowedCreatorRecord; followingCount: number } {
+    const source: PlatformSource = creator.source || 'motherland';
+    if (!this.data.followedCreators) this.data.followedCreators = [];
+
+    if (source === 'motherland') {
+      const targetUser = this.findUserById(creator.creatorId);
+      if (targetUser && creator.creatorId !== userId && !this.isBlocked(userId, creator.creatorId)) {
+        const was = this.isFollowing(userId, creator.creatorId);
+        if (was) {
+          this.unfollow(userId, creator.creatorId);
+        } else {
+          this.follow(userId, creator.creatorId);
+        }
+        const me = this.findUserById(userId);
+        return {
+          isFollowing: !was,
+          followingCount: me ? this.toPublicProfile(me, userId).followingCount : 0,
+        };
+      }
+    }
+
+    const keyToken = String(
+      creator.channelId || creator.creatorId || creator.username || creator.displayName || ''
+    )
+      .trim()
+      .toLowerCase();
+    const creatorKey = `${source}:${keyToken}`;
+    const existingIdx = this.data.followedCreators.findIndex(
+      (c) => c.userId === userId && c.creatorKey === creatorKey
+    );
+    let isFollowing = false;
+    let record: FollowedCreatorRecord | undefined;
+    if (existingIdx >= 0) {
+      this.data.followedCreators.splice(existingIdx, 1);
+      isFollowing = false;
+    } else {
+      record = {
+        userId,
+        creatorKey,
+        creatorId: String(creator.creatorId || creator.channelId || keyToken),
+        source,
+        displayName: String(creator.displayName || creator.username || 'Creator').trim(),
+        username: String(creator.username || '').replace(/^@/, '').trim(),
+        avatar: String(creator.avatar || ''),
+        channelId: creator.channelId || undefined,
+        createdAt: new Date().toISOString(),
+      };
+      this.data.followedCreators.push(record);
+      isFollowing = true;
+    }
+    this.save();
+    const me = this.findUserById(userId);
+    return {
+      isFollowing,
+      creator: record,
+      followingCount: me ? this.toPublicProfile(me, userId).followingCount : 0,
+    };
+  }
+
+  public getBatchInteractionState(
+    ids: string[],
+    userId?: string
+  ): {
+    likedIds: string[];
+    savedIds: string[];
+    likeCounts: Record<string, number>;
+    commentCounts: Record<string, number>;
+  } {
+    const cleanIds = Array.from(new Set(ids.map((x) => String(x || '').trim()).filter(Boolean)));
+    const likeCounts: Record<string, number> = {};
+    const commentCounts: Record<string, number> = {};
+    const likedSet = new Set<string>();
+    const savedSet = new Set<string>();
+
+    for (const id of cleanIds) {
+      const reacts = this.data.reactions.filter((r) => r.postId === id);
+      likeCounts[id] = reacts.length;
+      if (userId && reacts.some((r) => r.userId === userId)) likedSet.add(id);
+      const cmts = this.data.postComments[id] || [];
+      commentCounts[id] = cmts.length;
+      if (userId && this.data.savedPosts.some((s) => s.postId === id && s.userId === userId)) {
+        savedSet.add(id);
+      }
+    }
+    if (userId) {
+      const savedVids = this.data.savedVideos || [];
+      for (const sv of savedVids) {
+        if (sv.userId !== userId) continue;
+        if (cleanIds.includes(sv.videoId)) savedSet.add(sv.videoId);
+        if (sv.youtubeId) {
+          if (cleanIds.includes(sv.youtubeId)) savedSet.add(sv.youtubeId);
+          if (cleanIds.includes(`yt_${sv.youtubeId}`)) savedSet.add(`yt_${sv.youtubeId}`);
+        }
+      }
+    }
+    return {
+      likedIds: Array.from(likedSet),
+      savedIds: Array.from(savedSet),
+      likeCounts,
+      commentCounts,
+    };
   }
 
   // Blocks

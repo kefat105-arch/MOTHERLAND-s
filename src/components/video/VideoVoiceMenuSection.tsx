@@ -3,6 +3,7 @@ import { Languages, Check, ChevronDown, ChevronRight, User } from 'lucide-react'
 import {
   getAllowedVoiceLanguagesForSource,
   getVideoVoiceLabel,
+  unlockVideoDubbingAudio,
   useVideoDetectedSourceLang,
   useVideoVoiceGender,
   useVideoVoiceLanguage,
@@ -24,9 +25,9 @@ const LANGUAGE_META: Record<
   VideoVoiceLanguage,
   { label: string; sublabel: string }
 > = {
-  bn: { label: 'বাংলা', sublabel: 'Bangla Voice' },
+  bn: { label: 'বাংলা', sublabel: 'অটো বাংলা (Bangla Default)' },
   hi: { label: 'হিন্দি', sublabel: 'Hindi Voice' },
-  original: { label: 'Original', sublabel: 'Original Video Audio' },
+  original: { label: 'Original', sublabel: 'অরিজিনাল সাউন্ড' },
 };
 
 export const VideoVoiceLanguageMenuItem: React.FC<VideoVoiceLanguageMenuItemProps> = ({
@@ -106,6 +107,7 @@ export const VideoVoiceLanguageMenuItem: React.FC<VideoVoiceLanguageMenuItemProp
                 data-testid={`video-voice-option-${code}`}
                 onClick={(e) => {
                   e.stopPropagation();
+                  unlockVideoDubbingAudio();
                   setLanguage(code);
                   onAfterSelect?.(code);
                   onDone?.();
@@ -138,6 +140,7 @@ export const VideoVoiceLanguageMenuItem: React.FC<VideoVoiceLanguageMenuItemProp
                     type="button"
                     onClick={(e) => {
                       e.stopPropagation();
+                      unlockVideoDubbingAudio();
                       setGender(g);
                     }}
                     className={`px-2 py-0.5 rounded-md text-[10px] font-bold transition-colors ${
