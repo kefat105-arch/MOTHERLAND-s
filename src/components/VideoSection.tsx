@@ -1766,7 +1766,7 @@ export const VideoSection: React.FC<VideoSectionProps> = ({
               value={liveSearchQuery}
               onChange={(e) => setLiveSearchQuery(e.target.value)}
               placeholder="Search live channels or topics..."
-              className="flex-1 sm:w-60 px-3 py-2 rounded-xl bg-[var(--bg-surface-alt)] border border-[var(--border-subtle)] text-xs text-[var(--text-primary)] placeholder-[var(--text-muted)] focus:outline-none focus:border-[var(--accent-primary)]"
+              className="flex-1 sm:w-60 px-3 py-2 rounded-xl bg-[var(--bg-surface-alt)] border border-[var(--border-subtle)] text-base sm:text-xs text-[var(--text-primary)] placeholder-[var(--text-muted)] focus:outline-none focus:border-[var(--accent-primary)]"
             />
             <button
               type="submit"
@@ -1898,8 +1898,17 @@ export const VideoSection: React.FC<VideoSectionProps> = ({
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
                 onFocus={() => setShowHistory(true)}
-                onKeyDown={(e) => e.key === 'Enter' && handleSearch(searchQuery)}
-                className="w-full bg-transparent text-xs sm:text-sm text-[var(--text-primary)] placeholder-[var(--text-muted)] focus:outline-none"
+                onBlur={() => window.setTimeout(() => setShowHistory(false), 180)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    setShowHistory(false);
+                    void handleSearch(searchQuery);
+                  } else if (e.key === 'Escape') {
+                    setShowHistory(false);
+                  }
+                }}
+                className="w-full bg-transparent text-base sm:text-sm text-[var(--text-primary)] placeholder-[var(--text-muted)] focus:outline-none"
               />
               {searchQuery && (
                 <button

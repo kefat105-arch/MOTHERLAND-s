@@ -1192,7 +1192,7 @@ export const YouTubeFullExperience: React.FC<YouTubeFullExperienceProps> = ({
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
               placeholder="সার্চ করুন (গান, নাটক, ওয়াজ, কমেডি)..."
-              className="w-full pl-8 sm:pl-9 pr-7 sm:pr-8 py-1.5 rounded-xl bg-[#12192a] border border-white/10 text-white placeholder-slate-400 text-xs focus:outline-none focus:border-red-500 transition-colors"
+              className="w-full pl-8 sm:pl-9 pr-7 sm:pr-8 py-1.5 rounded-xl bg-[#12192a] border border-white/10 text-white placeholder-slate-400 text-base sm:text-xs focus:outline-none focus:border-red-500 transition-colors"
             />
             {searchQuery && (
               <button

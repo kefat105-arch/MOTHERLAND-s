@@ -267,7 +267,7 @@ export const CreatorProfileModal: React.FC<CreatorProfileModalProps> = ({
           setSocialCreator(res.creator || null);
           const list = Array.isArray(res.videos) ? res.videos : [];
           setSocialVideos(list);
-          list.slice(0, 8).forEach((v) => {
+          list.slice(0, 4).forEach((v) => {
             if (v.videoUrl) warmVideoStreamFast(v.videoUrl);
           });
           const targetUsername = (res.creator?.username || target.username || '').toLowerCase().replace(/^@+/, '');
@@ -547,99 +547,238 @@ export const CreatorProfileModal: React.FC<CreatorProfileModalProps> = ({
             </div>
           ) : (
             <>
-              {/* Channel Banner for YouTube */}
+              {/* Channel Banner for YouTube or Cover Banner for Facebook */}
               {!isMotherland && ytChannel?.bannerUrl && (
                 <div className="h-24 sm:h-28 w-full rounded-2xl overflow-hidden bg-[var(--bg-surface-alt)] border border-[var(--border-subtle)]">
                   <img src={ytChannel.bannerUrl} alt={displayName} className="w-full h-full object-cover" />
                 </div>
               )}
 
-              {/* Identity Header */}
-              <div className="flex items-center gap-3.5">
-                {avatar ? (
-                  <img
-                    src={avatar}
-                    alt={displayName}
-                    referrerPolicy="no-referrer"
-                    className="w-16 h-16 rounded-2xl object-cover border border-[var(--border-subtle)] flex-shrink-0"
-                  />
-                ) : (
-                  <div className="w-16 h-16 rounded-2xl bg-[var(--bg-surface-alt)] border border-[var(--border-subtle)] flex items-center justify-center text-lg font-extrabold text-[var(--text-primary)] flex-shrink-0">
-                    {displayName.slice(0, 1).toUpperCase()}
+              {target.source === 'facebook' && (
+                <div className="relative mb-7">
+                  <div className="h-28 sm:h-32 w-full rounded-2xl overflow-hidden bg-gradient-to-r from-blue-600/35 via-sky-500/25 to-indigo-700/35 border border-blue-500/25 relative">
+                    {avatar && (
+                      <img
+                        src={avatar}
+                        alt=""
+                        referrerPolicy="no-referrer"
+                        className="w-full h-full object-cover blur-md scale-110 opacity-45"
+                      />
+                    )}
+                    <div className="absolute inset-0 bg-gradient-to-t from-black/70 via-black/20 to-transparent" />
+                    <span className="absolute top-2.5 right-2.5 px-2.5 py-1 rounded-lg bg-blue-600/90 text-white text-[10px] font-bold">
+                      Facebook Profile
+                    </span>
                   </div>
-                )}
+                  <div className="absolute -bottom-6 left-4 flex items-end gap-3">
+                    {avatar ? (
+                      <img
+                        src={avatar}
+                        alt={displayName}
+                        referrerPolicy="no-referrer"
+                        className="w-20 h-20 rounded-full object-cover border-4 border-[var(--bg-surface)] shadow-lg bg-[var(--bg-surface-alt)]"
+                      />
+                    ) : (
+                      <div className="w-20 h-20 rounded-full bg-blue-600 border-4 border-[var(--bg-surface)] flex items-center justify-center text-2xl font-extrabold text-white shadow-lg">
+                        {displayName.slice(0, 1).toUpperCase()}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
 
-                <div className="min-w-0 flex-1">
-                  <div className="flex items-center gap-1.5 flex-wrap">
-                    <h3 className="font-extrabold text-base text-[var(--text-primary)] truncate">
-                      {displayName}
-                    </h3>
-                    {(profile?.isVerified || socialCreator?.isVerified) && (
-                      <span className="w-4 h-4 rounded-full bg-[var(--accent-primary)] text-[var(--accent-primary-contrast)] flex items-center justify-center text-[9px] font-bold">
+              {/* Platform-Authentic Creator Profile Headers */}
+              {target.source === 'tiktok' ? (
+                <div className="flex flex-col items-center text-center pt-1 pb-2 space-y-3">
+                  <div className="relative">
+                    {avatar ? (
+                      <img
+                        src={avatar}
+                        alt={displayName}
+                        referrerPolicy="no-referrer"
+                        className="w-24 h-24 rounded-full object-cover border-2 border-pink-500/60 shadow-lg"
+                      />
+                    ) : (
+                      <div className="w-24 h-24 rounded-full bg-gradient-to-br from-pink-500/30 to-cyan-500/30 border-2 border-pink-500/50 flex items-center justify-center text-2xl font-extrabold text-[var(--text-primary)]">
+                        {displayName.slice(0, 1).toUpperCase()}
+                      </div>
+                    )}
+                    {socialCreator?.isVerified && (
+                      <span className="absolute bottom-0.5 right-0.5 w-6 h-6 rounded-full bg-sky-500 text-white border-2 border-[var(--bg-surface)] flex items-center justify-center text-[11px] font-bold">
                         ✓
                       </span>
                     )}
                   </div>
 
-                  <div className="flex items-center gap-2 flex-wrap mt-0.5">
-                    {username && (
-                      <span className="text-xs text-[var(--text-secondary)] truncate">
-                        {username.startsWith('@') ? username : `@${username}`}
-                      </span>
-                    )}
-                    <span
-                      className={`text-[10px] font-bold px-2 py-0.5 rounded-md border ${
-                        isMotherland
-                          ? 'bg-[var(--accent-primary-soft)] text-[var(--accent-primary)] border-[var(--accent-primary-border)]'
-                          : target.source === 'tiktok'
-                            ? 'bg-pink-500/10 text-pink-400 border-pink-500/30'
-                            : target.source === 'instagram'
-                              ? 'bg-amber-500/10 text-amber-400 border-amber-500/30'
-                              : target.source === 'facebook'
-                                ? 'bg-blue-500/10 text-blue-400 border-blue-500/30'
-                                : 'bg-red-500/10 text-red-400 border-red-500/30'
-                      }`}
-                    >
-                      {isMotherland
-                        ? 'MOTHERLAND Creator'
-                        : target.source === 'tiktok'
-                          ? 'TikTok Creator'
-                          : target.source === 'instagram'
-                            ? 'Instagram Creator'
-                            : target.source === 'facebook'
-                              ? 'Facebook Creator'
-                              : 'YouTube Channel · External Creator'}
-                    </span>
+                  <div>
+                    <h3 className="font-extrabold text-lg text-[var(--text-primary)]">{displayName}</h3>
+                    <p className="text-xs text-[var(--text-secondary)] font-semibold mt-0.5">
+                      {username ? (username.startsWith('@') ? username : `@${username}`) : displayName}
+                    </p>
                   </div>
 
-                  {isMotherland && profile ? (
-                    <p className="text-xs text-[var(--text-muted)] mt-1.5 flex flex-wrap items-center gap-x-2.5 gap-y-1 tabular-nums">
-                      <span className="inline-flex items-center gap-1">
-                        <Users className="w-3.5 h-3.5 text-[var(--accent-primary)]" />
-                        {profile.followersCount.toLocaleString()} Supporters
+                  <div className="flex items-center justify-center gap-6 py-1 tabular-nums">
+                    <div>
+                      <span className="block text-sm font-extrabold text-[var(--text-primary)]">
+                        {(socialCreator?.followingCount || 0).toLocaleString()}
                       </span>
-                      <span>·</span>
-                      <span>{profile.followingCount.toLocaleString()} Supporting</span>
-                      <span>·</span>
-                      <span>{profile.friendsCount.toLocaleString()} Friends</span>
-                    </p>
-                  ) : isExternalSocial ? (
-                    <p className="text-xs text-[var(--text-muted)] mt-1.5 tabular-nums">
-                      {socialCreator?.followerCount
-                        ? `${socialCreator.followerCount.toLocaleString()} Followers`
-                        : target.subscriberCount || 'Social Creator'}
-                      {(socialCreator?.videoCount || socialVideos.length) > 0
-                        ? ` · ${(socialCreator?.videoCount || socialVideos.length).toLocaleString()} videos`
-                        : ''}
-                    </p>
-                  ) : (
-                    <p className="text-xs text-[var(--text-muted)] mt-1.5 tabular-nums">
-                      {ytChannel?.subscriberCount || target.subscriberCount || 'YouTube Creator'}
-                      {ytChannel?.videoCount ? ` · ${ytChannel.videoCount.toLocaleString()} videos` : ''}
-                    </p>
-                  )}
+                      <span className="text-[11px] text-[var(--text-secondary)]">Supporting</span>
+                    </div>
+                    <div className="w-px h-6 bg-[var(--border-subtle)]" />
+                    <div>
+                      <span className="block text-sm font-extrabold text-[var(--text-primary)]">
+                        {(socialCreator?.followerCount || 0).toLocaleString()}
+                      </span>
+                      <span className="text-[11px] text-[var(--text-secondary)]">Supporters</span>
+                    </div>
+                    <div className="w-px h-6 bg-[var(--border-subtle)]" />
+                    <div>
+                      <span className="block text-sm font-extrabold text-[var(--text-primary)]">
+                        {(socialCreator?.heartCount || 0).toLocaleString()}
+                      </span>
+                      <span className="text-[11px] text-[var(--text-secondary)]">Likes</span>
+                    </div>
+                  </div>
                 </div>
-              </div>
+              ) : target.source === 'instagram' ? (
+                <div className="space-y-3 pt-1">
+                  <div className="flex items-center gap-4">
+                    <div className="p-[2.5px] rounded-full bg-gradient-to-tr from-amber-400 via-pink-500 to-purple-600 shrink-0">
+                      <div className="p-0.5 rounded-full bg-[var(--bg-surface)]">
+                        {avatar ? (
+                          <img
+                            src={avatar}
+                            alt={displayName}
+                            referrerPolicy="no-referrer"
+                            className="w-20 h-20 rounded-full object-cover"
+                          />
+                        ) : (
+                          <div className="w-20 h-20 rounded-full bg-[var(--bg-surface-alt)] flex items-center justify-center text-xl font-extrabold text-[var(--text-primary)]">
+                            {displayName.slice(0, 1).toUpperCase()}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="flex-1 grid grid-cols-3 gap-2 text-center tabular-nums">
+                      <div>
+                        <span className="block text-sm font-extrabold text-[var(--text-primary)]">
+                          {(socialCreator?.videoCount ?? socialVideos.length).toLocaleString()}
+                        </span>
+                        <span className="text-[11px] text-[var(--text-secondary)]">Reels</span>
+                      </div>
+                      <div>
+                        <span className="block text-sm font-extrabold text-[var(--text-primary)]">
+                          {(socialCreator?.followerCount || 0).toLocaleString()}
+                        </span>
+                        <span className="text-[11px] text-[var(--text-secondary)]">Supporters</span>
+                      </div>
+                      <div>
+                        <span className="block text-sm font-extrabold text-[var(--text-primary)]">
+                          {(socialCreator?.followingCount || 0).toLocaleString()}
+                        </span>
+                        <span className="text-[11px] text-[var(--text-secondary)]">Supporting</span>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div>
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <h3 className="font-extrabold text-base text-[var(--text-primary)]">{displayName}</h3>
+                      {socialCreator?.isVerified && (
+                        <span className="w-4 h-4 rounded-full bg-sky-500 text-white flex items-center justify-center text-[9px] font-bold">
+                          ✓
+                        </span>
+                      )}
+                    </div>
+                    {username && (
+                      <p className="text-xs text-[var(--text-secondary)]">
+                        {username.startsWith('@') ? username : `@${username}`}
+                      </p>
+                    )}
+                  </div>
+                </div>
+              ) : (
+                /* Standard / Facebook / YouTube / MOTHERLAND Identity Header */
+                <div className="flex items-center gap-3.5">
+                  {target.source !== 'facebook' &&
+                    (avatar ? (
+                      <img
+                        src={avatar}
+                        alt={displayName}
+                        referrerPolicy="no-referrer"
+                        className="w-16 h-16 rounded-2xl object-cover border border-[var(--border-subtle)] flex-shrink-0"
+                      />
+                    ) : (
+                      <div className="w-16 h-16 rounded-2xl bg-[var(--bg-surface-alt)] border border-[var(--border-subtle)] flex items-center justify-center text-lg font-extrabold text-[var(--text-primary)] flex-shrink-0">
+                        {displayName.slice(0, 1).toUpperCase()}
+                      </div>
+                    ))}
+
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <h3 className="font-extrabold text-base text-[var(--text-primary)] truncate">
+                        {displayName}
+                      </h3>
+                      {(profile?.isVerified || socialCreator?.isVerified) && (
+                        <span className="w-4 h-4 rounded-full bg-[var(--accent-primary)] text-[var(--accent-primary-contrast)] flex items-center justify-center text-[9px] font-bold">
+                          ✓
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="flex items-center gap-2 flex-wrap mt-0.5">
+                      {username && (
+                        <span className="text-xs text-[var(--text-secondary)] truncate">
+                          {username.startsWith('@') ? username : `@${username}`}
+                        </span>
+                      )}
+                      <span
+                        className={`text-[10px] font-bold px-2 py-0.5 rounded-md border ${
+                          isMotherland
+                            ? 'bg-[var(--accent-primary-soft)] text-[var(--accent-primary)] border-[var(--accent-primary-border)]'
+                            : target.source === 'facebook'
+                              ? 'bg-blue-500/10 text-blue-400 border-blue-500/30'
+                              : 'bg-red-500/10 text-red-400 border-red-500/30'
+                        }`}
+                      >
+                        {isMotherland
+                          ? 'MOTHERLAND Creator'
+                          : target.source === 'facebook'
+                            ? 'Facebook Creator'
+                            : 'YouTube Channel'}
+                      </span>
+                    </div>
+
+                    {isMotherland && profile ? (
+                      <p className="text-xs text-[var(--text-muted)] mt-1.5 flex flex-wrap items-center gap-x-2.5 gap-y-1 tabular-nums">
+                        <span className="inline-flex items-center gap-1">
+                          <Users className="w-3.5 h-3.5 text-[var(--accent-primary)]" />
+                          {profile.followersCount.toLocaleString()} Supporters
+                        </span>
+                        <span>·</span>
+                        <span>{profile.followingCount.toLocaleString()} Supporting</span>
+                        <span>·</span>
+                        <span>{profile.friendsCount.toLocaleString()} Friends</span>
+                      </p>
+                    ) : isExternalSocial ? (
+                      <p className="text-xs text-[var(--text-muted)] mt-1.5 tabular-nums">
+                        {socialCreator?.followerCount
+                          ? `${socialCreator.followerCount.toLocaleString()} Supporters`
+                          : 'Social Creator'}
+                        {(socialCreator?.videoCount || socialVideos.length) > 0
+                          ? ` · ${(socialCreator?.videoCount || socialVideos.length).toLocaleString()} videos`
+                          : ''}
+                      </p>
+                    ) : (
+                      <p className="text-xs text-[var(--text-muted)] mt-1.5 tabular-nums">
+                        {ytChannel?.subscriberCount || target.subscriberCount || 'YouTube Creator'}
+                        {ytChannel?.videoCount ? ` · ${ytChannel.videoCount.toLocaleString()} videos` : ''}
+                      </p>
+                    )}
+                  </div>
+                </div>
+              )}
 
               {loadError && (
                 <div className="p-3 rounded-2xl bg-[var(--danger-soft)] border border-[var(--danger)]/30 text-xs text-[var(--danger)] flex items-center gap-2">
@@ -733,11 +872,15 @@ export const CreatorProfileModal: React.FC<CreatorProfileModalProps> = ({
                       className={`flex-1 min-h-[42px] px-4 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 transition-colors ${
                         socialFollowing
                           ? 'ml-flame-box-active'
-                          : 'bg-[var(--accent-primary)] hover:bg-[var(--accent-primary-hover)] text-[var(--accent-primary-contrast)]'
+                          : target.source === 'facebook'
+                            ? 'bg-blue-600 hover:bg-blue-500 text-white'
+                            : target.source === 'tiktok'
+                              ? 'bg-pink-600 hover:bg-pink-500 text-white'
+                              : 'bg-[var(--accent-primary)] hover:bg-[var(--accent-primary-hover)] text-[var(--accent-primary-contrast)]'
                       }`}
                     >
                       {socialFollowing ? <UserCheck className="w-4 h-4" /> : <UserPlus className="w-4 h-4" />}
-                      <span>{socialFollowing ? 'Following Creator' : 'Follow Creator'}</span>
+                      <span>{socialFollowing ? 'Supporting' : 'Support'}</span>
                     </button>
 
                     {socialCreator?.profileUrl && (
@@ -748,7 +891,13 @@ export const CreatorProfileModal: React.FC<CreatorProfileModalProps> = ({
                         className="min-h-[42px] px-3.5 rounded-xl ml-glass text-xs font-bold text-[var(--text-primary)] flex items-center justify-center gap-1.5"
                       >
                         <ExternalLink className="w-4 h-4" />
-                        <span>Profile</span>
+                        <span>
+                          {target.source === 'tiktok'
+                            ? 'TikTok'
+                            : target.source === 'instagram'
+                              ? 'Instagram'
+                              : 'Facebook'}
+                        </span>
                       </a>
                     )}
                   </>
@@ -764,34 +913,36 @@ export const CreatorProfileModal: React.FC<CreatorProfileModalProps> = ({
               {/* External Social Creator Stats & Clickable Video Library (TikTok, Instagram, Facebook) */}
               {isExternalSocial && (
                 <div className="space-y-3 pt-2 border-t border-[var(--border-subtle)]">
-                  <div className="grid grid-cols-3 gap-2 text-center">
-                    <div className="p-2.5 rounded-xl bg-[var(--bg-surface-alt)] border border-[var(--border-subtle)]">
-                      <span className="text-sm font-extrabold text-[var(--text-primary)] block tabular-nums">
-                        {(socialCreator?.videoCount ?? socialVideos.length).toLocaleString()}
-                      </span>
-                      <span className="text-[10px] text-[var(--text-secondary)]">Total Videos</span>
+                  {target.source === 'facebook' && (
+                    <div className="grid grid-cols-3 gap-2 text-center">
+                      <div className="p-2.5 rounded-xl bg-[var(--bg-surface-alt)] border border-[var(--border-subtle)]">
+                        <span className="text-sm font-extrabold text-[var(--text-primary)] block tabular-nums">
+                          {(socialCreator?.videoCount ?? socialVideos.length).toLocaleString()}
+                        </span>
+                        <span className="text-[10px] text-[var(--text-secondary)]">Videos</span>
+                      </div>
+                      <div className="p-2.5 rounded-xl bg-[var(--bg-surface-alt)] border border-[var(--border-subtle)]">
+                        <span className="text-sm font-extrabold text-[var(--text-primary)] block tabular-nums">
+                          {(socialCreator?.followerCount || 0).toLocaleString()}
+                        </span>
+                        <span className="text-[10px] text-[var(--text-secondary)]">Supporters</span>
+                      </div>
+                      <div className="p-2.5 rounded-xl bg-[var(--bg-surface-alt)] border border-[var(--border-subtle)]">
+                        <span className="text-sm font-extrabold text-[var(--text-primary)] block tabular-nums">
+                          {(socialCreator?.heartCount || 0).toLocaleString()}
+                        </span>
+                        <span className="text-[10px] text-[var(--text-secondary)]">Likes</span>
+                      </div>
                     </div>
-                    <div className="p-2.5 rounded-xl bg-[var(--bg-surface-alt)] border border-[var(--border-subtle)]">
-                      <span className="text-sm font-extrabold text-[var(--text-primary)] block tabular-nums">
-                        {(socialCreator?.followerCount || 0).toLocaleString()}
-                      </span>
-                      <span className="text-[10px] text-[var(--text-secondary)]">Followers</span>
-                    </div>
-                    <div className="p-2.5 rounded-xl bg-[var(--bg-surface-alt)] border border-[var(--border-subtle)]">
-                      <span className="text-sm font-extrabold text-[var(--text-primary)] block tabular-nums">
-                        {(socialCreator?.heartCount || 0).toLocaleString()}
-                      </span>
-                      <span className="text-[10px] text-[var(--text-secondary)]">Likes</span>
-                    </div>
-                  </div>
+                  )}
 
-                  <div className="flex items-center justify-between">
-                    <h4 className="text-xs font-bold text-[var(--text-secondary)] uppercase tracking-wider flex items-center gap-1.5">
+                  <div className="flex items-center justify-between border-b border-[var(--border-subtle)] pb-2">
+                    <h4 className="text-xs font-bold text-[var(--text-primary)] flex items-center gap-1.5">
                       <Film className="w-3.5 h-3.5 text-[var(--accent-primary)]" />
                       <span>
-                        Videos ({socialVideos.length}
+                        {target.source === 'instagram' ? 'Reels & Videos' : 'Videos'} ({socialVideos.length}
                         {socialCreator?.videoCount && socialCreator.videoCount > socialVideos.length
-                          ? ` / ${socialCreator.videoCount}`
+                          ? ` of ${socialCreator.videoCount.toLocaleString()}`
                           : ''}
                         )
                       </span>

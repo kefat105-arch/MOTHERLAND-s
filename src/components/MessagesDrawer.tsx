@@ -3,7 +3,7 @@ import type { ChatMessage, Conversation, UserProfile } from '../types';
 import { useBackHandler } from '../hooks/useBackNavigation';
 import { WaveWorkspace } from './wave/WaveWorkspace';
 
-export type MessengerTab = 'chats' | 'groups' | 'friends' | 'calls';
+export type MessengerTab = 'chats' | 'groups' | 'friends' | 'calls' | 'fb_messenger';
 
 interface MessagesDrawerProps {
   isOpen: boolean;

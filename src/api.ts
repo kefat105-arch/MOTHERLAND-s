@@ -488,7 +488,45 @@ export const api = {
     if (query?.trim()) {
       recordFeedSignal({ signalType: 'search', searchQuery: query.trim() });
     }
+    if (isAppOnline() && isMotherlandServerAvailable()) {
+      try {
+        const qs = new URLSearchParams({
+          q: query,
+          maxResults: String(maxResults),
+        });
+        if (pageToken) qs.set('pageToken', pageToken);
+        if (videoDuration) qs.set('videoDuration', videoDuration);
+        if (options?.continuous) qs.set('continuous', '1');
+        const res = await authFetch(`${API_BASE}/youtube/search?${qs.toString()}`, {
+          signal: options?.signal,
+        });
+        if (res.ok) {
+          const data = await res.json();
+          if (Array.isArray(data?.items)) {
+            return data;
+          }
+        }
+      } catch (err: any) {
+        if (err?.name === 'AbortError') throw err;
+      }
+    }
     return directYouTubeService.searchVideos(query, pageToken, maxResults, videoDuration, options);
+  },
+
+  async searchAll(
+    query: string,
+    signal?: AbortSignal
+  ): Promise<{
+    videos: LongVideo[];
+    shorts: ShortVideo[];
+    posts: Post[];
+    people: UserProfile[];
+  }> {
+    const clean = query.trim();
+    if (!clean) return { videos: [], shorts: [], posts: [], people: [] };
+    recordFeedSignal({ signalType: 'search', searchQuery: clean });
+    const res = await authFetch(`${API_BASE}/search/all?q=${encodeURIComponent(clean)}`, { signal });
+    return parseJsonOrThrow(res);
   },
 
   async getYouTubeVideos(ids: string) {
@@ -1364,9 +1402,9 @@ export const api = {
       }
     }
 
-    // Mixed feeds ('all' | 'for_you'): Run MOTHERLAND Native, BD/IN/PK Multi-Platform Social (TikTok/IG/FB), and Direct YouTube in parallel!
-    const ytTarget = Math.max(4, Math.ceil(pageSize * 0.45));
-    const socialTarget = Math.max(9, Math.ceil(pageSize * 0.85));
+    // Mixed feeds ('all' | 'for_you'): Run MOTHERLAND Native, Multi-Platform Social (TikTok/IG/FB), and Direct YouTube in parallel!
+    const ytTarget = Math.max(4, Math.ceil(pageSize * 0.4));
+    const socialTarget = Math.max(9, Math.ceil(pageSize * 0.9));
     const excludeSet = new Set<string>(getRecentlyShownIds('home'));
     const [mlSettled, socialSettled, ytSettled] = await Promise.allSettled([
       fetchMotherlandOnly(),
@@ -1470,20 +1508,25 @@ export const api = {
     let ii = 0;
     let fi = 0;
     let mi = 0;
+    const maxRounds = Math.max(
+      Math.min(ytPosts.length, Math.max(tkPosts.length, igPosts.length, fbPosts.length) + 1),
+      tkPosts.length,
+      igPosts.length,
+      fbPosts.length,
+      mlPosts.length
+    );
 
-    while (
-      merged.length < pageSize &&
-      (yi < ytPosts.length ||
-        ti < tkPosts.length ||
-        ii < igPosts.length ||
-        fi < fbPosts.length ||
-        mi < mlPosts.length)
-    ) {
-      if (yi < ytPosts.length && merged.length < pageSize) pushIfNew(ytPosts[yi++]);
+    for (let r = 0; r < maxRounds && merged.length < pageSize; r++) {
+      const hasSocialLeft = ti < tkPosts.length || ii < igPosts.length || fi < fbPosts.length;
+      if (yi < ytPosts.length && merged.length < pageSize) {
+        // Prevent trailing multi-YouTube dump after all 3 social buckets finish this page
+        if (hasSocialLeft || r === 0 || (ytPosts.length > 0 && tkPosts.length === 0 && igPosts.length === 0 && fbPosts.length === 0)) {
+          pushIfNew(ytPosts[yi++]);
+        }
+      }
       if (ti < tkPosts.length && merged.length < pageSize) pushIfNew(tkPosts[ti++]);
       if (ii < igPosts.length && merged.length < pageSize) pushIfNew(igPosts[ii++]);
       if (fi < fbPosts.length && merged.length < pageSize) pushIfNew(fbPosts[fi++]);
-      // Gently weave 1 MOTHERLAND community post after a full 4-platform cycle
       if (mi < mlPosts.length && merged.length < pageSize) pushIfNew(mlPosts[mi++]);
     }
 
@@ -1518,7 +1561,7 @@ export const api = {
       );
       // Warm ALL non-YouTube video streams in RAM + top 2 video dubs so every scroll plays at 0ms
       const playable = merged.filter((p) => p.mediaType === 'video' && Boolean(p.externalId || p.mediaUrl));
-      playable.slice(0, 9).forEach((p, idx) => {
+      playable.slice(0, 2).forEach((p, idx) => {
         if (p.source !== 'youtube' && p.mediaUrl) {
           warmVideoStreamFast(p.mediaUrl);
         }
@@ -2043,24 +2086,25 @@ export const api = {
     let ti = 0;
     let ii = 0;
     let fi = 0;
-    while (
-      yi < ytShorts.length ||
-      ti < tkShorts.length ||
-      ii < igShorts.length ||
-      fi < fbShorts.length ||
-      ni < nativeShorts.length
-    ) {
-      if (yi < ytShorts.length) pushShort(ytShorts[yi++]);
+    const maxShortRounds = Math.max(tkShorts.length, igShorts.length, fbShorts.length, nativeShorts.length, 1);
+    for (let r = 0; r < maxShortRounds; r++) {
+      const hasSocial = ti < tkShorts.length || ii < igShorts.length || fi < fbShorts.length;
+      if (yi < ytShorts.length && (hasSocial || r === 0 || (tkShorts.length === 0 && igShorts.length === 0 && fbShorts.length === 0))) {
+        pushShort(ytShorts[yi++]);
+      }
       if (ti < tkShorts.length) pushShort(tkShorts[ti++]);
       if (ii < igShorts.length) pushShort(igShorts[ii++]);
       if (fi < fbShorts.length) pushShort(fbShorts[fi++]);
       if (ni < nativeShorts.length) pushShort(nativeShorts[ni++]);
     }
+    if (tkShorts.length === 0 && igShorts.length === 0 && fbShorts.length === 0) {
+      while (yi < ytShorts.length) pushShort(ytShorts[yi++]);
+    }
 
     if (combined.length > 0) {
       combined
         .filter((s) => s.source !== 'youtube' && s.videoUrl)
-        .slice(0, 8)
+        .slice(0, 2)
         .forEach((s) => warmVideoStreamFast(s.videoUrl));
       void mirrorOnlineShorts(combined);
       if (!includeWatched) {
@@ -3458,5 +3502,151 @@ export const api = {
       setFollowedCreatorsForFeed(data.creators);
     }
     return data;
+  },
+
+  // Meta Facebook Page & Personal Facebook ID/Friends Bridge
+  async getMetaMessengerStatus(): Promise<{
+    oauthConfigured: boolean;
+    webhookConfigured: boolean;
+    missingEnvVars?: string[];
+    appUrl: string;
+    callbackUrl: string;
+    webhookUrl: string;
+    connected: boolean;
+    pageId: string | null;
+    pageName: string | null;
+    pageAvatar?: string | null;
+    fbProfile?: {
+      facebookInput: string;
+      username: string;
+      displayName: string;
+      avatar?: string;
+      profileUrl: string;
+      mMeUrl: string;
+      linkedAt: string;
+    } | null;
+    fbFriends?: Array<{
+      id: string;
+      name: string;
+      username: string;
+      avatar?: string;
+      profileUrl: string;
+      mMeUrl: string;
+      addedAt: string;
+    }>;
+    matchedMotherlandUsers?: Array<{
+      userId: string;
+      displayName: string;
+      username: string;
+      avatar: string;
+      fbUsername: string;
+      fbDisplayName: string;
+      mMeUrl: string;
+    }>;
+  }> {
+    const res = await authFetch(`${API_BASE}/meta/messenger/status`);
+    return parseJsonOrThrow(res);
+  },
+
+  async linkFbProfile(facebookUrlOrId: string, displayName?: string) {
+    const res = await authFetch(`${API_BASE}/meta/messenger/fb-profile`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ facebookUrlOrId, displayName }),
+    });
+    return parseJsonOrThrow<{ success: boolean; fbProfile: any }>(res);
+  },
+
+  async unlinkFbProfile() {
+    const res = await authFetch(`${API_BASE}/meta/messenger/fb-profile`, { method: 'DELETE' });
+    return parseJsonOrThrow<{ success: boolean }>(res);
+  },
+
+  async addFbFriend(friendUrlOrId: string, displayName?: string) {
+    const res = await authFetch(`${API_BASE}/meta/messenger/fb-friends`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ friendUrlOrId, displayName }),
+    });
+    return parseJsonOrThrow<{ success: boolean; friend: any; fbFriends: any[] }>(res);
+  },
+
+  async removeFbFriend(friendId: string) {
+    const res = await authFetch(`${API_BASE}/meta/messenger/fb-friends/${encodeURIComponent(friendId)}`, {
+      method: 'DELETE',
+    });
+    return parseJsonOrThrow<{ success: boolean; fbFriends: any[] }>(res);
+  },
+
+  async getMetaMessengerOAuthUrl(): Promise<{
+    authUrl?: string;
+    callbackUrl?: string;
+    webhookUrl?: string;
+    error?: string;
+    message?: string;
+    missingEnvVars?: string[];
+  }> {
+    const res = await authFetch(`${API_BASE}/meta/messenger/oauth/url`);
+    return res.json();
+  },
+
+  async disconnectMetaMessenger(): Promise<{ success: boolean; connected: boolean }> {
+    const res = await authFetch(`${API_BASE}/meta/messenger/disconnect`, { method: 'POST' });
+    return parseJsonOrThrow(res);
+  },
+
+  async getMetaMessengerConversations(): Promise<{
+    conversations: Array<{
+      id: string;
+      participantId: string;
+      participantName: string;
+      participantAvatar?: string;
+      updatedAt: string;
+      lastMessageText: string;
+      unreadCount: number;
+    }>;
+    pageName?: string;
+    pageId?: string;
+  }> {
+    const res = await authFetch(`${API_BASE}/meta/messenger/conversations`);
+    return parseJsonOrThrow(res);
+  },
+
+  async getMetaMessengerMessages(convId: string): Promise<{
+    messages: Array<{
+      id: string;
+      senderId: string;
+      senderName: string;
+      isFromPage: boolean;
+      text: string;
+      timestamp: string;
+    }>;
+  }> {
+    const res = await authFetch(`${API_BASE}/meta/messenger/conversations/${encodeURIComponent(convId)}/messages`);
+    return parseJsonOrThrow(res);
+  },
+
+  async sendMetaMessengerMessage(payload: {
+    recipientId: string;
+    conversationId?: string;
+    text: string;
+  }): Promise<{
+    success: boolean;
+    conversationId: string;
+    message: {
+      id: string;
+      senderId: string;
+      senderName: string;
+      isFromPage: boolean;
+      text: string;
+      timestamp: string;
+    };
+  }> {
+    const res = await authFetch(`${API_BASE}/meta/messenger/send`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    return parseJsonOrThrow(res);
   },
 };

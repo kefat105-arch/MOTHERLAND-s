@@ -350,13 +350,13 @@ export const ShortsPlayerModal: React.FC<ShortsPlayerModalProps> = ({
     };
   }, [isOpen, currentIndex, isPlaying, items, duration, currentTime]);
 
-  // Preload active + next 3 Shorts thumbnails & native streams for zero-flash vertical swipe
+  // Preload active + next 2 thumbnails and only active + next 1 native video stream so sockets never saturate
   useEffect(() => {
     if (!isOpen) return;
-    [items[currentIndex], items[currentIndex + 1], items[currentIndex + 2], items[currentIndex + 3]].forEach((item) => {
+    [items[currentIndex], items[currentIndex + 1], items[currentIndex + 2]].forEach((item, idx) => {
       if (!item) return;
       if (item.thumbnailUrl) warmVideoThumbnail(item.thumbnailUrl);
-      if (item.source !== 'youtube' && item.videoUrl) warmVideoStreamFast(item.videoUrl);
+      if (idx <= 1 && item.source !== 'youtube' && item.videoUrl) warmVideoStreamFast(item.videoUrl);
     });
   }, [isOpen, currentIndex, items]);
 
@@ -372,6 +372,20 @@ export const ShortsPlayerModal: React.FC<ShortsPlayerModalProps> = ({
   useEffect(() => {
     if (!isOpen) {
       setSlotNativeSrcs(['', '']);
+      ([0, 1] as const).forEach((s) => {
+        const el = videoSlotRefs.current[s];
+        if (el) {
+          try {
+            el.pause();
+            if (el.getAttribute('src')) {
+              el.removeAttribute('src');
+              el.load();
+            }
+          } catch {
+            // ignore
+          }
+        }
+      });
       return;
     }
     let cancelled = false;
@@ -503,7 +517,7 @@ export const ShortsPlayerModal: React.FC<ShortsPlayerModalProps> = ({
       videoSlotRefs.current[preloadSlot]!.pause();
     }
 
-    // 2) After short settle delay (220ms) so active video gets full startup bandwidth, pre-cue nextShort + dubbing!
+    // 2) After settle delay (340ms) so active video gets full startup bandwidth, pre-cue nextShort + dubbing!
     const preloadTimer = window.setTimeout(() => {
       if (!nextShortItem) return;
       prefetchVideoDubbing({
@@ -539,9 +553,8 @@ export const ShortsPlayerModal: React.FC<ShortsPlayerModalProps> = ({
         }
       } else if (nextShortItem.source !== 'youtube' && nextShortItem.videoUrl && videoSlotRefs.current[preloadSlot]) {
         warmVideoStreamFast(nextShortItem.videoUrl);
-        videoSlotRefs.current[preloadSlot]!.load();
       }
-    }, 0);
+    }, 340);
 
     // Reveal frame immediately (90ms max safety fallback so poster never holds back active playback)
     const revealTimer = window.setTimeout(() => {
@@ -720,6 +733,18 @@ export const ShortsPlayerModal: React.FC<ShortsPlayerModalProps> = ({
   useEffect(() => {
     if (!isOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing) return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable ||
+          Boolean(target.closest('input, textarea, select, [contenteditable="true"]')))
+      ) {
+        return;
+      }
       if (e.key === 'Escape') {
         if (moreMenuOpen) setMoreMenuOpen(false);
         else onClose();
@@ -1286,14 +1311,14 @@ export const ShortsPlayerModal: React.FC<ShortsPlayerModalProps> = ({
                     }`}
                   />
                 )}
-                {slotShort && !slotIsYt && slotShort.videoUrl && (
+                {isOpen && slotShort && !slotIsYt && slotShort.videoUrl && (
                   <video
                     ref={(el) => {
                       videoSlotRefs.current[slot] = el;
                     }}
                     src={slotNativeSrcs[slot] || slotShort.videoUrl}
                     poster={(isActive ? resolvedCurrentThumb : slotShort.thumbnailUrl) || undefined}
-                    preload="auto"
+                    preload={isActive ? 'auto' : 'metadata'}
                     loop
                     playsInline
                     muted={!isActive || isMuted || hardMuteOriginalVideo}

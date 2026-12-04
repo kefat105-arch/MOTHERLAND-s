@@ -188,6 +188,7 @@ export const HelperBdDownloader: React.FC = () => {
       const fmt =
         chosenFormat ||
         activeItem.formats.find((f) => f.ext === 'mp4' && f.hasAudio && f.proxyVerified) ||
+        activeItem.formats.find((f) => f.ext === 'mp4' && f.hasAudio) ||
         activeItem.formats.find((f) => f.ext === 'mp4' && f.proxyVerified) ||
         activeItem.formats.find((f) => f.ext === 'mp4') ||
         activeItem.formats[0];
@@ -203,7 +204,7 @@ export const HelperBdDownloader: React.FC = () => {
         .replace(/\s+/g, '_')
         .slice(0, 48) || 'helper_bd_video'}.${ext}`;
 
-      const dlTarget = fmt.proxyVerified ? fmt.proxyDownloadUrl : fmt.directUrl;
+      const dlTarget = fmt.proxyDownloadUrl || fmt.directUrl;
       const isSameOrigin = dlTarget.startsWith('/');
 
       if (isSameOrigin) {
@@ -323,8 +324,8 @@ export const HelperBdDownloader: React.FC = () => {
               aria-label="Helper BD"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              placeholder="Helper BD — Paste URL or search by text/voice..."
-              className="w-full bg-transparent text-xs sm:text-sm text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
+              placeholder="Helper BD — Paste MOTHERLAND or social URL / search..."
+              className="w-full bg-transparent text-base sm:text-sm text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
             />
             {query && (
               <button
@@ -391,6 +392,8 @@ export const HelperBdDownloader: React.FC = () => {
           {results.map((item) => {
             const isPreviewOpen = previewItemId === item.id;
             const playableStreamFmt =
+              item.formats.find((f) => f.ext === 'mp4' && f.hasAudio && f.proxyVerified) ||
+              item.formats.find((f) => f.ext === 'mp4' && f.hasAudio) ||
               item.formats.find((f) => f.ext === 'mp4' && f.proxyVerified) ||
               item.formats.find((f) => f.ext === 'mp4');
             const activePreviewSrc = playableStreamFmt?.proxyStreamUrl || item.playUrl;

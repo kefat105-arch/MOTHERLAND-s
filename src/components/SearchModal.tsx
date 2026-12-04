@@ -28,82 +28,78 @@ export const SearchModal: React.FC<SearchModalProps> = ({
   const [people, setPeople] = useState<UserProfile[]>([]);
   const [posts, setPosts] = useState<Post[]>([]);
 
+  const isComposingRef = React.useRef(false);
+  const abortRef = React.useRef<AbortController | null>(null);
+
   useBackHandler('universal-search-modal', isOpen, onClose, 66);
 
-  useEffect(() => {
-    if (!isOpen) return;
-    const clean = query.trim();
+  const runSearch = React.useCallback(async (rawQuery: string) => {
+    const clean = rawQuery.trim();
     if (!clean) {
+      abortRef.current?.abort();
       setVideos([]);
       setShorts([]);
       setPeople([]);
       setPosts([]);
+      setLoading(false);
       return;
     }
 
-    const timer = window.setTimeout(async () => {
-      setLoading(true);
-      try {
-        const lower = clean.toLowerCase();
-        // Include watched videos in intentional search so users can revisit them
-        const [ytRes, localLongRes, localShortsRes, usersRes, postsRes] = await Promise.all([
-          api.searchYouTube(clean, '', 14).catch(() => ({ items: [] })),
-          api.getLongVideos(true).catch(() => ({ videos: [] })),
-          api.getShorts(true).catch(() => ({ shorts: [] })),
-          api.searchUsers(clean).catch(() => ({ users: [] })),
-          api.getPosts('motherland', 'motherland', 1, 20).catch(() => ({ posts: [] })),
-        ]);
-
-        const matchedLocalLong = (localLongRes.videos || []).filter(
-          (v) =>
-            v.title.toLowerCase().includes(lower) ||
-            v.description?.toLowerCase().includes(lower) ||
-            v.channel?.title?.toLowerCase().includes(lower)
-        );
-        const ytMapped: LongVideo[] = (ytRes.items || []).map((item: any) => ({
-          id: item.id,
-          source: 'youtube',
-          youtubeId: item.youtubeId,
-          thumbnailUrl: item.thumbnailUrl,
-          title: item.title,
-          description: item.description || '',
-          duration: item.duration || '0:00',
-          channel: item.channel,
-          stats: item.stats || { views: 0, likes: 0, comments: 0 },
-          publishedAt: item.publishedAt ? new Date(item.publishedAt).toLocaleDateString() : 'Recently',
-        }));
-
-        const matchedShorts = (localShortsRes.shorts || []).filter(
-          (s) =>
-            s.title.toLowerCase().includes(lower) ||
-            s.caption?.toLowerCase().includes(lower) ||
-            s.creator?.name?.toLowerCase().includes(lower)
-        );
-
-        const matchedPosts = (postsRes.posts || []).filter(
-          (p) =>
-            p.content.toLowerCase().includes(lower) ||
-            p.author.displayName.toLowerCase().includes(lower) ||
-            p.author.username.toLowerCase().includes(lower)
-        );
-
-        setVideos([...matchedLocalLong, ...ytMapped]);
-        setShorts(matchedShorts);
-        setPeople(usersRes.users || []);
-        setPosts(matchedPosts);
-      } finally {
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    setLoading(true);
+    try {
+      const res = await api.searchAll(clean, controller.signal);
+      if (controller.signal.aborted) return;
+      setVideos(res.videos || []);
+      setShorts(res.shorts || []);
+      setPeople(res.people || []);
+      setPosts(res.posts || []);
+    } catch (err: any) {
+      if (err?.name !== 'AbortError') {
+        console.warn('Universal search notice:', err);
+      }
+    } finally {
+      if (!controller.signal.aborted) {
         setLoading(false);
       }
-    }, 260);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    if (isComposingRef.current) return;
+    const clean = query.trim();
+    if (!clean) {
+      abortRef.current?.abort();
+      setVideos([]);
+      setShorts([]);
+      setPeople([]);
+      setPosts([]);
+      setLoading(false);
+      return;
+    }
+
+    const timer = window.setTimeout(() => {
+      void runSearch(clean);
+    }, 280);
 
     return () => window.clearTimeout(timer);
-  }, [query, isOpen]);
+  }, [query, isOpen, runSearch]);
+
+  useEffect(() => {
+    if (!isOpen) {
+      abortRef.current?.abort();
+    }
+  }, [isOpen]);
 
   if (!isOpen) return null;
 
   const showVideos = activeTab === 'all' || activeTab === 'videos';
   const showShorts = activeTab === 'all' || activeTab === 'shorts';
   const showPeople = activeTab === 'all' || activeTab === 'people';
+  const hasAnyResults = videos.length > 0 || shorts.length > 0 || people.length > 0 || posts.length > 0;
 
   return (
     <div
@@ -116,7 +112,14 @@ export const SearchModal: React.FC<SearchModalProps> = ({
         className="w-full max-w-2xl h-[92vh] sm:h-[82vh] sm:rounded-3xl ml-glass-elevated border border-[var(--border-subtle)] shadow-2xl flex flex-col overflow-hidden"
       >
         <div className="p-3 sm:p-4 border-b border-[var(--border-subtle)] space-y-3">
-          <div className="flex items-center gap-2">
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              isComposingRef.current = false;
+              void runSearch(query);
+            }}
+            className="flex items-center gap-2"
+          >
             <div className="flex-1 flex items-center gap-2 px-3 h-11 rounded-xl bg-[var(--bg-surface-alt)] border border-[var(--border-subtle)] focus-within:border-[var(--accent-primary)]">
               <Search className="w-4 h-4 text-[var(--text-muted)] flex-shrink-0" />
               <input
@@ -124,10 +127,25 @@ export const SearchModal: React.FC<SearchModalProps> = ({
                 autoFocus
                 data-testid="universal-search-input"
                 value={query}
+                onCompositionStart={() => {
+                  isComposingRef.current = true;
+                }}
+                onCompositionEnd={(e) => {
+                  isComposingRef.current = false;
+                  setQuery((e.target as HTMLInputElement).value);
+                }}
                 onChange={(e) => setQuery(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape') {
+                    onClose();
+                  }
+                }}
                 placeholder="Search videos, shorts, creators, posts..."
-                className="flex-1 bg-transparent text-xs sm:text-sm text-[var(--text-primary)] placeholder-[var(--text-muted)] focus:outline-none"
+                className="flex-1 min-w-0 bg-transparent text-base sm:text-sm text-[var(--text-primary)] placeholder-[var(--text-muted)] focus:outline-none"
               />
+              {loading && (
+                <Loader2 className="w-4 h-4 animate-spin text-[var(--accent-primary)] flex-shrink-0" />
+              )}
               {query && (
                 <button
                   type="button"
@@ -137,6 +155,12 @@ export const SearchModal: React.FC<SearchModalProps> = ({
                   <X className="w-4 h-4" />
                 </button>
               )}
+              <button
+                type="submit"
+                className="px-3 py-1 rounded-lg bg-[var(--accent-primary)] text-[var(--accent-primary-contrast)] text-xs font-bold shrink-0"
+              >
+                Search
+              </button>
             </div>
             <button
               type="button"
@@ -145,7 +169,7 @@ export const SearchModal: React.FC<SearchModalProps> = ({
             >
               Close
             </button>
-          </div>
+          </form>
 
           <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
             {(
@@ -181,13 +205,13 @@ export const SearchModal: React.FC<SearchModalProps> = ({
                 Find long videos, Shorts, creators, or revisit previously watched videos anytime.
               </p>
             </div>
-          ) : loading ? (
+          ) : loading && !hasAnyResults ? (
             <div className="py-12 flex justify-center">
               <Loader2 className="w-6 h-6 animate-spin text-[var(--accent-primary)]" />
             </div>
-          ) : videos.length === 0 && shorts.length === 0 && people.length === 0 && posts.length === 0 ? (
+          ) : !hasAnyResults ? (
             <div className="py-14 text-center text-xs text-[var(--text-secondary)]">
-              No results found for "{query.trim()}".
+              No results found for &ldquo;{query.trim()}&rdquo;.
             </div>
           ) : (
             <>

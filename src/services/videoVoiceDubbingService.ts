@@ -76,6 +76,18 @@ const ytAudioStreamCache = new Map<string, string | null>();
 const detectedSourceLangMap = new Map<string, DetectedVideoSourceLang>();
 const detectedGenderMap = new Map<string, VideoVoiceGender>();
 
+function setBoundedMapEntry<K, V>(map: Map<K, V>, key: K, value: V, maxEntries: number): void {
+  if (map.has(key)) {
+    map.delete(key);
+  }
+  while (map.size >= maxEntries) {
+    const oldestKey = map.keys().next().value;
+    if (oldestKey === undefined) break;
+    map.delete(oldestKey);
+  }
+  map.set(key, value);
+}
+
 let cachedBrowserCorsHosts: { hosts: string[]; expiresAt: number } = {
   hosts: [
     'https://yt.chocolatemoo53.com',
@@ -607,9 +619,8 @@ function getOrAttachNativeVocalCanceler(mediaEl: HTMLMediaElement): NativeVocalC
   if (!canUseNativeVocalCanceler(mediaEl)) return null;
 
   try {
-    const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-    if (!AudioCtx) return null;
-    const ctx = new AudioCtx();
+    const ctx = getOrCreateDubPlaybackContext();
+    if (!ctx) return null;
     const source = ctx.createMediaElementSource(mediaEl);
 
     const preAnalyser = ctx.createAnalyser();
@@ -1992,22 +2003,29 @@ async function fetchBrowserYoutubeAudioStream(youtubeId: string): Promise<string
   if (inflight) return inflight;
 
   const job = (async () => {
-    const invHosts = await getBrowserCorsInvidiousHosts();
+    const raceAbort = new AbortController();
+    const raceSignal = raceAbort.signal;
 
-    // 1. Same-origin server Range audio proxy (guaranteed zero-CORS Web Audio Vocal Canceler support!)
-    const tryServerProxy = async (): Promise<string> => {
+    // 1. Same-origin server Range audio proxy first (avoid blasting 6 third-party hosts unnecessarily)
+    try {
       const proxyUrl = `/api/video/audio-stream/${encodeURIComponent(youtubeId)}`;
       const probe = await fetch(proxyUrl, {
         headers: { Range: 'bytes=0-1023' },
-        signal: AbortSignal.timeout(4800),
+        signal: AbortSignal.any([raceSignal, AbortSignal.timeout(4000)]),
       });
-      if (!probe.ok && probe.status !== 206) throw new Error('proxy audio fail');
-      return proxyUrl;
-    };
+      if (probe.ok || probe.status === 206) {
+        setBoundedMapEntry(ytAudioStreamCache, youtubeId, proxyUrl, 60);
+        return proxyUrl;
+      }
+    } catch {
+      // Fallback to CORS Piped/Invidious pair if server proxy fails
+    }
+
+    const invHosts = await getBrowserCorsInvidiousHosts();
 
     const tryPipedAudio = async (host: string): Promise<string> => {
       const res = await fetch(`${host}/streams/${youtubeId}`, {
-        signal: AbortSignal.timeout(3800),
+        signal: AbortSignal.any([raceSignal, AbortSignal.timeout(3400)]),
       });
       if (!res.ok) throw new Error('piped fail');
       const j = (await res.json()) as {
@@ -2020,26 +2038,15 @@ async function fetchBrowserYoutubeAudioStream(youtubeId: string): Promise<string
       if (!picked) throw new Error('no piped audio');
       const probe = await fetch(picked, {
         headers: { Range: 'bytes=0-1023' },
-        signal: AbortSignal.timeout(2500),
+        signal: AbortSignal.any([raceSignal, AbortSignal.timeout(2400)]),
       });
       if (!probe.ok && probe.status !== 206) throw new Error('piped audio cors fail');
       return picked;
     };
 
     const tryInvidiousAudio = async (host: string): Promise<string> => {
-      const localUrl = `${host}/latest_version?id=${youtubeId}&itag=140&local=true`;
-      try {
-        const probe = await fetch(localUrl, {
-          headers: { Range: 'bytes=0-1023' },
-          signal: AbortSignal.timeout(2600),
-        });
-        if (probe.ok || probe.status === 206) return localUrl;
-      } catch {
-        // try JSON adaptiveFormats next
-      }
-
       const res = await fetch(`${host}/api/v1/videos/${youtubeId}`, {
-        signal: AbortSignal.timeout(2600),
+        signal: AbortSignal.any([raceSignal, AbortSignal.timeout(2600)]),
       });
       if (!res.ok) throw new Error('invidious audio fail');
       const json = (await res.json()) as {
@@ -2052,7 +2059,7 @@ async function fetchBrowserYoutubeAudioStream(youtubeId: string): Promise<string
       if (!pickedUrl) throw new Error('no audio url');
       const probe = await fetch(pickedUrl, {
         headers: { Range: 'bytes=0-1023' },
-        signal: AbortSignal.timeout(2400),
+        signal: AbortSignal.any([raceSignal, AbortSignal.timeout(2200)]),
       });
       if (!probe.ok && probe.status !== 206) throw new Error('invidious audio cors fail');
       return pickedUrl;
@@ -2060,13 +2067,14 @@ async function fetchBrowserYoutubeAudioStream(youtubeId: string): Promise<string
 
     try {
       const winner = await Promise.any([
-        tryServerProxy(),
-        ...PIPED_CORS_HOSTS.slice(0, 3).map((h) => tryPipedAudio(h)),
-        ...invHosts.slice(0, 3).map((h) => tryInvidiousAudio(h)),
+        ...PIPED_CORS_HOSTS.slice(0, 2).map((h) => tryPipedAudio(h)),
+        ...invHosts.slice(0, 2).map((h) => tryInvidiousAudio(h)),
       ]);
-      ytAudioStreamCache.set(youtubeId, winner);
+      raceAbort.abort();
+      setBoundedMapEntry(ytAudioStreamCache, youtubeId, winner, 60);
       return winner;
     } catch {
+      raceAbort.abort();
       return null;
     }
   })().finally(() => {
@@ -2564,8 +2572,7 @@ export async function fetchVideoTranscript(opts: {
       if (serverResult.detectedSourceLang) setVideoDetectedSourceLang(cleanKey, serverResult.detectedSourceLang);
       if (serverResult.detectedGender) setDetectedVideoVoiceGender(cleanKey, serverResult.detectedGender);
       if (serverResult.isMusicVideo || serverResult.hasSpeech === false || serverResult.segments.length > 0 || serverResult.hasMoreChunks) {
-        if (transcriptCache.size >= 300) transcriptCache.clear();
-        transcriptCache.set(cacheKey, serverResult);
+        setBoundedMapEntry(transcriptCache, cacheKey, serverResult, 180);
       }
       return serverResult;
     }
@@ -2586,8 +2593,7 @@ export async function fetchVideoTranscript(opts: {
     if (clientFallback && (clientFallback.isMusicVideo || clientFallback.segments.length > 0)) {
       if (clientFallback.detectedSourceLang) setVideoDetectedSourceLang(cleanKey, clientFallback.detectedSourceLang);
       if (clientFallback.detectedGender) setDetectedVideoVoiceGender(cleanKey, clientFallback.detectedGender);
-      if (transcriptCache.size >= 300) transcriptCache.clear();
-      transcriptCache.set(cacheKey, clientFallback);
+      setBoundedMapEntry(transcriptCache, cacheKey, clientFallback, 180);
       return clientFallback;
     }
 
@@ -2642,10 +2648,6 @@ export function prefetchVideoDubbing(opts: {
     creatorName: opts.creatorName,
   });
   const manual = hasManualVideoVoiceGender(cleanKey);
-
-  if (opts.youtubeId && /^[A-Za-z0-9_-]{6,20}$/.test(opts.youtubeId.trim())) {
-    void fetchBrowserYoutubeAudioStream(opts.youtubeId.trim());
-  }
 
   void fetchVideoTranscript({
     dubKey: cleanKey,
@@ -2863,11 +2865,20 @@ export function useVideoVoiceDubbing(
   // Optional: If YouTube is playing in dub mode, attempt CORS audio stream separation so YouTube keeps 100% BGM with 0% speech leak
   useEffect(() => {
     setYtBgmSeparatedActive(false);
-    if (nativeVideoEl || !youtubeId || !dubModeRequested || !isPlaying) {
-      if (ytBgmAudioRef.current) {
-        ytBgmAudioRef.current.pause();
-        ytBgmAudioRef.current.src = '';
+    const unloadBgmAudio = () => {
+      const el = ytBgmAudioRef.current;
+      if (!el) return;
+      el.oncanplay = null;
+      el.onerror = null;
+      el.pause();
+      if (el.getAttribute('src')) {
+        el.removeAttribute('src');
+        el.load();
       }
+    };
+
+    if (nativeVideoEl || !youtubeId || !dubModeRequested || !isPlaying) {
+      unloadBgmAudio();
       return;
     }
 
@@ -2877,7 +2888,7 @@ export function useVideoVoiceDubbing(
       if (!ytBgmAudioRef.current) {
         const el = new Audio();
         el.crossOrigin = 'anonymous';
-        el.preload = 'auto';
+        el.preload = 'metadata';
         ytBgmAudioRef.current = el;
       }
       const el = ytBgmAudioRef.current;
@@ -2899,9 +2910,7 @@ export function useVideoVoiceDubbing(
 
     return () => {
       cancelled = true;
-      if (ytBgmAudioRef.current) {
-        ytBgmAudioRef.current.pause();
-      }
+      unloadBgmAudio();
     };
   }, [nativeVideoEl, youtubeId, dubModeRequested, isPlaying]);
 

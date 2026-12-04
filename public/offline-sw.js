@@ -1,7 +1,7 @@
-// MOTHERLAND Lightweight Offline Service Worker (handles app shell, Range video requests, and cached API feeds)
-const SHELL_CACHE = 'motherland-app-shell-v1';
+// MOTHERLAND Lightweight Offline Service Worker (handles app shell, instant feeds, and offline media playback)
+const SHELL_CACHE = 'motherland-app-shell-v2';
 const MEDIA_CACHE = 'motherland-offline-media-v1';
-const API_CACHE = 'motherland-api-feed-v1';
+const API_CACHE = 'motherland-api-feed-v2';
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
@@ -62,9 +62,9 @@ self.addEventListener('fetch', (event) => {
 
   // Skip WebSockets, Vite HMR pings, and Chrome extensions
   if (url.protocol !== 'http:' && url.protocol !== 'https:') return;
-  if (url.pathname.startsWith('/ws') || url.searchParams.has('t') && url.pathname.includes('@vite')) return;
+  if (url.pathname.startsWith('/ws') || (url.searchParams.has('t') && url.pathname.includes('@vite'))) return;
 
-  // 1. Uploaded & Offline Media Video Files (/uploads/, /api/media/file/, /api/helper-bd/stream)
+  // 1. Uploaded & Offline Media Video Files: Network-first with zero pre-CacheStorage delay on live Range chunks
   if (
     url.pathname.startsWith('/uploads/') ||
     url.pathname.startsWith('/api/media/') ||
@@ -72,21 +72,21 @@ self.addEventListener('fetch', (event) => {
   ) {
     event.respondWith(
       (async () => {
-        const mediaCache = await caches.open(MEDIA_CACHE);
-        const cacheKey = url.pathname + url.search;
-        const cached =
-          (await mediaCache.match(cacheKey)) ||
-          (await mediaCache.match(url.pathname)) ||
-          (await mediaCache.match(req));
-
         try {
           const networkRes = await fetch(req);
-          // Cache full 200 OK responses automatically (skip 206 partial streams unless full fetch done)
           if (networkRes && networkRes.status === 200 && !req.headers.get('range')) {
+            const mediaCache = await caches.open(MEDIA_CACHE);
+            const cacheKey = url.pathname + url.search;
             mediaCache.put(cacheKey, networkRes.clone()).catch(() => {});
           }
           return networkRes;
         } catch {
+          const mediaCache = await caches.open(MEDIA_CACHE);
+          const cacheKey = url.pathname + url.search;
+          const cached =
+            (await mediaCache.match(cacheKey)) ||
+            (await mediaCache.match(url.pathname)) ||
+            (await mediaCache.match(req));
           if (cached) {
             return buildRangeResponse(req, cached);
           }
@@ -97,11 +97,14 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // 2. Read-only Offline Feed APIs (Posts, Stories, Videos)
+  // 2. Read-only Feed APIs (Posts, Stories, Videos, Mixed Social, Live)
   if (
     url.origin === self.location.origin &&
     (url.pathname === '/api/posts' ||
       url.pathname === '/api/stories' ||
+      url.pathname === '/api/social/mixed' ||
+      url.pathname === '/api/youtube/live' ||
+      url.pathname === '/api/live/streams' ||
       url.pathname.startsWith('/api/videos/') ||
       url.pathname === '/api/auth/me')
   ) {

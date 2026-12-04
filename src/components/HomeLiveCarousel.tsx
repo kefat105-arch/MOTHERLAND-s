@@ -129,11 +129,18 @@ const LivePreviewCard: React.FC<LivePreviewCardProps> = ({
         />
       )}
 
-      {/* Pulsing Red LIVE Badge */}
-      <span className="absolute top-2 left-2 z-10 inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-red-600/95 text-white text-[9px] font-extrabold tracking-wide shadow pointer-events-none">
-        <span className="w-1.5 h-1.5 rounded-full bg-white animate-pulse" />
-        LIVE
-      </span>
+      {/* Pulsing Red LIVE + Source Platform Badge */}
+      <div className="absolute top-2 left-2 z-10 flex items-center gap-1 pointer-events-none">
+        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-red-600/95 text-white text-[9px] font-extrabold tracking-wide shadow">
+          <span className="w-1.5 h-1.5 rounded-full bg-white animate-pulse" />
+          LIVE
+        </span>
+        {live.source && (
+          <span className="px-1.5 py-0.5 rounded-md bg-black/65 backdrop-blur-sm text-white/90 text-[8px] font-bold uppercase tracking-wider border border-white/15">
+            {live.source === 'motherland' ? 'ML' : live.source === 'youtube' ? 'YT' : live.source.slice(0, 2)}
+          </span>
+        )}
+      </div>
 
       {/* Muted preview badge while scrolling horizontally */}
       {isActivePreview && (

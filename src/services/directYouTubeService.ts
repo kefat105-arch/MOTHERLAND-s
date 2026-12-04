@@ -35,11 +35,14 @@ const GOOGLE_AUTH_STORAGE_KEY = 'motherland_google_youtube_auth_v3';
 const YT_DIRECT_POST_CACHE_KEY = 'motherland_yt_direct_posts_cache_v1';
 const YT_DIRECT_SHORTS_CACHE_KEY = 'motherland_yt_direct_shorts_cache_v1';
 const YT_DIRECT_LIVE_CACHE_KEY = 'motherland_yt_direct_live_cache_v1';
-const YT_CREATOR_LIVE_CACHE_KEY = 'motherland_yt_creator_live_cache_v2';
+const YT_CREATOR_LIVE_CACHE_KEY = 'motherland_yt_creator_live_cache_v3';
 const YT_SEARCH_BACKOFF_KEY = 'motherland_yt_search_backoff_v1';
 
 const NEWS_TV_BROADCAST_PATTERN =
   /\b(news|tv|television|telecast|bulletin|headlines?|breaking|live tv|24\/7 news|24x7 news|somoy|jamuna|ekattor|independent tv|channel 24|channel i|atn|desh tv|dbc|gtv|nagorik|maasranga|boishakhi|rtv|ntv|etv|bbc|cnn|al jazeera|reuters|fox news|sky news|msnbc|cnbc|ndtv|aaj tak|abp|zee news|republic|india today|news18|times now|wion|24 ghanta|kolkata tv|ananda|banglavision|mohona|mytv|bijoy|satv|asian tv|deepto|dhaka post|prothom alo|jugantor|kaler kantho|press conference|parliament)\b|সংবাদ|খবর|নিউজ|টিভি|শিরোনাম|ব্রেকিং|লাইভ টিভি|সমাচার|समाचार|न्यूज़|लाइव टीवी|ताज़ा/i;
+
+const PASSIVE_OR_BOT_STREAM_PATTERN =
+  /\b(24\/7|24x7|24\s*hours|lo-fi|lofi|chill beats|study beats|relaxing music|sleep music|ambient|live cam|webcam|cctv|traffic cam|bird cam|aquarium|fireplace|rain sounds|white noise|radio|fm|nonstop|playlist|highlights|reruns?|rebroadcast|dashcam|weather cam|scanner)\b/i;
 
 function isNewsOrTvBroadcast(input: {
   categoryId?: string;
@@ -47,9 +50,10 @@ function isNewsOrTvBroadcast(input: {
   description?: string;
   channelTitle?: string;
 }): boolean {
-  if (String(input.categoryId || '') === '25') return true;
+  const cat = String(input.categoryId || '');
+  if (cat === '25' || cat === '10') return true;
   const combined = `${input.channelTitle || ''} ${input.title || ''} ${(input.description || '').slice(0, 220)}`;
-  return NEWS_TV_BROADCAST_PATTERN.test(combined);
+  return NEWS_TV_BROADCAST_PATTERN.test(combined) || PASSIVE_OR_BOT_STREAM_PATTERN.test(combined);
 }
 
 function isSearchInQuotaBackoff(): boolean {
@@ -757,7 +761,7 @@ export const directYouTubeService = {
           v.channel.title.toLowerCase().includes(lower) ||
           v.description.toLowerCase().includes(lower)
       );
-      const resultPool = pool.length > 0 ? pool : getFallbackLongPool('all');
+      const resultPool = pool;
       return {
         items: resultPool.slice(0, maxResults),
         nextPageToken: null,
@@ -1334,14 +1338,12 @@ export const directYouTubeService = {
     message?: string;
   }> {
     const creatorLiveTopics: Array<{ q: string; order: 'date' | 'relevance'; regionCode?: string }> = [
-      { q: 'live vlog street walk creator hang out -news -tv', order: 'date' },
-      { q: 'singing acoustic guitar live music session -news -tv', order: 'relevance' },
-      { q: 'bangla vlog creator live adda -news -tv', order: 'date', regionCode: 'BD' },
-      { q: 'gaming live stream mobile creator -news -tv', order: 'date' },
-      { q: 'cooking kitchen street food live vlog -news -tv', order: 'relevance' },
-      { q: 'hindi creator live vlog music hangout -news -tv', order: 'date', regionCode: 'IN' },
-      { q: 'travel cafe scenic walk live stream -news -tv', order: 'relevance' },
-      { q: 'art drawing singing studio live stream -news -tv', order: 'date' },
+      { q: 'live chat vlog -news -tv', order: 'date' },
+      { q: 'bangla live adda -news -tv', order: 'date', regionCode: 'BD' },
+      { q: 'hindi live chat -news -tv', order: 'date', regionCode: 'IN' },
+      { q: 'just chatting live -news -tv', order: 'date' },
+      { q: 'live q&a hangout -news -tv', order: 'relevance' },
+      { q: 'gaming live stream -news -tv', order: 'date' },
     ];
     const cleanQ = q.trim();
     const suppressedSet = getSuppressedVideoIdsSet();
@@ -1353,6 +1355,8 @@ export const directYouTubeService = {
         if (!v?.id) continue;
         if (v?.snippet?.liveBroadcastContent !== 'live') continue;
         if (v?.liveStreamingDetails?.actualEndTime) continue;
+        // Require active live chat so only interactive streamers talking & replying to viewers appear
+        if (!v?.liveStreamingDetails?.activeLiveChatId) continue;
         if (suppressedSet.has(normalizeSuppressId(v.id))) continue;
 
         if (
@@ -1374,19 +1378,23 @@ export const directYouTubeService = {
           ? Math.max(0, (Date.now() - new Date(startIso).getTime()) / (1000 * 60 * 60))
           : 12;
 
-        // Boost newly started, authentic everyday creator live streams over static 24/7 streams
+        // Skip multi-day automated 24/7 streams for default interactive feed
+        if (!cleanQ && ageHours > 36) continue;
+        if (!cleanQ && v?.liveStreamingDetails?.concurrentViewers !== undefined && concurrent < 1) continue;
+
+        // Boost active human creators talking & answering chat (even intimate 1–200 viewer rooms!)
         const freshnessBoost = Math.max(0, 24 - Math.min(24, ageHours)) * 4;
         const viewerSweetSpot =
-          concurrent >= 5 && concurrent <= 25000 ? 40 + Math.log10(concurrent + 1) * 18 : concurrent > 0 ? 15 : 5;
-        const creatorBias =
-          /vlog|live|adda|sing|guitar|acoustic|cook|food|walk|tour|game|gaming|chat|q&a|draw|music|travel/i.test(
-            `${mapped.title} ${mapped.channel.title}`
+          concurrent >= 1 && concurrent <= 5000 ? 45 + Math.log10(concurrent + 1) * 14 : concurrent > 0 ? 15 : 10;
+        const interactiveBias =
+          /vlog|live|adda|chat|q&a|talk|answering|fans|friends|comment|podcast|hangout|stream|গল্প|আড্ডা|লাইভ/i.test(
+            `${mapped.title} ${mapped.channel.title} ${(mapped.description || '').slice(0, 180)}`
           )
-            ? 25
+            ? 35
             : 0;
 
         scored.push({
-          score: freshnessBoost + viewerSweetSpot + creatorBias,
+          score: freshnessBoost + viewerSweetSpot + interactiveBias,
           video: {
             id: mapped.youtubeId,
             source: 'youtube',
@@ -1395,13 +1403,13 @@ export const directYouTubeService = {
             description: mapped.description,
             duration: 'LIVE',
             isLive: true,
-            liveViewers: concurrent > 0 ? concurrent : undefined,
+            liveViewers: concurrent > 0 ? concurrent : 1,
             thumbnailUrl: mapped.thumbnailUrl,
             videoUrl: `https://www.youtube.com/watch?v=${mapped.youtubeId}`,
             channel: mapped.channel,
             stats: mapped.stats,
             publishedAt: startIso,
-            tags: ['LIVE', 'Creator'],
+            tags: ['LIVE', 'Interactive'],
           },
         });
       }

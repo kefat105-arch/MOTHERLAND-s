@@ -44,7 +44,8 @@ export interface RealtimeEvent {
     | 'voice:left'
     | 'voice:error'
     | 'voice:invite'
-    | 'voice:webrtc_signal';
+    | 'voice:webrtc_signal'
+    | 'meta:messenger:message';
   [key: string]: any;
 }
 

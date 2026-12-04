@@ -248,20 +248,40 @@ export const StoriesBar: React.FC<StoriesBarProps> = ({
           )}
         </div>
 
-        {/* Real Users' Stories */}
-        {otherStories.map((story) => (
-          <button
-            key={story.id}
-            type="button"
-            onClick={() => {
-              const idx = viewerStories.findIndex((s) => s.id === story.id);
-              setSelectedStoryIndex(idx !== -1 ? idx : 0);
-              setProgress(0);
-            }}
-            className="flex-shrink-0 w-[94px] sm:w-[104px] h-[146px] sm:h-[160px] rounded-2xl overflow-hidden relative group focus:outline-none border border-[var(--border-subtle)] shadow-sm text-left bg-black"
-          >
-            {story.mediaType === 'video' ? (
-              story.mediaUrl ? (
+        {/* Active Stories (MOTHERLAND when posted + Instagram, TikTok, Facebook) */}
+        {otherStories.map((story) => {
+          const badge =
+            story.source === 'instagram'
+              ? { label: 'IG', cls: 'bg-gradient-to-tr from-pink-500 to-amber-500 text-white' }
+              : story.source === 'tiktok'
+              ? { label: 'TikTok', cls: 'bg-black/85 text-white border border-white/25' }
+              : story.source === 'facebook'
+              ? { label: 'FB', cls: 'bg-[#1877F2] text-white' }
+              : { label: 'ML', cls: 'bg-[var(--accent-primary)] text-white' };
+
+          return (
+            <button
+              key={story.id}
+              type="button"
+              onClick={() => {
+                const idx = viewerStories.findIndex((s) => s.id === story.id);
+                setSelectedStoryIndex(idx !== -1 ? idx : 0);
+                setProgress(0);
+              }}
+              className="flex-shrink-0 w-[94px] sm:w-[104px] h-[146px] sm:h-[160px] rounded-2xl overflow-hidden relative group focus:outline-none border border-[var(--border-subtle)] shadow-sm text-left bg-black"
+            >
+              {story.thumbnailUrl || story.mediaType !== 'video' ? (
+                story.thumbnailUrl || story.mediaUrl || story.userAvatar ? (
+                  <img
+                    src={story.thumbnailUrl || story.mediaUrl || story.userAvatar || undefined}
+                    alt={story.userDisplayName}
+                    loading="lazy"
+                    className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
+                  />
+                ) : (
+                  <div className="w-full h-full bg-gradient-to-br from-[var(--accent-primary-soft)] to-slate-900" />
+                )
+              ) : story.mediaUrl ? (
                 <video
                   src={story.mediaUrl}
                   muted
@@ -271,42 +291,38 @@ export const StoriesBar: React.FC<StoriesBarProps> = ({
                 />
               ) : (
                 <div className="w-full h-full bg-black" />
-              )
-            ) : story.mediaUrl || story.userAvatar ? (
-              <img
-                src={story.mediaUrl || story.userAvatar || undefined}
-                alt={story.userDisplayName}
-                loading="lazy"
-                className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
-              />
-            ) : (
-              <div className="w-full h-full bg-gradient-to-br from-[var(--accent-primary-soft)] to-slate-900" />
-            )}
-            <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-black/15 to-black/25" />
-            <div
-              className={`absolute top-2 left-2 w-8 h-8 rounded-full p-[2px] ${
-                story.isViewed
-                  ? 'bg-white/40'
-                  : 'bg-gradient-to-tr from-[var(--accent-primary)] to-orange-500'
-              }`}
-            >
-              {story.userAvatar ? (
-                <img
-                  src={story.userAvatar}
-                  alt={story.userDisplayName}
-                  className="w-full h-full rounded-full object-cover border border-black/40"
-                />
-              ) : (
-                <span className="w-full h-full rounded-full bg-[var(--accent-primary)] text-white text-[10px] font-bold flex items-center justify-center">
-                  {story.userDisplayName?.[0] || 'U'}
-                </span>
               )}
-            </div>
-            <span className="absolute bottom-2 left-2 right-2 text-[11px] font-bold text-white leading-tight line-clamp-2 drop-shadow">
-              {story.userDisplayName}
-            </span>
-          </button>
-        ))}
+              <div className="absolute inset-0 bg-gradient-to-t from-black/85 via-black/10 to-black/25" />
+              <div
+                className={`absolute top-2 left-2 w-8 h-8 rounded-full p-[2px] ${
+                  story.isViewed
+                    ? 'bg-white/40'
+                    : 'bg-gradient-to-tr from-[var(--accent-primary)] to-orange-500'
+                }`}
+              >
+                {story.userAvatar ? (
+                  <img
+                    src={story.userAvatar}
+                    alt={story.userDisplayName}
+                    className="w-full h-full rounded-full object-cover border border-black/40"
+                  />
+                ) : (
+                  <span className="w-full h-full rounded-full bg-[var(--accent-primary)] text-white text-[10px] font-bold flex items-center justify-center">
+                    {story.userDisplayName?.[0] || 'U'}
+                  </span>
+                )}
+              </div>
+              <span
+                className={`absolute top-2 right-2 px-1.5 py-0.5 rounded-md text-[9px] font-bold shadow ${badge.cls}`}
+              >
+                {badge.label}
+              </span>
+              <span className="absolute bottom-2 left-2 right-2 text-[11px] font-bold text-white leading-tight line-clamp-2 drop-shadow">
+                {story.userDisplayName}
+              </span>
+            </button>
+          );
+        })}
 
         {/* Clean Empty State Card when no stories from others yet */}
         {otherStories.length === 0 && (
@@ -377,7 +393,14 @@ export const StoriesBar: React.FC<StoriesBarProps> = ({
                 <div>
                   <span className="font-bold text-sm block leading-tight">{currentStory.userDisplayName}</span>
                   <span className="text-[10px] text-[#9CB0CA]">
-                    {new Date(currentStory.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                    {currentStory.source === 'instagram'
+                      ? 'Instagram Story'
+                      : currentStory.source === 'tiktok'
+                      ? 'TikTok Story'
+                      : currentStory.source === 'facebook'
+                      ? 'Facebook Story'
+                      : 'MOTHERLAND Story'}{' '}
+                    · {new Date(currentStory.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
                   </span>
                 </div>
               </div>

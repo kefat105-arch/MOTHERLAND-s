@@ -107,7 +107,66 @@ import { HomeLiveCarousel } from './components/HomeLiveCarousel';
 import { useFirebase } from './contexts/FirebaseContext';
 
 const LEGACY_FEED_CACHE_KEY = 'motherland_instant_cache_v1';
+const BOOT_SNAPSHOT_KEY = 'motherland_boot_snapshot_v2';
 const LAST_USER_HINT_KEY = 'motherland_last_user_hint';
+
+interface BootSnapshotData {
+  savedAt: number;
+  userId?: string | null;
+  posts?: Post[];
+  stories?: Story[];
+  shorts?: ShortVideo[];
+  longVideos?: LongVideo[];
+  liveStreams?: LongVideo[];
+  socialCreators?: Array<{
+    id: string;
+    displayName: string;
+    username: string;
+    avatar: string;
+    source: PlatformSource;
+    followersCount?: number;
+  }>;
+}
+
+function readBootSnapshot(): BootSnapshotData | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = localStorage.getItem(BOOT_SNAPSHOT_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as BootSnapshotData;
+    if (!parsed || typeof parsed !== 'object') return null;
+    // Expire boot snapshot cleanly after 48h
+    if (parsed.savedAt && Date.now() - Number(parsed.savedAt) > 48 * 60 * 60 * 1000) {
+      return null;
+    }
+    const cachedUser = api.getCachedUser();
+    if (parsed.userId && cachedUser?.id && parsed.userId !== cachedUser.id) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function writeBootSnapshot(snap: BootSnapshotData): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const compact: BootSnapshotData = {
+      savedAt: Date.now(),
+      userId: snap.userId || null,
+      posts: (snap.posts || []).slice(0, 12),
+      stories: (snap.stories || []).slice(0, 12),
+      shorts: (snap.shorts || []).slice(0, 14),
+      longVideos: (snap.longVideos || []).slice(0, 10),
+      liveStreams: (snap.liveStreams || []).slice(0, 10),
+      socialCreators: (snap.socialCreators || []).slice(0, 18),
+    };
+    localStorage.setItem(BOOT_SNAPSHOT_KEY, JSON.stringify(compact));
+  } catch {
+    // Ignore quota limits
+  }
+}
 
 function isEligibleShortVideo(short: ShortVideo): boolean {
   if (typeof short.durationSeconds === 'number') {
@@ -144,23 +203,39 @@ export default function App() {
 
   const toggleTheme = () => setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'));
 
-  // Core Data (user session restored optimistically from durable local profile, feeds fetched fresh)
+  const initialSnapRef = useRef<BootSnapshotData | null>(null);
+  if (initialSnapRef.current === null) {
+    initialSnapRef.current = readBootSnapshot() || { savedAt: 0 };
+  }
+  const bootSnap = initialSnapRef.current;
+
+  // Core Data (user session & Home feed restored instantaneously on Frame 0, feeds refreshed silently in background)
   const [currentUser, setCurrentUser] = useState<UserProfile | null>(() => api.getCachedUser());
   const [authToken, setAuthToken] = useState<string>(() => api.getToken() || '');
   const { isOnline, isOfflineModeActive } = useOfflineConnectivity();
   const offlineVault = useOfflineVaultState();
   const wasOfflineRef = useRef<boolean>(!isOnline);
-  const [posts, setPosts] = useState<Post[]>([]);
-  const [stories, setStories] = useState<Story[]>([]);
-  const [shorts, setShorts] = useState<ShortVideo[]>([]);
+  const [posts, setPosts] = useState<Post[]>(() =>
+    Array.isArray(bootSnap.posts) ? bootSnap.posts : []
+  );
+  const [stories, setStories] = useState<Story[]>(() =>
+    Array.isArray(bootSnap.stories) ? bootSnap.stories : []
+  );
+  const [shorts, setShorts] = useState<ShortVideo[]>(() =>
+    Array.isArray(bootSnap.shorts) ? bootSnap.shorts.filter(isEligibleShortVideo) : []
+  );
   const [shortsPage, setShortsPage] = useState(1);
   const [shortsNextPageToken, setShortsNextPageToken] = useState<string | null>(null);
   const [shortsHasMore, setShortsHasMore] = useState(true);
   const [shortsExhaustedNotice, setShortsExhaustedNotice] = useState('');
   const [isLoadingMoreShorts, setIsLoadingMoreShorts] = useState(false);
 
-  const [longVideos, setLongVideos] = useState<LongVideo[]>([]);
-  const [liveStreams, setLiveStreams] = useState<LongVideo[]>([]);
+  const [longVideos, setLongVideos] = useState<LongVideo[]>(() =>
+    Array.isArray(bootSnap.longVideos) ? bootSnap.longVideos : []
+  );
+  const [liveStreams, setLiveStreams] = useState<LongVideo[]>(() =>
+    Array.isArray(bootSnap.liveStreams) ? bootSnap.liveStreams : []
+  );
   const [isLoadingHomeLive, setIsLoadingHomeLive] = useState(false);
   const [notifications, setNotifications] = useState<NotificationItem[]>([]);
   const [unreadMessagesCount, setUnreadMessagesCount] = useState(0);
@@ -196,7 +271,9 @@ export default function App() {
 
   // Loading States (Never block initial render with a slow splash wall)
   const [isLoadingFeed, setIsLoadingFeed] = useState(false);
-  const [isFetchingInitialPosts, setIsFetchingInitialPosts] = useState(true);
+  const [isFetchingInitialPosts, setIsFetchingInitialPosts] = useState(
+    () => !(Array.isArray(bootSnap.posts) && bootSnap.posts.length > 0)
+  );
   const [isLoadingHomePosts, setIsLoadingHomePosts] = useState(false);
   const [isLoadingHomeShorts, setIsLoadingHomeShorts] = useState(false);
   const [isRefreshing, setIsRefreshing] = useState(false);
@@ -219,7 +296,7 @@ export default function App() {
       source: PlatformSource;
       followersCount?: number;
     }>
-  >([]);
+  >(() => (Array.isArray(bootSnap.socialCreators) ? bootSnap.socialCreators : []));
   const [followedSocialCreators, setFollowedSocialCreators] = useState<Record<string, boolean>>({});
   const [sentRequestIds, setSentRequestIds] = useState<Record<string, boolean>>({});
   const [expiredSessionHint, setExpiredSessionHint] = useState<{
@@ -403,7 +480,8 @@ export default function App() {
         evt.type === 'chat:read' ||
         evt.type === 'chat:message_update' ||
         evt.type === 'chat:message_delete' ||
-        evt.type === 'conv:update'
+        evt.type === 'conv:update' ||
+        evt.type === 'meta:messenger:message'
       ) {
         setMessagesRealtimeSignal((s) => s + 1);
         refreshUnreadMessages();
@@ -545,17 +623,52 @@ export default function App() {
     bootstrapApp();
     void resolveAndOpenDeepLink();
 
+    const keepWarmPing = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+      void fetch('/api/health', { cache: 'no-store' }).catch(() => {});
+    };
+    const keepWarmTimer = window.setInterval(keepWarmPing, 3 * 60 * 1000);
+    const onVisibilityWake = () => {
+      if (document.visibilityState === 'visible') {
+        keepWarmPing();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityWake);
+
     const onPopState = () => {
       void resolveAndOpenDeepLink();
     };
     window.addEventListener('popstate', onPopState);
-    return () => window.removeEventListener('popstate', onPopState);
+    return () => {
+      window.clearInterval(keepWarmTimer);
+      document.removeEventListener('visibilitychange', onVisibilityWake);
+      window.removeEventListener('popstate', onPopState);
+    };
   }, [resolveAndOpenDeepLink]);
 
   useEffect(() => {
     setWatchSuppressionUserId(currentUser?.id || null);
     setFeedIntelUserId(currentUser?.id || null);
   }, [currentUser?.id]);
+
+  // Persist lightweight Frame-0 SWR boot snapshot so reopening later starts instantaneously like Facebook
+  useEffect(() => {
+    if (posts.length === 0 && shorts.length === 0 && stories.length === 0) return;
+    const timer = window.setTimeout(() => {
+      writeBootSnapshot({
+        savedAt: Date.now(),
+        userId: currentUser?.id || null,
+        posts: feedFilterRef.current === 'all' ? posts : undefined,
+        stories,
+        shorts,
+        longVideos,
+        liveStreams,
+        socialCreators,
+      });
+    }, 450);
+    return () => window.clearTimeout(timer);
+  }, [currentUser?.id, posts, stories, shorts, longVideos, liveStreams, socialCreators]);
 
   // Pause all Home feed inline videos & muted Shorts previews whenever navigating away or opening full-screen/overlay modals
   useEffect(() => {
@@ -942,11 +1055,39 @@ export default function App() {
       if (postsRef.current.length === 0) {
         setHomeFeedError('');
       }
-      const userData = await api.getCurrentUser().catch(() => ({
-        user: api.getCachedUser(),
-        sessionExpired: false,
-        transientError: true,
-      }));
+      const hasOptimisticSession = Boolean(currentUserRef.current || api.getToken());
+      const [
+        userSettled,
+        ytRes,
+        adaptRes,
+        notifRes,
+        storiesRes,
+        shortsRes,
+        longRes,
+        liveRes,
+        convRes,
+        postsRes,
+      ] = await Promise.allSettled([
+        api.getCurrentUser().catch(() => ({
+          user: api.getCachedUser(),
+          sessionExpired: false,
+          transientError: true,
+        })),
+        api.getYouTubeStatus(),
+        api.getPlatformAdapters(),
+        hasOptimisticSession ? api.getNotifications() : Promise.resolve({ notifications: [] }),
+        api.getStories(postsController.signal),
+        api.getShorts(false, 1, 12, '', shortsController.signal),
+        api.getLongVideos(false, longController.signal),
+        api.getYouTubeLive('', ''),
+        hasOptimisticSession ? api.getConversations() : Promise.resolve({ totalUnread: 0 }),
+        api.getPosts(activeFilterAtStart, 'all', 1, 10, '', postsController.signal),
+      ]);
+
+      const userData =
+        userSettled.status === 'fulfilled'
+          ? userSettled.value
+          : { user: api.getCachedUser(), sessionExpired: false, transientError: true };
       let resolvedUser = userData.user || null;
 
       if (!resolvedUser && userData.transientError) {
@@ -996,28 +1137,6 @@ export default function App() {
           setIsAuthOpen(true);
         }
       }
-
-      const [
-        ytRes,
-        adaptRes,
-        notifRes,
-        storiesRes,
-        shortsRes,
-        longRes,
-        liveRes,
-        convRes,
-        postsRes,
-      ] = await Promise.allSettled([
-        api.getYouTubeStatus(),
-        api.getPlatformAdapters(),
-        resolvedUser || api.getToken() ? api.getNotifications() : Promise.resolve({ notifications: [] }),
-        api.getStories(postsController.signal),
-        api.getShorts(false, 1, 12, '', shortsController.signal),
-        api.getLongVideos(false, longController.signal),
-        api.getYouTubeLive('', ''),
-        resolvedUser || api.getToken() ? api.getConversations() : Promise.resolve({ totalUnread: 0 }),
-        api.getPosts(activeFilterAtStart, 'all', 1, 10, '', postsController.signal),
-      ]);
 
       const ytData = ytRes.status === 'fulfilled' ? ytRes.value : { configured: false };
       const adaptData = adaptRes.status === 'fulfilled' ? adaptRes.value : { adapters: [] };
@@ -1720,6 +1839,7 @@ export default function App() {
       }
       try {
         localStorage.removeItem(LAST_USER_HINT_KEY);
+        localStorage.removeItem(BOOT_SNAPSHOT_KEY);
       } catch {
         // ignore
       }
@@ -1744,6 +1864,7 @@ export default function App() {
     }
     try {
       localStorage.removeItem(LAST_USER_HINT_KEY);
+      localStorage.removeItem(BOOT_SNAPSHOT_KEY);
     } catch {
       // ignore
     }

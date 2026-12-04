@@ -344,15 +344,26 @@ export const PostCard: React.FC<PostCardProps> = ({
         } else if (!isFeedActiveRef.current) {
           setYtFrameReady(false);
           setYtEmbedSrc('');
+          // Release offscreen <video> decoder & HTTP range socket while keeping crisp poster image
+          const vidEl = inlineVideoRef.current;
+          if (vidEl && vidEl.getAttribute('src')) {
+            try {
+              vidEl.pause();
+              vidEl.removeAttribute('src');
+              vidEl.load();
+            } catch {
+              // ignore
+            }
+          }
         }
       },
-      { rootMargin: '1400px 0px' }
+      { rootMargin: '520px 0px' }
     );
     observer.observe(el);
     return () => observer.disconnect();
   }, [isVideoPost, isOnline, dubKey, post.id, post.source, post.externalId, post.mediaUrl, post.content, post.author.displayName]);
 
-  // Reset fallback Blob URL and clean up inline video activity tracking on unmount
+  // Reset fallback Blob URL and clean up inline video decoder & tracking on unmount
   useEffect(() => {
     setFallbackVideoUrl('');
     return () => {
@@ -362,6 +373,16 @@ export const PostCard: React.FC<PostCardProps> = ({
       }
       isFeedActiveRef.current = false;
       markInlineVideoInactive(post.id);
+      const vidEl = inlineVideoRef.current;
+      if (vidEl && vidEl.getAttribute('src')) {
+        try {
+          vidEl.pause();
+          vidEl.removeAttribute('src');
+          vidEl.load();
+        } catch {
+          // ignore
+        }
+      }
     };
   }, [post.id]);
 
@@ -1132,9 +1153,13 @@ export const PostCard: React.FC<PostCardProps> = ({
             >
             <video
               ref={inlineVideoRef}
-              src={fallbackVideoUrl || resolvedVideoUrl || post.mediaUrl}
+              src={
+                isFeedActive || isNearViewport
+                  ? fallbackVideoUrl || resolvedVideoUrl || post.mediaUrl
+                  : undefined
+              }
               poster={resolvedThumbUrl || post.thumbnailUrl || undefined}
-              preload="auto"
+              preload={isFeedActive ? 'auto' : 'metadata'}
               playsInline
               loop
               muted={isMuted || hardMuteOriginalVideo}

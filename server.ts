@@ -114,7 +114,10 @@ import {
   proxyHelperBdStream,
   streamResolvedSocialVideo,
   looksLikeUrl,
+  isSafeExternalMediaUrl,
+  searchSocialDiscoveryPool,
   fetchMixedSocialDiscoveryFeed,
+  expandMixedSocialDiscoveryPool,
   fetchSocialCreatorProfileAndVideos,
   findSocialPostById,
   type SocialDiscoveryCreator,
@@ -288,7 +291,16 @@ const registerRateLimiter = createRateLimiter({ windowMs: 60 * 1000, maxAttempts
 const otpRateLimiter = createRateLimiter({ windowMs: 60 * 1000, maxAttempts: 10, keyPrefix: 'otp' });
 const sensitiveAuthRateLimiter = createRateLimiter({ windowMs: 60 * 1000, maxAttempts: 15, keyPrefix: 'sensitive_auth' });
 
-app.use(express.json({ limit: '50mb' }));
+app.use(
+  express.json({
+    limit: '50mb',
+    verify: (req: any, _res, buf) => {
+      if (buf && buf.length > 0) {
+        req.rawBody = buf;
+      }
+    },
+  })
+);
 app.use(express.urlencoded({ extended: true, limit: '50mb' }));
 
 // ==========================================
@@ -1301,68 +1313,286 @@ function mapYouTubeVideoDetailsToItem(item: any) {
   };
 }
 
-async function searchYouTubeDynamic(query: string, pageNum = 1, pageSize = 15): Promise<{ videoIds: string[]; nextPageToken: string | null }> {
-  const directId = extractYouTubeVideoId(query);
+function parseShortHumanCount(raw?: string): number {
+  if (!raw) return 0;
+  const s = String(raw).toUpperCase().replace(/,/g, '');
+  const m = s.match(/([\d.]+)\s*([KMB])?/);
+  if (!m) return 0;
+  const n = parseFloat(m[1]);
+  if (!Number.isFinite(n)) return 0;
+  if (m[2] === 'B') return Math.round(n * 1_000_000_000);
+  if (m[2] === 'M') return Math.round(n * 1_000_000);
+  if (m[2] === 'K') return Math.round(n * 1_000);
+  return Math.round(n);
+}
+
+function parseDurationTextSeconds(durText?: string): number {
+  if (!durText) return 0;
+  const parts = String(durText)
+    .trim()
+    .split(':')
+    .map((p) => parseInt(p, 10));
+  if (parts.some((n) => !Number.isFinite(n))) return 0;
+  if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
+  if (parts.length === 2) return parts[0] * 60 + parts[1];
+  return parts[0] || 0;
+}
+
+const ytWebSearchCache = new Map<string, { items: any[]; expiresAt: number }>();
+
+async function searchYouTubeWebRich(
+  query: string,
+  pageNum = 1,
+  pageSize = 15,
+  videoDuration = ''
+): Promise<{ items: any[]; videoIds: string[]; nextPageToken: string | null }> {
+  const cleanQuery = String(query || '').trim();
+  if (!cleanQuery) return { items: [], videoIds: [], nextPageToken: null };
+
+  const directId = extractYouTubeVideoId(cleanQuery);
   if (directId) {
-    return { videoIds: [directId], nextPageToken: null };
+    return {
+      items: [
+        {
+          id: directId,
+          source: 'youtube',
+          youtubeId: directId,
+          title: `YouTube Video (${directId})`,
+          description: '',
+          duration: '0:00',
+          durationSeconds: 0,
+          thumbnailUrl: `https://i.ytimg.com/vi/${directId}/hqdefault.jpg`,
+          channel: { id: '', title: 'YouTube', avatar: '', url: '' },
+          stats: { views: 0, likes: 0, comments: 0 },
+        },
+      ],
+      videoIds: [directId],
+      nextPageToken: null,
+    };
   }
 
-  try {
-    const cleanQuery = query.trim();
-    const searchUrl = `https://www.youtube.com/results?search_query=${encodeURIComponent(cleanQuery)}`;
-    const response = await fetch(searchUrl, {
-      headers: {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-        'Accept-Language': 'en-US,en;q=0.9,bn;q=0.8',
-      },
-    });
+  const cacheKey = `${cleanQuery.toLowerCase()}__${videoDuration}`;
+  const cached = ytWebSearchCache.get(cacheKey);
+  let allItems: any[] = cached && cached.expiresAt > Date.now() ? cached.items : [];
 
-    if (response.ok) {
-      const html = await response.text();
-      const matched = Array.from(new Set(Array.from(html.matchAll(/\/watch\?v=([a-zA-Z0-9_-]{11})/g), m => m[1])));
-      if (matched.length > 0) {
-        const start = (pageNum - 1) * pageSize;
-        if (start < matched.length) {
-          const pageIds = matched.slice(start, start + pageSize);
-          const hasMore = start + pageIds.length < matched.length;
-          return {
-            videoIds: pageIds,
-            nextPageToken: hasMore ? `dyn_${pageNum + 1}` : null,
-          };
+  if (allItems.length === 0) {
+    try {
+      const spSuffix = videoDuration === 'short' ? '&sp=EgIYAQ%253D%253D' : videoDuration === 'long' ? '&sp=EgIYAg%253D%253D' : '';
+      const searchUrl = `https://www.youtube.com/results?search_query=${encodeURIComponent(cleanQuery)}${spSuffix}`;
+      const response = await fetch(searchUrl, {
+        headers: {
+          'User-Agent':
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+          'Accept-Language': 'en-US,en;q=0.9,bn;q=0.8',
+        },
+        signal: AbortSignal.timeout(9000),
+      });
+
+      if (response.ok) {
+        const html = await response.text();
+        const match = html.match(/var ytInitialData\s*=\s*(\{[\s\S]*?\});\s*<\/script>/);
+        const found: any[] = [];
+        const seenIds = new Set<string>();
+
+        if (match && match[1]) {
+          try {
+            const initialData = JSON.parse(match[1]);
+            const walk = (node: any) => {
+              if (!node || typeof node !== 'object') return;
+              if (Array.isArray(node)) {
+                for (const el of node) walk(el);
+                return;
+              }
+              if (node.videoRenderer && node.videoRenderer.videoId) {
+                const vr = node.videoRenderer;
+                const vId = String(vr.videoId);
+                if (!seenIds.has(vId)) {
+                  seenIds.add(vId);
+                  const title =
+                    vr.title?.runs?.map((r: any) => r.text).join('') ||
+                    vr.title?.simpleText ||
+                    'YouTube Video';
+                  const channelTitle =
+                    vr.ownerText?.runs?.[0]?.text ||
+                    vr.longBylineText?.runs?.[0]?.text ||
+                    'YouTube';
+                  const channelId =
+                    vr.ownerText?.runs?.[0]?.navigationEndpoint?.browseEndpoint?.browseId ||
+                    vr.longBylineText?.runs?.[0]?.navigationEndpoint?.browseEndpoint?.browseId ||
+                    '';
+                  const channelAvatar =
+                    vr.channelThumbnailSupportedRenderers?.channelThumbnailWithLinkRenderer?.thumbnail?.thumbnails?.[0]?.url ||
+                    '';
+                  const thumbs = vr.thumbnail?.thumbnails || [];
+                  const thumbUrl =
+                    thumbs[thumbs.length - 1]?.url ||
+                    `https://i.ytimg.com/vi/${vId}/hqdefault.jpg`;
+                  const duration =
+                    vr.lengthText?.simpleText ||
+                    vr.lengthText?.runs?.[0]?.text ||
+                    '0:00';
+                  const viewText =
+                    vr.viewCountText?.simpleText ||
+                    vr.viewCountText?.runs?.map((r: any) => r.text).join('') ||
+                    '0';
+                  const publishedText = vr.publishedTimeText?.simpleText || '';
+                  const descText =
+                    vr.detailedMetadataSnippets?.[0]?.snippetText?.runs
+                      ?.map((r: any) => r.text)
+                      .join('') || '';
+
+                  found.push({
+                    id: vId,
+                    source: 'youtube',
+                    youtubeId: vId,
+                    title: title.trim(),
+                    description: descText.trim(),
+                    publishedAt: publishedText || undefined,
+                    thumbnailUrl: thumbUrl,
+                    duration,
+                    durationSeconds: parseDurationTextSeconds(duration),
+                    channel: {
+                      id: channelId,
+                      title: channelTitle.trim(),
+                      avatar: channelAvatar,
+                      url: channelId ? `https://www.youtube.com/channel/${channelId}` : undefined,
+                      isVerified: Boolean(vr.ownerBadges?.length),
+                    },
+                    stats: {
+                      views: parseShortHumanCount(viewText),
+                      likes: 0,
+                      comments: 0,
+                    },
+                  });
+                }
+              }
+              if (node.shortsLockupViewModel && node.shortsLockupViewModel.onTap?.innertubeCommand?.reelWatchEndpoint?.videoId) {
+                const sl = node.shortsLockupViewModel;
+                const vId = String(sl.onTap.innertubeCommand.reelWatchEndpoint.videoId);
+                if (!seenIds.has(vId)) {
+                  seenIds.add(vId);
+                  const title =
+                    sl.overlayMetadata?.primaryText?.content ||
+                    sl.accessibilityText ||
+                    'YouTube Short';
+                  const thumbs = sl.thumbnail?.sources || [];
+                  const thumbUrl =
+                    thumbs[thumbs.length - 1]?.url ||
+                    `https://i.ytimg.com/vi/${vId}/hqdefault.jpg`;
+                  found.push({
+                    id: vId,
+                    source: 'youtube',
+                    youtubeId: vId,
+                    title: String(title).trim(),
+                    description: '',
+                    thumbnailUrl: thumbUrl,
+                    duration: '0:45',
+                    durationSeconds: 45,
+                    channel: { id: '', title: 'YouTube Shorts', avatar: '' },
+                    stats: {
+                      views: parseShortHumanCount(sl.overlayMetadata?.secondaryText?.content),
+                      likes: 0,
+                      comments: 0,
+                    },
+                  });
+                }
+              }
+              for (const key of Object.keys(node)) {
+                walk(node[key]);
+              }
+            };
+            walk(initialData);
+          } catch {
+            // Fall through to regex extraction below
+          }
+        }
+
+        if (found.length === 0) {
+          const matchedIds = Array.from(new Set(Array.from(html.matchAll(/\/watch\?v=([a-zA-Z0-9_-]{11})/g), (m) => m[1])));
+          for (const vId of matchedIds.slice(0, 30)) {
+            found.push({
+              id: vId,
+              source: 'youtube',
+              youtubeId: vId,
+              title: `${cleanQuery}`,
+              description: '',
+              thumbnailUrl: `https://i.ytimg.com/vi/${vId}/hqdefault.jpg`,
+              duration: '0:00',
+              durationSeconds: 0,
+              channel: { id: '', title: 'YouTube', avatar: '' },
+              stats: { views: 0, likes: 0, comments: 0 },
+            });
+          }
+        }
+
+        if (found.length > 0) {
+          allItems = found;
+          if (ytWebSearchCache.size > 150) {
+            const firstKey = ytWebSearchCache.keys().next().value;
+            if (firstKey) ytWebSearchCache.delete(firstKey);
+          }
+          ytWebSearchCache.set(cacheKey, { items: allItems, expiresAt: Date.now() + 5 * 60 * 1000 });
         }
       }
+    } catch (err) {
+      console.warn('YouTube web search notice:', err);
     }
-  } catch (err) {
-    console.warn('Dynamic YouTube search fetch notice:', err);
   }
 
-  const relevant = getRelevantVideoIds(query, pageNum, pageSize);
+  const start = Math.max(0, (pageNum - 1) * pageSize);
+  const sliced = allItems.slice(start, start + pageSize);
+  const hasMore = start + sliced.length < allItems.length;
   return {
-    videoIds: relevant.ids,
-    nextPageToken: relevant.nextPageToken,
+    items: sliced,
+    videoIds: sliced.map((it) => it.youtubeId).filter(Boolean),
+    nextPageToken: hasMore ? `dyn_${pageNum + 1}` : null,
   };
 }
 
-// YouTube Video & Channel Search (Part 6 & Part 7 + Continuous Multi-Query Cursor Chaining)
+async function searchYouTubeDynamic(query: string, pageNum = 1, pageSize = 15): Promise<{ videoIds: string[]; nextPageToken: string | null }> {
+  const rich = await searchYouTubeWebRich(query, pageNum, pageSize);
+  return {
+    videoIds: rich.videoIds,
+    nextPageToken: rich.nextPageToken,
+  };
+}
+
+// YouTube Video & Channel Search (Quota-Safe Exact Query Match + Continuous Pagination)
 app.get('/api/youtube/search', async (req: Request, res: Response) => {
-  const query = (req.query.q as string) || 'Bangladesh travel documentary';
+  const query = String(req.query.q || '').trim();
   const rawPageToken = (req.query.pageToken as string) || '';
   const maxResults = Math.min(25, Math.max(5, parseInt((req.query.maxResults as string) || '15', 10) || 15));
   const videoDuration = (req.query.videoDuration as string) || ''; // 'short', 'medium', 'long'
   const continuous = req.query.continuous === '1';
   const excludeIds = getExcludeSetFromReq(req);
 
+  if (!query) {
+    return res.json({ items: [], nextPageToken: null, prevPageToken: null });
+  }
+
   try {
     const directId = extractYouTubeVideoId(query);
     if (directId) {
-      const statsData = await fetchFromYouTubeApi('videos', {
-        part: 'snippet,contentDetails,statistics',
-        id: directId,
-      });
-
-      const directItems = await enrichVideoItemsWithChannelMeta((statsData.items || []).map(mapYouTubeVideoDetailsToItem));
+      try {
+        const statsData = await fetchFromYouTubeApi('videos', {
+          part: 'snippet,contentDetails,statistics',
+          id: directId,
+        });
+        const directItems = await enrichVideoItemsWithChannelMeta((statsData.items || []).map(mapYouTubeVideoDetailsToItem));
+        if (directItems.length > 0) {
+          return res.json({
+            items: directItems,
+            nextPageToken: null,
+            prevPageToken: null,
+            directMatch: true,
+          });
+        }
+      } catch {
+        // Fallback to web rich card for single video
+      }
+      const webSingle = await searchYouTubeWebRich(query, 1, 1);
       return res.json({
-        items: directItems,
+        items: webSingle.items,
         nextPageToken: null,
         prevPageToken: null,
         directMatch: true,
@@ -1371,19 +1601,7 @@ app.get('/api/youtube/search', async (req: Request, res: Response) => {
 
     const buildSearchChain = (baseQ: string): string[] => {
       const clean = baseQ.trim();
-      const related = CATEGORY_DISCOVERY_QUERIES[clean.toLowerCase()] || CATEGORY_DISCOVERY_QUERIES.all;
-      return Array.from(
-        new Set([
-          clean,
-          `${clean} 2026`,
-          `${clean} documentary`,
-          `${clean} Bangladesh`,
-          `${clean} latest`,
-          ...related,
-          ...CATEGORY_DISCOVERY_QUERIES.bangla,
-          ...CATEGORY_DISCOVERY_QUERIES.trending,
-        ])
-      );
+      return Array.from(new Set([clean, `${clean} full video`, `${clean} 2025`, `${clean} latest`]));
     };
 
     const queryChain = buildSearchChain(query);
@@ -1406,7 +1624,7 @@ app.get('/api/youtube/search', async (req: Request, res: Response) => {
     let prevPageToken: string | null = null;
     let quotaFallback = false;
     const seenSearchIds = new Set<string>();
-    const maxAttempts = continuous ? 3 : 1;
+    const maxAttempts = continuous ? 2 : 1;
     let attempts = 0;
 
     while (items.length < maxResults && attempts < maxAttempts) {
@@ -1496,24 +1714,39 @@ app.get('/api/youtube/search', async (req: Request, res: Response) => {
           nextPageToken = null;
           break;
         }
-      } catch (searchErr: any) {
+      } catch {
         quotaFallback = true;
         const pageMatch = (ytToken || '').match(/(?:page_|dyn_)(\d+)/);
         const pageNum = pageMatch ? parseInt(pageMatch[1], 10) : 1;
-        const dynamicResult = await searchYouTubeDynamic(activeQuery, pageNum, maxResults);
-        nextPageToken = dynamicResult.nextPageToken;
+        const webRich = await searchYouTubeWebRich(query, pageNum, maxResults, videoDuration);
+        nextPageToken = webRich.nextPageToken;
 
-        if (dynamicResult.videoIds.length > 0) {
-          const statsData = await fetchFromYouTubeApi('videos', {
-            part: 'snippet,contentDetails,statistics',
-            id: dynamicResult.videoIds.join(','),
-          });
-          for (const rawItem of statsData.items || []) {
-            if (!seenSearchIds.has(rawItem.id)) {
-              seenSearchIds.add(rawItem.id);
-              items.push(mapYouTubeVideoDetailsToItem(rawItem));
-            }
+        const webMap = new Map<string, any>();
+        for (const it of webRich.items) {
+          if (it?.youtubeId && !excludeIds.has(it.youtubeId)) {
+            webMap.set(it.youtubeId, it);
           }
+        }
+
+        const enrichedById = new Map<string, any>();
+        if (webRich.videoIds.length > 0) {
+          try {
+            const statsData = await fetchFromYouTubeApi('videos', {
+              part: 'snippet,contentDetails,statistics',
+              id: webRich.videoIds.join(','),
+            });
+            for (const rawItem of statsData.items || []) {
+              enrichedById.set(rawItem.id, mapYouTubeVideoDetailsToItem(rawItem));
+            }
+          } catch {
+            // Keep rich web parsed items directly when YouTube Data API key quota is depleted
+          }
+        }
+
+        for (const vId of webRich.videoIds) {
+          if (seenSearchIds.has(vId) || excludeIds.has(vId)) continue;
+          seenSearchIds.add(vId);
+          items.push(enrichedById.get(vId) || webMap.get(vId));
         }
         break;
       }
@@ -1534,26 +1767,177 @@ app.get('/api/youtube/search', async (req: Request, res: Response) => {
       nextPageToken,
       prevPageToken,
       quotaFallback,
-      message: quotaFallback
-        ? 'Search query quota limit notice: loaded available results via YouTube videos API.'
-        : undefined,
     });
   } catch (err: any) {
-    if (err.message === 'NO_API_KEY') {
-      return res.status(401).json({
-        error: 'NO_API_KEY',
-        message: 'YouTube Data API v3 key is not configured. Please supply your API key to search YouTube.',
-        items: [],
-      });
-    }
-    res.status(err.status || 500).json({
-      error: 'YOUTUBE_API_ERROR',
-      message: err.message,
-      reason: err.reason,
+    const fallbackRich = await searchYouTubeWebRich(query, 1, maxResults, videoDuration).catch(() => ({
       items: [],
+      nextPageToken: null,
+    }));
+    res.json({
+      items: fallbackRich.items,
+      nextPageToken: fallbackRich.nextPageToken,
+      prevPageToken: null,
+      quotaFallback: true,
     });
   }
 });
+
+// Unified Cross-Platform MOTHERLAND Search (Exact Query Match across YouTube, TikTok/IG/FB Pool, Native Videos/Shorts/Posts & Real Users)
+app.get('/api/search/all', ah(async (req: Request, res: Response) => {
+  const q = String(req.query.q || '').trim();
+  if (!q) {
+    return res.json({ videos: [], shorts: [], posts: [], people: [] });
+  }
+
+  const lower = q.toLowerCase();
+  const tokens = lower.split(/\s+/).filter((t) => t.length >= 2);
+  const scoreText = (haystack: string): number => {
+    const h = haystack.toLowerCase();
+    if (h.includes(lower)) return 100;
+    if (tokens.length === 0) return 0;
+    let hits = 0;
+    for (const t of tokens) {
+      if (h.includes(t)) hits++;
+    }
+    if (hits === tokens.length) return 70;
+    if (tokens.length > 1 && hits >= Math.ceil(tokens.length * 0.6)) return hits * 15;
+    return 0;
+  };
+
+  const currentUserId = (req as any).userId as string | undefined;
+  const reqUserId = currentUserId;
+  if (reqUserId) {
+    void db.recordRecommendationSignal(reqUserId, { signalType: 'search', searchQuery: q }).catch(() => {});
+  }
+
+  const [ytWeb, longVideos, shortVideos, allPosts, allUsers, onlineIds] = await Promise.all([
+    searchYouTubeWebRich(q, 1, 14).catch(() => ({ items: [], videoIds: [], nextPageToken: null })),
+    db.getLongVideos(),
+    db.getShortVideos(),
+    db.getAllPosts(),
+    db.getAllUsers(),
+    getOnlineUserIds().catch(() => new Set<string>()),
+  ]);
+
+  let ytVideos = ytWeb.items;
+  if (ytWeb.videoIds.length > 0) {
+    try {
+      const statsData = await fetchFromYouTubeApi('videos', {
+        part: 'snippet,contentDetails,statistics',
+        id: ytWeb.videoIds.join(','),
+      });
+      if (statsData?.items?.length) {
+        const enriched = await enrichVideoItemsWithChannelMeta(statsData.items.map(mapYouTubeVideoDetailsToItem));
+        ytVideos = enriched;
+      }
+    } catch {
+      // Keep ytWeb.items directly without failing
+    }
+  }
+
+  const matchedNativeLong = longVideos
+    .map((v) => ({
+      v,
+      score: scoreText(`${v.title} ${v.description || ''} ${v.channel?.title || ''}`),
+    }))
+    .filter((x) => x.score > 0)
+    .sort((a, b) => b.score - a.score)
+    .map((x) => x.v);
+
+  const matchedNativeShorts = shortVideos
+    .map((s) => ({
+      s,
+      score: scoreText(`${s.title} ${s.caption || ''} ${s.creator?.name || ''} ${(s.hashtags || []).join(' ')}`),
+    }))
+    .filter((x) => x.score > 0)
+    .sort((a, b) => b.score - a.score)
+    .map((x) => x.s);
+
+  const socialPoolMatches = searchSocialDiscoveryPool(q, 18);
+  const socialShortMatches: ShortVideo[] = [];
+  const socialVideoMatches: LongVideo[] = [];
+  for (const p of socialPoolMatches.posts) {
+    if (p.mediaType === 'video' && p.mediaUrl) {
+      if (p.mediaAspectRatio === '9:16') {
+        socialShortMatches.push({
+          id: p.id,
+          source: p.source,
+          videoUrl: p.mediaUrl,
+          thumbnailUrl: p.thumbnailUrl || '',
+          title: p.content,
+          caption: p.content,
+          durationSeconds: parseDurationTextSeconds(p.videoDuration) || 25,
+          aspectRatio: '9:16',
+          hashtags: p.hashtags || [],
+          creator: {
+            id: p.author.id,
+            name: p.author.displayName,
+            username: p.author.username,
+            avatar: p.author.avatar,
+            isVerified: p.author.isVerified,
+          },
+          stats: {
+            likes: p.stats?.likes || 0,
+            comments: p.stats?.comments || 0,
+            shares: p.stats?.shares || 0,
+            views: p.stats?.views || 0,
+          },
+          createdAt: p.createdAt,
+        });
+      } else {
+        socialVideoMatches.push({
+          id: p.id,
+          source: p.source,
+          videoUrl: p.mediaUrl,
+          thumbnailUrl: p.thumbnailUrl || '',
+          title: p.content,
+          description: p.content,
+          duration: p.videoDuration || '0:30',
+          channel: {
+            id: p.author.id,
+            title: p.author.displayName,
+            avatar: p.author.avatar,
+            isVerified: p.author.isVerified,
+          },
+          stats: {
+            views: p.stats?.views || 0,
+            likes: p.stats?.likes || 0,
+            comments: p.stats?.comments || 0,
+          },
+          publishedAt: p.createdAt,
+        });
+      }
+    }
+  }
+
+  const matchedPosts: Post[] = [];
+  for (const p of allPosts) {
+    if (!(await db.canViewerSeePost(currentUserId, p))) continue;
+    const sc = scoreText(`${p.content || ''} ${p.author?.displayName || ''} ${p.author?.username || ''}`);
+    if (sc > 0) {
+      matchedPosts.push(await db.hydratePostForUser(p, currentUserId));
+    }
+    if (matchedPosts.length >= 16) break;
+  }
+
+  const matchingUsers: UserAccount[] = [];
+  for (const u of allUsers) {
+    const sc = scoreText(`${u.displayName} ${u.username} ${u.bio || ''}`);
+    if (sc <= 0) continue;
+    if (currentUserId && (await db.isBlocked(currentUserId, u.id))) continue;
+    matchingUsers.push(u);
+  }
+  const people = await Promise.all(
+    matchingUsers.slice(0, 15).map((u) => db.toPublicProfile(u, currentUserId, onlineIds))
+  );
+
+  res.json({
+    videos: [...matchedNativeLong, ...socialVideoMatches, ...ytVideos],
+    shorts: [...matchedNativeShorts, ...socialShortMatches],
+    posts: [...matchedPosts, ...socialPoolMatches.posts].slice(0, 20),
+    people,
+  });
+}));
 
 // Progressive Non-Repeating YouTube & Shorts Feed (Seeded fresh rotation + personalized signals + >200 item pagination + 7-day watch suppression)
 app.get('/api/youtube/feed', async (req: Request, res: Response) => {
@@ -2484,8 +2868,14 @@ app.post('/api/youtube/videos/:videoId/comments', async (req: Request, res: Resp
 });
 
 // ==========================================
-// YOUTUBE LIVE STREAMS (Real Data API v3)
+// YOUTUBE LIVE STREAMS (Real Data API v3 + 4-min Quota Shield Cache)
 // ==========================================
+let ytLiveCreatorCache: { items: any[]; nextPageToken: string | null; cachedAt: number } = {
+  items: [],
+  nextPageToken: null,
+  cachedAt: 0,
+};
+
 app.get('/api/youtube/live', async (req: Request, res: Response) => {
   const apiKey = getActiveYouTubeKey();
   if (!apiKey) {
@@ -2501,19 +2891,30 @@ app.get('/api/youtube/live', async (req: Request, res: Response) => {
   const query = ((req.query.q as string) || '').trim();
   const creatorOnly = req.query.creatorOnly === '1' || req.query.creatorOnly === 'true' || !query;
 
+  if (!query && !pageToken && creatorOnly && ytLiveCreatorCache.items.length > 0) {
+    if (Date.now() - ytLiveCreatorCache.cachedAt < 4 * 60 * 1000) {
+      return res.json({
+        items: ytLiveCreatorCache.items,
+        nextPageToken: ytLiveCreatorCache.nextPageToken,
+        requiresApiKey: false,
+      });
+    }
+  }
+
   const creatorTopics = [
-    'live vlog street walk creator hang out -news -tv',
-    'singing acoustic guitar live music session -news -tv',
-    'bangla vlog creator live adda -news -tv',
-    'gaming live stream mobile creator -news -tv',
-    'cooking kitchen street food live vlog -news -tv',
-    'hindi creator live vlog music hangout -news -tv',
+    'live chat vlog -news -tv',
+    'bangla live adda -news -tv',
+    'hindi live chat -news -tv',
+    'just chatting live -news -tv',
+    'live q&a hangout -news -tv',
+    'gaming live stream -news -tv',
   ];
   const newsPattern =
-    /\b(news|tv|television|telecast|bulletin|headlines?|breaking|live tv|24\/7 news|24x7 news|somoy|jamuna|ekattor|independent tv|channel 24|channel i|atn|desh tv|dbc|gtv|nagorik|maasranga|boishakhi|rtv|ntv|etv|bbc|cnn|al jazeera|reuters|fox news|sky news|msnbc|cnbc|ndtv|aaj tak|abp|zee news|republic|india today|news18|times now|wion|24 ghanta|kolkata tv|ananda|banglavision|mohona|mytv|bijoy|satv|asian tv|deepto|dhaka post|prothom alo|jugantor|kaler kantho|press conference|parliament)\b|সংবাদ|খবর|নিউজ|টিভি|শিরোনাম|ব্রেকিং|লাইভ টিভি|সমাচার|समाचार|न्यूज़|लाइव टीवी|ताज़ा/i;
+    /\b(news|tv|television|telecast|bulletin|headlines?|breaking|live tv|24\/7|24x7|lo-fi|lofi|chill beats|study beats|relaxing music|sleep music|ambient|live cam|webcam|cctv|traffic cam|bird cam|aquarium|fireplace|rain sounds|white noise|radio|fm|nonstop|playlist|highlights|reruns?|rebroadcast|dashcam|weather cam|scanner|somoy|jamuna|ekattor|independent tv|channel 24|channel i|atn|desh tv|dbc|gtv|nagorik|maasranga|boishakhi|rtv|ntv|etv|bbc|cnn|al jazeera|reuters|fox news|sky news|msnbc|cnbc|ndtv|aaj tak|abp|zee news|republic|india today|news18|times now|wion|24 ghanta|kolkata tv|ananda|banglavision|mohona|mytv|bijoy|satv|asian tv|deepto|dhaka post|prothom alo|jugantor|kaler kantho|press conference|parliament)\b|সংবাদ|খবর|নিউজ|টিভি|শিরোনাম|ব্রেকিং|লাইভ টিভি|সমাচার|समाचार|न्यूज़|लाइव टीवी|ताज़ा/i;
 
   try {
-    const selectedTopic = creatorTopics[Math.floor(Date.now() / 60000) % creatorTopics.length];
+    const selectedIdx = Math.floor(Date.now() / 240000) % creatorTopics.length;
+    const selectedTopic = creatorTopics[selectedIdx];
     const searchParams: Record<string, string> = {
       part: 'snippet',
       type: 'video',
@@ -2530,10 +2931,16 @@ app.get('/api/youtube/live', async (req: Request, res: Response) => {
     }
 
     const searchData = await fetchFromYouTubeApi('search', searchParams);
+    const candidateList: any[] = Array.isArray(searchData.items) ? searchData.items : [];
 
-    const videoIds = (searchData.items || [])
-      .map((item: any) => item?.id?.videoId)
-      .filter(Boolean)
+    const videoIds = Array.from(
+      new Set(
+        candidateList
+          .map((item: any) => item?.id?.videoId)
+          .filter(Boolean)
+      )
+    )
+      .slice(0, 25)
       .join(',');
 
     if (!videoIds) {
@@ -2545,13 +2952,22 @@ app.get('/api/youtube/live', async (req: Request, res: Response) => {
       id: videoIds,
     });
 
-    // Strictly verify broadcast is genuinely active (exclude ended/offline + exclude news/TV when creatorOnly)
+    // Strictly verify broadcast is genuinely active human creator with live chat (exclude TV/news/music/24x7 loops)
     const activeStreams = (detailsData.items || []).filter((item: any) => {
       const broadcastState = item.snippet?.liveBroadcastContent;
       const hasEnded = Boolean(item.liveStreamingDetails?.actualEndTime);
       if (broadcastState !== 'live' || hasEnded) return false;
+      if (!item.liveStreamingDetails?.activeLiveChatId) return false;
       if (creatorOnly && !query) {
-        if (String(item.snippet?.categoryId || '') === '25') return false;
+        const catId = String(item.snippet?.categoryId || '');
+        if (catId === '25' || catId === '10') return false;
+        const startIso = item.liveStreamingDetails?.actualStartTime || item.snippet?.publishedAt;
+        if (startIso) {
+          const ageHours = (Date.now() - new Date(startIso).getTime()) / (1000 * 60 * 60);
+          if (ageHours > 36) return false;
+        }
+        const concurrent = Number(item.liveStreamingDetails?.concurrentViewers || 0);
+        if (item.liveStreamingDetails?.concurrentViewers !== undefined && concurrent < 1) return false;
         const text = `${item.snippet?.channelTitle || ''} ${item.snippet?.title || ''} ${(item.snippet?.description || '').slice(0, 200)}`;
         if (newsPattern.test(text)) return false;
       }
@@ -2560,12 +2976,13 @@ app.get('/api/youtube/live', async (req: Request, res: Response) => {
 
     const rawItems = activeStreams.map((item: any) => {
       const channelId = item.snippet?.channelId || '';
+      const concurrent = Number(item.liveStreamingDetails?.concurrentViewers || 0);
       return {
         id: `live_${item.id}`,
         source: 'youtube',
         youtubeId: item.id,
         isLive: true,
-        liveViewers: Number(item.liveStreamingDetails?.concurrentViewers || 0),
+        liveViewers: concurrent > 0 ? concurrent : 1,
         thumbnailUrl:
           item.snippet?.thumbnails?.maxres?.url ||
           item.snippet?.thumbnails?.high?.url ||
@@ -2591,12 +3008,26 @@ app.get('/api/youtube/live', async (req: Request, res: Response) => {
     });
 
     const items = await enrichVideoItemsWithChannelMeta(rawItems);
+    if (!query && !pageToken && creatorOnly && items.length > 0) {
+      ytLiveCreatorCache = {
+        items,
+        nextPageToken: searchData.nextPageToken || null,
+        cachedAt: Date.now(),
+      };
+    }
     res.json({
       items,
       nextPageToken: searchData.nextPageToken || null,
       requiresApiKey: false,
     });
   } catch (err: any) {
+    if (!query && !pageToken && creatorOnly && ytLiveCreatorCache.items.length > 0) {
+      return res.json({
+        items: ytLiveCreatorCache.items,
+        nextPageToken: ytLiveCreatorCache.nextPageToken,
+        requiresApiKey: false,
+      });
+    }
     res.json({
       items: [],
       nextPageToken: null,
@@ -7113,7 +7544,13 @@ app.get('/api/video/audio-stream/:youtubeId', ah(async (req: Request, res: Respo
   if (req.headers.range) {
     headers.Range = String(req.headers.range);
   }
-  const upstream = await fetch(streamUrl, { headers, signal: AbortSignal.timeout(10000) });
+  const upstreamAbort = new AbortController();
+  const onDisconnect = () => upstreamAbort.abort();
+  req.on('close', onDisconnect);
+  const upstream = await fetch(streamUrl, {
+    headers,
+    signal: AbortSignal.any([upstreamAbort.signal, AbortSignal.timeout(10000)]),
+  });
   if (!upstream.ok && upstream.status !== 206) {
     YT_AUDIO_URL_CACHE.delete(youtubeId);
     return res.status(502).json({ error: 'Upstream stream error' });
@@ -8981,11 +9418,11 @@ async function getUnifiedFeedYouTubePosts(
   };
 }
 
-// Mixed Social Discovery Feed (Real BD/IN/PK TikTok Reels, Instagram Photo Carousels, & Creators)
+// Mixed Social Discovery Feed (Real Multi-Region TikTok, Instagram Reels, Facebook Watch & Creators)
 app.get('/api/social/mixed', ah(async (req: Request, res: Response) => {
   const currentUserId = (req as any).userId as string | undefined;
   const page = Math.max(1, parseInt((req.query.page as string) || '1', 10) || 1);
-  const pageSize = Math.min(24, Math.max(2, parseInt((req.query.pageSize as string) || '10', 10) || 10));
+  const pageSize = Math.min(30, Math.max(3, parseInt((req.query.pageSize as string) || '12', 10) || 12));
   const suppressedIds = await getSuppressedSetFromReq(req);
   const excludeIds = getExcludeSetFromReq(req);
   const seed = getSeedFromReq(req);
@@ -8993,45 +9430,97 @@ app.get('/api/social/mixed', ah(async (req: Request, res: Response) => {
   const hiddenCreators = new Set<string>(profile?.hiddenCreators || []);
   const notInterestedIds = new Set<string>(profile?.notInterestedIds || []);
 
+  if (page >= 2) {
+    // Expand global discovery pool when user scrolls past page 1 so deep scroll never runs dry
+    if (page >= 3) {
+      await Promise.race([
+        expandMixedSocialDiscoveryPool().catch(() => undefined),
+        new Promise<void>((resolve) => setTimeout(resolve, 2500)),
+      ]);
+    } else {
+      void expandMixedSocialDiscoveryPool().catch(() => undefined);
+    }
+  }
+
   const [{ posts: rawSocialPosts, creators: socialCreators }, allUsers] = await Promise.all([
     fetchMixedSocialDiscoveryFeed(),
     db.getAllUsers().catch(() => []),
   ]);
 
-  const filteredPosts = rawSocialPosts.filter((p) => {
-    const ext = p.externalId || '';
-    if (suppressedIds.has(p.id) || (ext && suppressedIds.has(ext))) return false;
-    if (excludeIds.has(p.id) || (ext && excludeIds.has(ext))) return false;
-    if (notInterestedIds.has(p.id) || (ext && notInterestedIds.has(ext))) return false;
-    if (hiddenCreators.has(p.author.id)) return false;
-    return true;
-  });
+  const filterSocial = (list: Post[], useExclude: boolean) =>
+    list.filter((p) => {
+      const ext = p.externalId || '';
+      if (suppressedIds.has(p.id) || (ext && suppressedIds.has(ext))) return false;
+      if (useExclude && (excludeIds.has(p.id) || (ext && excludeIds.has(ext)))) return false;
+      if (notInterestedIds.has(p.id) || (ext && notInterestedIds.has(ext))) return false;
+      if (hiddenCreators.has(p.author.id)) return false;
+      return true;
+    });
+
+  const unseenPool = filterSocial(rawSocialPosts, true);
+  const fullPool = filterSocial(rawSocialPosts, false);
 
   const seedHash = Array.from(seed || 'ml').reduce((acc, ch) => (acc * 31 + ch.charCodeAt(0)) >>> 0, 7);
-  // Bucket into tiktok / instagram / facebook and re-interleave cleanly 1:1:1 so every page has equal platform representation
-  const tkList = filteredPosts.filter((p) => p.source === 'tiktok');
-  const igList = filteredPosts.filter((p) => p.source === 'instagram');
-  const fbList = filteredPosts.filter((p) => p.source === 'facebook');
   const rotateList = <T,>(arr: T[], step: number) =>
     arr.length > 1 ? arr.map((_, i) => arr[(i + (step % arr.length)) % arr.length]) : arr;
-  const rTk = rotateList(tkList, seedHash);
-  const rIg = rotateList(igList, seedHash);
-  const rFb = rotateList(fbList, seedHash);
-  const balancedPosts: Post[] = [];
-  const maxB = Math.max(rTk.length, rIg.length, rFb.length);
-  for (let i = 0; i < maxB; i++) {
-    if (i < rTk.length) balancedPosts.push(rTk[i]);
-    if (i < rIg.length) balancedPosts.push(rIg[i]);
-    if (i < rFb.length) balancedPosts.push(rFb[i]);
+
+  const unseenTk = rotateList(unseenPool.filter((p) => p.source === 'tiktok'), seedHash);
+  const unseenIg = rotateList(unseenPool.filter((p) => p.source === 'instagram'), seedHash);
+  const unseenFb = rotateList(unseenPool.filter((p) => p.source === 'facebook'), seedHash);
+
+  const allTk = rotateList(fullPool.filter((p) => p.source === 'tiktok'), seedHash);
+  const allIg = rotateList(fullPool.filter((p) => p.source === 'instagram'), seedHash);
+  const allFb = rotateList(fullPool.filter((p) => p.source === 'facebook'), seedHash);
+
+  // Pick perPlatform items cleanly per platform: unseen first, then modular wrap from fullPool so deep scroll never collapses to YouTube-only
+  const perPlatform = Math.max(1, Math.ceil(pageSize / 3));
+  const platformOffset = (page - 1) * perPlatform;
+
+  const takePlatformItems = (unseen: Post[], all: Post[]): Post[] => {
+    const picked: Post[] = [];
+    const seenIds = new Set<string>();
+    for (let i = 0; i < perPlatform && i < unseen.length; i++) {
+      const candidate = unseen[i];
+      if (candidate && !seenIds.has(candidate.id)) {
+        seenIds.add(candidate.id);
+        picked.push(candidate);
+      }
+    }
+    if (picked.length < perPlatform && all.length > 0) {
+      const start = platformOffset % all.length;
+      for (let step = 0; step < all.length && picked.length < perPlatform; step++) {
+        const candidate = all[(start + step) % all.length];
+        if (candidate && !seenIds.has(candidate.id)) {
+          seenIds.add(candidate.id);
+          picked.push(candidate);
+        }
+      }
+    }
+    return picked;
+  };
+
+  const pTk = takePlatformItems(unseenTk, allTk);
+  const pIg = takePlatformItems(unseenIg, allIg);
+  const pFb = takePlatformItems(unseenFb, allFb);
+
+  const slice: Post[] = [];
+  const seenPageIds = new Set<string>();
+  const pushUniquePage = (p: Post | undefined) => {
+    if (!p || seenPageIds.has(p.id)) return;
+    seenPageIds.add(p.id);
+    slice.push(p);
+  };
+
+  for (let i = 0; i < perPlatform && slice.length < pageSize; i++) {
+    if (i < pTk.length && slice.length < pageSize) pushUniquePage(pTk[i]);
+    if (i < pIg.length && slice.length < pageSize) pushUniquePage(pIg[i]);
+    if (i < pFb.length && slice.length < pageSize) pushUniquePage(pFb[i]);
   }
 
-  const start = (page - 1) * pageSize;
-  const slice = balancedPosts.slice(start, start + pageSize);
-  const hasMore = start + pageSize < balancedPosts.length;
+  const hasMore = allTk.length > 0 || allIg.length > 0 || allFb.length > 0;
 
   const creators: SocialDiscoveryCreator[] = [];
   const seenCreators = new Set<string>();
-  // Include real MOTHERLAND creators + balanced social creators (TikTok / Instagram / Facebook)
   const mlCreators: SocialDiscoveryCreator[] = [];
   for (const u of allUsers) {
     if (u.deactivated || u.id === currentUserId) continue;
@@ -9050,9 +9539,9 @@ app.get('/api/social/mixed', ah(async (req: Request, res: Response) => {
   const socialOnly = socialCreators.filter((c) => !seenCreators.has(c.id));
   let mi = 0;
   let sci = 0;
-  while (creators.length < 30 && (mi < mlCreators.length || sci < socialOnly.length)) {
+  while (creators.length < 36 && (mi < mlCreators.length || sci < socialOnly.length)) {
     if (mi < mlCreators.length) creators.push(mlCreators[mi++]);
-    for (let k = 0; k < 3 && sci < socialOnly.length && creators.length < 30; k++) {
+    for (let k = 0; k < 3 && sci < socialOnly.length && creators.length < 36; k++) {
       creators.push(socialOnly[sci++]);
     }
   }
@@ -9062,7 +9551,7 @@ app.get('/api/social/mixed', ah(async (req: Request, res: Response) => {
     creators,
     page,
     hasMore,
-    total: balancedPosts.length,
+    total: allTk.length + allIg.length + allFb.length,
   });
 }));
 
@@ -9781,10 +10270,14 @@ app.delete('/api/posts/:id', ah(async (req: Request, res: Response) => {
   res.json({ success: true, message: 'Post deleted successfully' });
 }));
 
-// Stories System (Strict 24-Hour UTC Expiration — privacy-aware & server-UTC enforced)
+// Stories System (Real MOTHERLAND User Stories when posted + Active Instagram, TikTok, Facebook Stories)
 app.get('/api/stories', ah(async (req: Request, res: Response) => {
   const currentUserId = (req as any).userId as string | undefined;
-  const rawStories = await db.getActiveStories();
+  const [rawStories, socialDiscovery] = await Promise.all([
+    db.getActiveStories(),
+    fetchMixedSocialDiscoveryFeed().catch(() => ({ posts: [] as Post[], creators: [] })),
+  ]);
+
   const activeStories: Story[] = [];
   for (const s of rawStories) {
     if (currentUserId && (await db.isBlocked(currentUserId, s.userId))) continue;
@@ -9800,6 +10293,51 @@ app.get('/api/stories', ah(async (req: Request, res: Response) => {
       isOwn: currentUserId === s.userId,
     });
   }
+
+  // Append active stories from Instagram, TikTok, and Facebook creators (interleaved evenly)
+  const socialPosts = socialDiscovery.posts || [];
+  const pickStoriesForPlatform = (src: 'instagram' | 'tiktok' | 'facebook', limit = 6): Story[] => {
+    const out: Story[] = [];
+    const seenAuthors = new Set<string>();
+    const nowMs = Date.now();
+    for (const p of socialPosts) {
+      if (p.source !== src || !p.mediaUrl) continue;
+      const authorKey = String(p.author?.username || p.author?.id || p.id).toLowerCase();
+      if (seenAuthors.has(authorKey)) continue;
+      seenAuthors.add(authorKey);
+      out.push({
+        id: `story_ext_${p.id}`,
+        userId: p.author?.id || `${src}_${p.id}`,
+        userDisplayName: p.author?.displayName || p.author?.username || 'Creator',
+        userUsername: p.author?.username || 'creator',
+        userAvatar: p.author?.avatar || p.thumbnailUrl || '',
+        isUserVerified: Boolean(p.author?.isVerified),
+        source: src,
+        mediaUrl: p.mediaUrl,
+        thumbnailUrl: p.thumbnailUrl || '',
+        mediaType: 'video',
+        caption: p.content || '',
+        createdAt: p.createdAt || new Date(nowMs).toISOString(),
+        expiresAt: new Date(nowMs + 24 * 60 * 60 * 1000).toISOString(),
+        viewersCount: Number(p.stats?.views || p.stats?.likes || 0),
+        isViewed: false,
+        isOwn: false,
+      });
+      if (out.length >= limit) break;
+    }
+    return out;
+  };
+
+  const igStories = pickStoriesForPlatform('instagram', 6);
+  const tkStories = pickStoriesForPlatform('tiktok', 6);
+  const fbStories = pickStoriesForPlatform('facebook', 6);
+  const maxS = Math.max(igStories.length, tkStories.length, fbStories.length);
+  for (let i = 0; i < maxS; i++) {
+    if (i < igStories.length) activeStories.push(igStories[i]);
+    if (i < tkStories.length) activeStories.push(tkStories[i]);
+    if (i < fbStories.length) activeStories.push(fbStories[i]);
+  }
+
   res.json({ stories: activeStories });
 }));
 
@@ -9841,6 +10379,9 @@ app.post('/api/stories', ah(async (req: Request, res: Response) => {
 }));
 
 app.post('/api/stories/:id/view', ah(async (req: Request, res: Response) => {
+  if (String(req.params.id || '').startsWith('story_ext_')) {
+    return res.json({ success: true });
+  }
   const user = requireAuth(req, res);
   if (!user) return;
   const storiesList = await db.getActiveStories();
@@ -10305,9 +10846,10 @@ app.get('/api/helper-bd/search', ah(async (req: Request, res: Response) => {
   if (!q) {
     return res.json({ mode: 'search', items: [] });
   }
-  const [nativeVideos, nativeShorts] = await Promise.all([
+  const [nativeVideos, nativeShorts, nativePosts] = await Promise.all([
     db.getLongVideos(),
     db.getShortVideos(),
+    db.getAllPosts(),
   ]);
 
   let youtubeItems: any[] = [];
@@ -10330,7 +10872,12 @@ app.get('/api/helper-bd/search', ah(async (req: Request, res: Response) => {
         youtubeItems = (statsData?.items || []).map(mapYouTubeVideoDetailsToItem);
       }
     } catch {
-      // Fallback to native & direct Archive MP4 results cleanly
+      const rich = await searchYouTubeWebRich(q, 1, 10).catch(() => ({ items: [] }));
+      youtubeItems = rich.items || [];
+    }
+    if (youtubeItems.length === 0) {
+      const rich = await searchYouTubeWebRich(q, 1, 10).catch(() => ({ items: [] }));
+      youtubeItems = rich.items || [];
     }
   }
 
@@ -10338,6 +10885,7 @@ app.get('/api/helper-bd/search', ah(async (req: Request, res: Response) => {
     query: q,
     nativeVideos,
     nativeShorts,
+    nativePosts,
     youtubeItems,
   });
   res.json(result);
@@ -10348,7 +10896,16 @@ app.post('/api/helper-bd/resolve', ah(async (req: Request, res: Response) => {
   if (!targetUrl) {
     return res.status(400).json({ error: 'MISSING_URL', message: 'Please provide a valid video URL.' });
   }
-  const resolved = await resolveSocialMediaVideo(targetUrl);
+  const [longVideos, shortVideos, posts] = await Promise.all([
+    db.getLongVideos(),
+    db.getShortVideos(),
+    db.getAllPosts(),
+  ]);
+  const resolved = await resolveSocialMediaVideo(targetUrl, {
+    longVideos,
+    shortVideos,
+    posts,
+  });
   if (!resolved) {
     return res.status(404).json({
       error: 'RESOLVE_FAILED',
@@ -10364,6 +10921,252 @@ app.get('/api/helper-bd/stream', ah(async (req: Request, res: Response) => {
 
 app.get('/api/helper-bd/resolve-stream', ah(async (req: Request, res: Response) => {
   await streamResolvedSocialVideo(req, res);
+}));
+
+app.get('/api/helper-bd/local-download', ah(async (req: Request, res: Response) => {
+  const rawPath = String(req.query.path || '').trim();
+  const requestedName = String(req.query.filename || 'motherland_video.mp4').replace(/["\r\n/\\]+/g, '_');
+  if (!rawPath) {
+    return res.status(400).json({ error: 'MISSING_PATH', message: 'Media path is required.' });
+  }
+
+  if (rawPath.startsWith('/uploads/')) {
+    const filename = path.basename(rawPath.split('?')[0]);
+    const localPath = resolveUploadedMediaPath(UPLOADS_DIR, filename);
+    if (!localPath || !fs.existsSync(localPath)) {
+      return res.status(404).json({ error: 'NOT_FOUND', message: 'Local video file was not found.' });
+    }
+    const stat = fs.statSync(localPath);
+    res.setHeader('Content-Type', inferMimeFromFilename(filename) || 'video/mp4');
+    res.setHeader('Content-Length', String(stat.size));
+    res.setHeader('Content-Disposition', `attachment; filename="${requestedName}"`);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    fs.createReadStream(localPath).pipe(res);
+    return;
+  }
+
+  if (rawPath.startsWith('/api/media/')) {
+    const keyPart = decodeURIComponent(rawPath.slice('/api/media/'.length).split('?')[0]);
+    const filename = path.basename(keyPart);
+    const viewer = getReqUser(req);
+    const asset = (await db.getMediaAsset(keyPart)) || (keyPart !== filename ? await db.getMediaAsset(filename) : undefined);
+    if (asset) {
+      const access = await db.canUserAccessMediaAsset(asset, viewer?.id, viewer?.role);
+      if (!access.allowed) {
+        return res.status(access.statusCode).json({ error: access.reason || 'Forbidden' });
+      }
+    }
+    const localPath = resolveUploadedMediaPath(UPLOADS_DIR, filename);
+    if (localPath && fs.existsSync(localPath)) {
+      const stat = fs.statSync(localPath);
+      res.setHeader('Content-Type', asset?.mimeType || inferMimeFromFilename(filename) || 'video/mp4');
+      res.setHeader('Content-Length', String(stat.size));
+      res.setHeader('Content-Disposition', `attachment; filename="${requestedName}"`);
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      fs.createReadStream(localPath).pipe(res);
+      return;
+    }
+    if (isS3Configured()) {
+      try {
+        const s3Res = await getObjectStreamFromS3({
+          key: asset?.storageKey || keyPart,
+          bucketOverride: asset?.bucket,
+        });
+        if (s3Res?.stream) {
+          res.setHeader('Content-Type', asset?.mimeType || s3Res.contentType || inferMimeFromFilename(filename) || 'video/mp4');
+          if (s3Res.contentLength !== undefined) res.setHeader('Content-Length', String(s3Res.contentLength));
+          res.setHeader('Content-Disposition', `attachment; filename="${requestedName}"`);
+          res.setHeader('X-Content-Type-Options', 'nosniff');
+          res.on('close', () => {
+            if (!res.writableEnded) s3Res.stream.destroy();
+          });
+          s3Res.stream.pipe(res);
+          return;
+        }
+      } catch {
+        // Fall through to not found / invalid path
+      }
+    }
+  }
+
+  return res.status(400).json({ error: 'INVALID_LOCAL_PATH', message: 'Only MOTHERLAND hosted media paths are allowed.' });
+}));
+
+app.get('/api/helper-bd/mux-download', ah(async (req: Request, res: Response) => {
+  const videoUrl = String(req.query.v || '').trim();
+  const audioUrl = String(req.query.a || '').trim();
+  const requestedName = String(req.query.filename || 'helper_bd_video.mp4').replace(/["\r\n/\\]+/g, '_');
+
+  if (!isSafeExternalMediaUrl(videoUrl) || !isSafeExternalMediaUrl(audioUrl)) {
+    return res.status(400).json({
+      error: 'INVALID_MUX_URLS',
+      message: 'Valid public http/https video and audio URLs are required for audio-muxed download.',
+    });
+  }
+
+  const MAX_MUX_BYTES = 140 * 1024 * 1024;
+  const uid = crypto.randomBytes(6).toString('hex');
+  const tmpDir = os.tmpdir();
+  const vTmp = path.join(tmpDir, `hbd_v_${uid}.bin`);
+  const aTmp = path.join(tmpDir, `hbd_a_${uid}.bin`);
+  const outTmp = path.join(tmpDir, `hbd_out_${uid}.mp4`);
+
+  const abortCtrl = new AbortController();
+  const onReqClose = () => abortCtrl.abort();
+  req.on('close', onReqClose);
+
+  const cleanupFiles = () => {
+    for (const f of [vTmp, aTmp, outTmp]) {
+      try {
+        if (fs.existsSync(f)) fs.unlinkSync(f);
+      } catch {
+        // ignore temp cleanup error
+      }
+    }
+  };
+
+  const fetchStreamToFile = async (targetUrl: string, destPath: string) => {
+    const hdrs: Record<string, string> = {
+      'User-Agent':
+        'Mozilla/5.0 (Linux; Android 13; SM-G991B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36',
+      Accept: '*/*',
+    };
+    if (targetUrl.includes('tiktok')) hdrs.Referer = 'https://www.tiktok.com/';
+    else if (targetUrl.includes('fbcdn') || targetUrl.includes('facebook')) hdrs.Referer = 'https://www.facebook.com/';
+    else if (targetUrl.includes('instagram') || targetUrl.includes('cdninstagram')) hdrs.Referer = 'https://www.instagram.com/';
+
+    const r = await fetch(targetUrl, {
+      headers: hdrs,
+      redirect: 'follow',
+      signal: AbortSignal.any([abortCtrl.signal, AbortSignal.timeout(45000)]),
+    });
+    if (!r.ok || !r.body) {
+      throw new Error(`Upstream media fetch failed (${r.status})`);
+    }
+    const ws = fs.createWriteStream(destPath);
+    let received = 0;
+    const reader = r.body.getReader();
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) {
+          received += value.byteLength;
+          if (received > MAX_MUX_BYTES) {
+            throw new Error('Media stream exceeds maximum size limit for server muxing.');
+          }
+          if (!ws.write(Buffer.from(value))) {
+            await new Promise<void>((resolve, reject) => {
+              ws.once('drain', resolve);
+              ws.once('error', reject);
+            });
+          }
+        }
+      }
+      await new Promise<void>((resolve, reject) => {
+        ws.end(resolve);
+        ws.once('error', reject);
+      });
+    } catch (err) {
+      ws.destroy();
+      throw err;
+    }
+  };
+
+  try {
+    await Promise.all([fetchStreamToFile(videoUrl, vTmp), fetchStreamToFile(audioUrl, aTmp)]);
+
+    try {
+      await execFileAsync(
+        'ffmpeg',
+        [
+          '-y',
+          '-loglevel',
+          'error',
+          '-i',
+          vTmp,
+          '-i',
+          aTmp,
+          '-map',
+          '0:v:0',
+          '-map',
+          '1:a:0',
+          '-c:v',
+          'copy',
+          '-c:a',
+          'aac',
+          '-b:a',
+          '192k',
+          '-shortest',
+          '-movflags',
+          '+faststart',
+          outTmp,
+        ],
+        { timeout: 90000 }
+      );
+    } catch {
+      await execFileAsync(
+        'ffmpeg',
+        [
+          '-y',
+          '-loglevel',
+          'error',
+          '-i',
+          vTmp,
+          '-i',
+          aTmp,
+          '-map',
+          '0:v:0',
+          '-map',
+          '1:a:0',
+          '-c:v',
+          'libx264',
+          '-preset',
+          'veryfast',
+          '-c:a',
+          'aac',
+          '-b:a',
+          '192k',
+          '-shortest',
+          '-movflags',
+          '+faststart',
+          outTmp,
+        ],
+        { timeout: 120000 }
+      );
+    }
+
+    if (!fs.existsSync(outTmp)) {
+      throw new Error('Muxed MP4 output was not generated.');
+    }
+
+    const stat = fs.statSync(outTmp);
+    res.setHeader('Content-Type', 'video/mp4');
+    res.setHeader('Content-Length', String(stat.size));
+    res.setHeader('Content-Disposition', `attachment; filename="${requestedName}"`);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+
+    await new Promise<void>((resolve) => {
+      const rs = fs.createReadStream(outTmp);
+      rs.on('end', resolve);
+      rs.on('error', () => resolve());
+      res.on('close', () => {
+        rs.destroy();
+        resolve();
+      });
+      rs.pipe(res);
+    });
+  } catch (err: any) {
+    if (!res.headersSent && !abortCtrl.signal.aborted) {
+      res.status(502).json({
+        error: 'MUX_DOWNLOAD_FAILED',
+        message: err?.message || 'Unable to merge audio and video stream right now.',
+      });
+    }
+  } finally {
+    req.off('close', onReqClose);
+    cleanupFiles();
+  }
 }));
 
 // MOTHERLAND-Native Video, Short & Post Deep-Link Resolver
@@ -13805,6 +14608,721 @@ async function syncOwnerCredentialsFromEnv(): Promise<void> {
   }
 }
 
+// ==========================================
+// OFFICIAL META FACEBOOK PAGE MESSENGER BRIDGE (OAUTH v21.0 + WEBHOOK)
+// ==========================================
+interface MetaMessengerStoredMessage {
+  id: string;
+  senderId: string;
+  senderName: string;
+  isFromPage: boolean;
+  text: string;
+  timestamp: string;
+}
+
+interface MetaMessengerStoredConversation {
+  id: string;
+  participantId: string;
+  participantName: string;
+  participantAvatar?: string;
+  updatedAt: string;
+  lastMessageText: string;
+  unreadCount: number;
+  messages: MetaMessengerStoredMessage[];
+}
+
+interface MetaFbLinkedProfile {
+  facebookInput: string;
+  username: string;
+  displayName: string;
+  avatar?: string;
+  profileUrl: string;
+  mMeUrl: string;
+  linkedAt: string;
+}
+
+interface MetaFbFriendEntry {
+  id: string;
+  name: string;
+  username: string;
+  avatar?: string;
+  profileUrl: string;
+  mMeUrl: string;
+  addedAt: string;
+}
+
+interface MetaMessengerUserConnection {
+  userId: string;
+  pageId?: string;
+  pageName?: string;
+  pageAvatar?: string;
+  pageAccessToken?: string;
+  connectedAt?: string;
+  conversations: Record<string, MetaMessengerStoredConversation>;
+  fbProfile?: MetaFbLinkedProfile;
+  fbFriends?: MetaFbFriendEntry[];
+}
+
+const META_STORE_FILE = path.join(resolvePersistencePaths().dataDir, 'meta_messenger_store.json');
+const metaOAuthStates = new Map<string, { userId: string; callbackUrl: string; createdAt: number }>();
+
+function readMetaMessengerStore(): Record<string, MetaMessengerUserConnection> {
+  try {
+    if (!fs.existsSync(META_STORE_FILE)) return {};
+    const parsed = JSON.parse(fs.readFileSync(META_STORE_FILE, 'utf-8'));
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeMetaMessengerStore(store: Record<string, MetaMessengerUserConnection>): void {
+  try {
+    ensureDirExists(path.dirname(META_STORE_FILE));
+    atomicWriteBufferSync(META_STORE_FILE, Buffer.from(JSON.stringify(store, null, 2), 'utf-8'));
+  } catch (err) {
+    console.warn('[META] Failed to persist messenger store:', err);
+  }
+}
+
+function parseFacebookHandleOrId(rawInput: string): {
+  username: string;
+  isNumericId: boolean;
+  profileUrl: string;
+  mMeUrl: string;
+} | null {
+  let clean = String(rawInput || '').trim();
+  if (!clean) return null;
+  clean = clean.replace(/^@/, '');
+  if (/^https?:\/\//i.test(clean)) {
+    try {
+      const u = new URL(clean);
+      const host = u.hostname.toLowerCase();
+      if (!host.endsWith('facebook.com') && !host.endsWith('fb.com') && !host.endsWith('m.me')) {
+        return null;
+      }
+      if (host.endsWith('m.me')) {
+        const seg = u.pathname.replace(/^\/+/, '').split('/')[0];
+        clean = seg || '';
+      } else if (u.pathname.includes('profile.php')) {
+        clean = u.searchParams.get('id') || '';
+      } else {
+        const seg = u.pathname.replace(/^\/+/, '').split('/')[0];
+        clean = seg || '';
+      }
+    } catch {
+      return null;
+    }
+  }
+  clean = clean.replace(/[^a-zA-Z0-9._-]/g, '').trim();
+  if (!clean) return null;
+  const isNumericId = /^\d{6,22}$/.test(clean);
+  const profileUrl = isNumericId
+    ? `https://www.facebook.com/profile.php?id=${encodeURIComponent(clean)}`
+    : `https://www.facebook.com/${encodeURIComponent(clean)}`;
+  const mMeUrl = `https://m.me/${encodeURIComponent(clean)}`;
+  return { username: clean, isNumericId, profileUrl, mMeUrl };
+}
+
+async function resolvePublicFacebookMeta(rawInput: string, fallbackName?: string): Promise<{
+  username: string;
+  displayName: string;
+  avatar: string;
+  profileUrl: string;
+  mMeUrl: string;
+} | null> {
+  const parsed = parseFacebookHandleOrId(rawInput);
+  if (!parsed) return null;
+  let displayName = String(fallbackName || '').trim() || parsed.username;
+  let avatar = '';
+  try {
+    const resp = await fetch(parsed.profileUrl, {
+      headers: {
+        'User-Agent': 'facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)',
+        'Accept-Language': 'en-US,en;q=0.9',
+      },
+      redirect: 'follow',
+      signal: AbortSignal.timeout(4000),
+    });
+    if (resp.ok) {
+      const html = await resp.text();
+      const titleRaw = html.match(/<title[^>]*>([^<]+)<\/title>/i)?.[1] || '';
+      const ogImage =
+        html.match(/property="og:image"\s+content="([^"]+)"/i)?.[1] ||
+        html.match(/content="([^"]+)"\s+property="og:image"/i)?.[1] ||
+        '';
+      const cleanTitle = titleRaw
+        .replace(/&amp;/g, '&')
+        .replace(/&quot;/g, '"')
+        .replace(/&#x27;|&#39;/g, "'")
+        .replace(/\s*\|\s*Facebook.*$/i, '')
+        .trim();
+      if (cleanTitle && !/^(error|log in|facebook|sign up)/i.test(cleanTitle)) {
+        displayName = cleanTitle;
+      }
+      if (ogImage && /^https?:\/\//i.test(ogImage)) {
+        avatar = ogImage.replace(/&amp;/g, '&');
+      }
+    }
+  } catch {
+    // fallback cleanly to parsed username
+  }
+  return {
+    username: parsed.username,
+    displayName,
+    avatar,
+    profileUrl: parsed.profileUrl,
+    mMeUrl: parsed.mMeUrl,
+  };
+}
+
+function getMetaMessengerOAuthConfig(req?: Request) {
+  const appId = (process.env.META_APP_ID || '').trim();
+  const appSecret = (process.env.META_APP_SECRET || '').trim();
+  const verifyToken = (process.env.META_WEBHOOK_VERIFY_TOKEN || '').trim();
+  const baseUrl = resolveAppBaseUrl(req);
+  const callbackUrl = `${baseUrl}/api/meta/messenger/callback`;
+  const webhookUrl = `${baseUrl}/api/meta/messenger/webhook`;
+  const missingEnvVars: string[] = [];
+  if (!appId) missingEnvVars.push('META_APP_ID');
+  if (!appSecret) missingEnvVars.push('META_APP_SECRET');
+  return {
+    appId,
+    appSecret,
+    verifyToken,
+    baseUrl,
+    callbackUrl,
+    webhookUrl,
+    oauthConfigured: Boolean(appId && appSecret),
+    webhookConfigured: Boolean(verifyToken),
+    missingEnvVars,
+  };
+}
+
+app.get('/api/meta/messenger/status', ah(async (req: Request, res: Response) => {
+  const cfg = getMetaMessengerOAuthConfig(req);
+  const user = getReqUser(req);
+  const store = readMetaMessengerStore();
+  const conn = user ? store[user.id] : undefined;
+
+  // Match MOTHERLAND friends/users who also linked a Facebook ID so they can chat 2-way inside MOTHERLAND!
+  const matchedMotherlandUsers: Array<{
+    userId: string;
+    displayName: string;
+    username: string;
+    avatar: string;
+    fbUsername: string;
+    fbDisplayName: string;
+    mMeUrl: string;
+  }> = [];
+
+  if (user) {
+    const allUsers = await db.getAllUsers().catch(() => []);
+    const byId = new Map(allUsers.map((u) => [u.id, u]));
+    for (const [uid, entry] of Object.entries(store)) {
+      if (uid === user.id || !entry?.fbProfile?.username) continue;
+      const u = byId.get(uid);
+      if (!u || u.deactivated) continue;
+      matchedMotherlandUsers.push({
+        userId: u.id,
+        displayName: u.displayName,
+        username: u.username,
+        avatar: u.avatar || entry.fbProfile.avatar || '',
+        fbUsername: entry.fbProfile.username,
+        fbDisplayName: entry.fbProfile.displayName,
+        mMeUrl: entry.fbProfile.mMeUrl,
+      });
+    }
+  }
+
+  res.json({
+    oauthConfigured: cfg.oauthConfigured,
+    webhookConfigured: cfg.webhookConfigured,
+    missingEnvVars: cfg.missingEnvVars,
+    appUrl: cfg.baseUrl,
+    callbackUrl: cfg.callbackUrl,
+    webhookUrl: cfg.webhookUrl,
+    connected: Boolean(conn && conn.pageAccessToken),
+    pageId: conn?.pageId || null,
+    pageName: conn?.pageName || null,
+    pageAvatar: conn?.pageAvatar || null,
+    fbProfile: conn?.fbProfile || null,
+    fbFriends: conn?.fbFriends || [],
+    matchedMotherlandUsers,
+  });
+}));
+
+app.post('/api/meta/messenger/fb-profile', ah(async (req: Request, res: Response) => {
+  const user = requireAuth(req, res);
+  if (!user) return;
+  const rawInput = String(req.body?.facebookUrlOrId || '').trim();
+  const resolved = await resolvePublicFacebookMeta(rawInput, req.body?.displayName);
+  if (!resolved) {
+    return res.status(400).json({
+      error: 'INVALID_FACEBOOK_ID',
+      message: 'Please enter a valid Facebook profile link, m.me link, or Facebook username.',
+    });
+  }
+  const store = readMetaMessengerStore();
+  const prev = store[user.id] || { userId: user.id, conversations: {} };
+  const fbProfile: MetaFbLinkedProfile = {
+    facebookInput: rawInput,
+    username: resolved.username,
+    displayName: resolved.displayName,
+    avatar: resolved.avatar,
+    profileUrl: resolved.profileUrl,
+    mMeUrl: resolved.mMeUrl,
+    linkedAt: new Date().toISOString(),
+  };
+  store[user.id] = {
+    ...prev,
+    userId: user.id,
+    fbProfile,
+  };
+  writeMetaMessengerStore(store);
+  res.json({ success: true, fbProfile });
+}));
+
+app.delete('/api/meta/messenger/fb-profile', (req: Request, res: Response) => {
+  const user = requireAuth(req, res);
+  if (!user) return;
+  const store = readMetaMessengerStore();
+  if (store[user.id]) {
+    delete store[user.id].fbProfile;
+    writeMetaMessengerStore(store);
+  }
+  res.json({ success: true });
+});
+
+app.post('/api/meta/messenger/fb-friends', ah(async (req: Request, res: Response) => {
+  const user = requireAuth(req, res);
+  if (!user) return;
+  const rawInput = String(req.body?.friendUrlOrId || '').trim();
+  const customName = String(req.body?.displayName || '').trim();
+  const resolved = await resolvePublicFacebookMeta(rawInput, customName);
+  if (!resolved) {
+    return res.status(400).json({
+      error: 'INVALID_FRIEND_ID',
+      message: 'Please enter a valid friend Facebook link, m.me link, or username.',
+    });
+  }
+  const store = readMetaMessengerStore();
+  const prev = store[user.id] || { userId: user.id, conversations: {} };
+  const friends = Array.isArray(prev.fbFriends) ? [...prev.fbFriends] : [];
+  const existingIdx = friends.findIndex((f) => f.username.toLowerCase() === resolved.username.toLowerCase());
+  const nextEntry: MetaFbFriendEntry = {
+    id: `fbf_${resolved.username.toLowerCase()}`,
+    name: customName || resolved.displayName,
+    username: resolved.username,
+    avatar: resolved.avatar,
+    profileUrl: resolved.profileUrl,
+    mMeUrl: resolved.mMeUrl,
+    addedAt: new Date().toISOString(),
+  };
+  if (existingIdx >= 0) friends[existingIdx] = nextEntry;
+  else friends.unshift(nextEntry);
+
+  store[user.id] = {
+    ...prev,
+    userId: user.id,
+    fbFriends: friends,
+  };
+  writeMetaMessengerStore(store);
+  res.json({ success: true, friend: nextEntry, fbFriends: friends });
+}));
+
+app.delete('/api/meta/messenger/fb-friends/:friendId', (req: Request, res: Response) => {
+  const user = requireAuth(req, res);
+  if (!user) return;
+  const friendId = String(req.params.friendId || '').trim();
+  const store = readMetaMessengerStore();
+  const prev = store[user.id];
+  if (prev?.fbFriends) {
+    prev.fbFriends = prev.fbFriends.filter((f) => f.id !== friendId);
+    writeMetaMessengerStore(store);
+  }
+  res.json({ success: true, fbFriends: prev?.fbFriends || [] });
+});
+
+app.get('/api/meta/messenger/oauth/url', (req: Request, res: Response) => {
+  const user = requireAuth(req, res);
+  if (!user) return;
+  const cfg = getMetaMessengerOAuthConfig(req);
+  if (!cfg.oauthConfigured) {
+    return res.status(400).json({
+      error: 'OAUTH_NOT_CONFIGURED',
+      message: 'Meta Messenger OAuth credentials are not configured on this server yet.',
+      missingEnvVars: cfg.missingEnvVars,
+      callbackUrl: cfg.callbackUrl,
+      webhookUrl: cfg.webhookUrl,
+    });
+  }
+  const state = crypto.randomBytes(16).toString('hex');
+  metaOAuthStates.set(state, { userId: user.id, callbackUrl: cfg.callbackUrl, createdAt: Date.now() });
+  const now = Date.now();
+  for (const [k, v] of metaOAuthStates.entries()) {
+    if (now - v.createdAt > 15 * 60 * 1000) metaOAuthStates.delete(k);
+  }
+  const oauthUrl = new URL('https://www.facebook.com/v21.0/dialog/oauth');
+  oauthUrl.searchParams.set('client_id', cfg.appId);
+  oauthUrl.searchParams.set('redirect_uri', cfg.callbackUrl);
+  oauthUrl.searchParams.set('state', state);
+  oauthUrl.searchParams.set('scope', 'pages_show_list,pages_messaging,pages_read_engagement');
+  oauthUrl.searchParams.set('response_type', 'code');
+  res.json({
+    authUrl: oauthUrl.toString(),
+    callbackUrl: cfg.callbackUrl,
+    webhookUrl: cfg.webhookUrl,
+  });
+});
+
+app.get(['/api/meta/messenger/callback', '/api/meta/messenger/callback/'], ah(async (req: Request, res: Response) => {
+  const code = String(req.query.code || '').trim();
+  const state = String(req.query.state || '').trim();
+  const oauthError = String(req.query.error_description || req.query.error || '').trim();
+
+  const renderPopupHtml = (ok: boolean, message: string, pageName = '') => `<!DOCTYPE html><html><head><meta charset="utf-8"><title>Facebook Messenger</title></head><body style="font-family:system-ui,sans-serif;background:#0d1117;color:#f1f5f9;display:flex;align-items:center;justify-content:center;height:100vh;margin:0"><div style="text-align:center;max-width:340px;padding:24px"><p style="font-weight:700">${message.replace(/</g, '&lt;')}</p><script>try{if(window.opener){window.opener.postMessage(${JSON.stringify({ type: ok ? 'META_MESSENGER_CONNECTED' : 'META_MESSENGER_ERROR', message, pageName })},'*');}setTimeout(function(){window.close();},600);}catch(e){}</script></div></body></html>`;
+
+  if (oauthError || !code || !state) {
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    return res.status(400).send(renderPopupHtml(false, oauthError || 'Authorization cancelled.'));
+  }
+
+  const pending = metaOAuthStates.get(state);
+  metaOAuthStates.delete(state);
+  if (!pending) {
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    return res.status(400).send(renderPopupHtml(false, 'Expired or invalid OAuth state.'));
+  }
+
+  const cfg = getMetaMessengerOAuthConfig(req);
+  if (!cfg.oauthConfigured) {
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    return res.status(400).send(renderPopupHtml(false, 'Meta app credentials missing on server.'));
+  }
+
+  const tokenUrl = new URL('https://graph.facebook.com/v21.0/oauth/access_token');
+  tokenUrl.searchParams.set('client_id', cfg.appId);
+  tokenUrl.searchParams.set('client_secret', cfg.appSecret);
+  tokenUrl.searchParams.set('redirect_uri', pending.callbackUrl);
+  tokenUrl.searchParams.set('code', code);
+
+  const tokenResp = await fetch(tokenUrl.toString(), { signal: AbortSignal.timeout(10000) });
+  const tokenJson: any = await tokenResp.json().catch(() => ({}));
+  if (!tokenResp.ok || !tokenJson?.access_token) {
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    return res.status(400).send(renderPopupHtml(false, tokenJson?.error?.message || 'Failed to exchange Facebook token.'));
+  }
+
+  const pagesResp = await fetch(
+    `https://graph.facebook.com/v21.0/me/accounts?fields=id,name,access_token,picture{url}&access_token=${encodeURIComponent(tokenJson.access_token)}`,
+    { signal: AbortSignal.timeout(10000) }
+  );
+  const pagesJson: any = await pagesResp.json().catch(() => ({}));
+  const firstPage = Array.isArray(pagesJson?.data) ? pagesJson.data[0] : null;
+  if (!firstPage?.id || !firstPage?.access_token) {
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    return res.status(400).send(renderPopupHtml(false, 'No managed Facebook Page with Messenger access found on this account.'));
+  }
+
+  // Subscribe Page to app webhook events automatically (best effort)
+  void fetch(
+    `https://graph.facebook.com/v21.0/${encodeURIComponent(firstPage.id)}/subscribed_apps?subscribed_fields=messages,messaging_postbacks&access_token=${encodeURIComponent(firstPage.access_token)}`,
+    { method: 'POST' }
+  ).catch(() => {});
+
+  const store = readMetaMessengerStore();
+  const prevEntry = store[pending.userId];
+  const prevConvs = prevEntry?.conversations || {};
+  store[pending.userId] = {
+    ...prevEntry,
+    userId: pending.userId,
+    pageId: String(firstPage.id),
+    pageName: String(firstPage.name || 'Facebook Page'),
+    pageAvatar: String(firstPage.picture?.data?.url || ''),
+    pageAccessToken: String(firstPage.access_token),
+    connectedAt: new Date().toISOString(),
+    conversations: prevConvs,
+  };
+  writeMetaMessengerStore(store);
+
+  res.setHeader('Content-Type', 'text/html; charset=utf-8');
+  return res.send(renderPopupHtml(true, `Connected Facebook Page: ${firstPage.name}`, String(firstPage.name || '')));
+}));
+
+app.post('/api/meta/messenger/disconnect', (req: Request, res: Response) => {
+  const user = requireAuth(req, res);
+  if (!user) return;
+  const store = readMetaMessengerStore();
+  if (store[user.id]) {
+    delete store[user.id].pageId;
+    delete store[user.id].pageName;
+    delete store[user.id].pageAvatar;
+    delete store[user.id].pageAccessToken;
+    delete store[user.id].connectedAt;
+    writeMetaMessengerStore(store);
+  }
+  res.json({ success: true, connected: false });
+});
+
+app.get('/api/meta/messenger/conversations', ah(async (req: Request, res: Response) => {
+  const user = requireAuth(req, res);
+  if (!user) return;
+  const store = readMetaMessengerStore();
+  const conn = store[user.id];
+  if (!conn?.pageAccessToken || !conn?.pageId) {
+    return res.status(404).json({ error: 'NOT_CONNECTED', conversations: [] });
+  }
+
+  try {
+    const graphResp = await fetch(
+      `https://graph.facebook.com/v21.0/${encodeURIComponent(conn.pageId)}/conversations?fields=id,updated_time,snippet,participants&limit=25&access_token=${encodeURIComponent(conn.pageAccessToken)}`,
+      { signal: AbortSignal.timeout(10000) }
+    );
+    const graphJson: any = await graphResp.json().catch(() => ({}));
+    if (graphResp.ok && Array.isArray(graphJson?.data)) {
+      for (const c of graphJson.data) {
+        const parts: any[] = Array.isArray(c?.participants?.data) ? c.participants.data : [];
+        const peer = parts.find((p) => String(p.id) !== conn.pageId) || parts[0];
+        if (!peer?.id) continue;
+        const convId = String(c.id || `psid_${peer.id}`);
+        const existing = conn.conversations[convId] || conn.conversations[`psid_${peer.id}`];
+        conn.conversations[convId] = {
+          id: convId,
+          participantId: String(peer.id),
+          participantName: String(peer.name || existing?.participantName || 'Facebook User'),
+          participantAvatar: existing?.participantAvatar || '',
+          updatedAt: String(c.updated_time || existing?.updatedAt || new Date().toISOString()),
+          lastMessageText: String(c.snippet || existing?.lastMessageText || ''),
+          unreadCount: existing?.unreadCount || 0,
+          messages: existing?.messages || [],
+        };
+      }
+      writeMetaMessengerStore(store);
+    }
+  } catch {
+    // Return stored synced threads gracefully
+  }
+
+  const list = Object.values(conn.conversations).sort(
+    (a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime()
+  );
+  res.json({ conversations: list, pageName: conn.pageName || 'Facebook Page', pageId: conn.pageId });
+}));
+
+app.get('/api/meta/messenger/conversations/:convId/messages', ah(async (req: Request, res: Response) => {
+  const user = requireAuth(req, res);
+  if (!user) return;
+  const convId = String(req.params.convId || '').trim();
+  const store = readMetaMessengerStore();
+  const conn = store[user.id];
+  if (!conn?.pageAccessToken || !conn?.pageId) {
+    return res.status(404).json({ error: 'NOT_CONNECTED', messages: [] });
+  }
+
+  const existing = conn.conversations[convId];
+  const merged = new Map<string, MetaMessengerStoredMessage>();
+  for (const m of existing?.messages || []) {
+    merged.set(m.id, m);
+  }
+
+  if (!convId.startsWith('psid_')) {
+    try {
+      const mResp = await fetch(
+        `https://graph.facebook.com/v21.0/${encodeURIComponent(convId)}/messages?fields=id,message,from,created_time&limit=35&access_token=${encodeURIComponent(conn.pageAccessToken)}`,
+        { signal: AbortSignal.timeout(10000) }
+      );
+      const mJson: any = await mResp.json().catch(() => ({}));
+      if (mResp.ok && Array.isArray(mJson?.data)) {
+        for (const item of mJson.data) {
+          const mid = String(item.id || '');
+          if (!mid) continue;
+          const fromId = String(item.from?.id || '');
+          merged.set(mid, {
+            id: mid,
+            senderId: fromId,
+            senderName: String(item.from?.name || 'User'),
+            isFromPage: fromId === conn.pageId,
+            text: String(item.message || ''),
+            timestamp: String(item.created_time || new Date().toISOString()),
+          });
+        }
+      }
+    } catch {
+      // Keep locally stored webhook messages
+    }
+  }
+
+  const sorted = Array.from(merged.values()).sort(
+    (a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime()
+  );
+  if (existing) {
+    existing.messages = sorted;
+    existing.unreadCount = 0;
+    writeMetaMessengerStore(store);
+  }
+  res.json({ messages: sorted });
+}));
+
+app.post('/api/meta/messenger/send', ah(async (req: Request, res: Response) => {
+  const user = requireAuth(req, res);
+  if (!user) return;
+  const recipientId = String(req.body?.recipientId || '').trim();
+  const convIdParam = String(req.body?.conversationId || '').trim();
+  const text = String(req.body?.text || '').trim();
+  if (!recipientId || !text) {
+    return res.status(400).json({ error: 'MISSING_FIELDS', message: 'recipientId and text are required.' });
+  }
+
+  const store = readMetaMessengerStore();
+  const conn = store[user.id];
+  if (!conn?.pageAccessToken || !conn?.pageId) {
+    return res.status(404).json({ error: 'NOT_CONNECTED', message: 'Connect a Facebook Page first.' });
+  }
+
+  const graphResp = await fetch(
+    `https://graph.facebook.com/v21.0/${encodeURIComponent(conn.pageId)}/messages?access_token=${encodeURIComponent(conn.pageAccessToken)}`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        messaging_type: 'RESPONSE',
+        recipient: { id: recipientId },
+        message: { text },
+      }),
+      signal: AbortSignal.timeout(10000),
+    }
+  );
+  const graphJson: any = await graphResp.json().catch(() => ({}));
+  if (!graphResp.ok) {
+    return res.status(graphResp.status || 502).json({
+      error: 'META_SEND_FAILED',
+      message: graphJson?.error?.message || 'Facebook Messenger API rejected this message.',
+    });
+  }
+
+  const nowIso = new Date().toISOString();
+  const sentMsg: MetaMessengerStoredMessage = {
+    id: String(graphJson?.message_id || `fbm_${Date.now()}`),
+    senderId: conn.pageId,
+    senderName: conn.pageName || 'Facebook Page',
+    isFromPage: true,
+    text,
+    timestamp: nowIso,
+  };
+  const convKey = convIdParam || Object.keys(conn.conversations).find((k) => conn.conversations[k].participantId === recipientId) || `psid_${recipientId}`;
+  if (!conn.conversations[convKey]) {
+    conn.conversations[convKey] = {
+      id: convKey,
+      participantId: recipientId,
+      participantName: 'Facebook Contact',
+      updatedAt: nowIso,
+      lastMessageText: text,
+      unreadCount: 0,
+      messages: [],
+    };
+  }
+  conn.conversations[convKey].messages.push(sentMsg);
+  conn.conversations[convKey].updatedAt = nowIso;
+  conn.conversations[convKey].lastMessageText = text;
+  writeMetaMessengerStore(store);
+
+  res.json({ success: true, message: sentMsg, conversationId: convKey });
+}));
+
+app.get('/api/meta/messenger/webhook', (req: Request, res: Response) => {
+  const mode = String(req.query['hub.mode'] || '');
+  const token = String(req.query['hub.verify_token'] || '');
+  const challenge = String(req.query['hub.challenge'] || '');
+  const expected = (process.env.META_WEBHOOK_VERIFY_TOKEN || '').trim();
+  if (mode === 'subscribe' && expected && token === expected) {
+    return res.status(200).send(challenge);
+  }
+  return res.status(403).send('Forbidden');
+});
+
+app.post('/api/meta/messenger/webhook', (req: Request, res: Response) => {
+  const appSecret = (process.env.META_APP_SECRET || '').trim();
+  const sigHeader = String(req.headers['x-hub-signature-256'] || '').trim();
+  const rawBody: Buffer | undefined = (req as any).rawBody;
+
+  if (!appSecret || !sigHeader || !rawBody) {
+    return res.status(401).json({ error: 'INVALID_WEBHOOK_SIGNATURE' });
+  }
+  const expectedSig = `sha256=${crypto.createHmac('sha256', appSecret).update(rawBody).digest('hex')}`;
+  const aBuf = Buffer.from(sigHeader, 'utf-8');
+  const bBuf = Buffer.from(expectedSig, 'utf-8');
+  if (aBuf.length !== bBuf.length || !crypto.timingSafeEqual(aBuf, bBuf)) {
+    return res.status(401).json({ error: 'SIGNATURE_MISMATCH' });
+  }
+
+  const body = req.body;
+  if (body?.object === 'page' && Array.isArray(body.entry)) {
+    const store = readMetaMessengerStore();
+    let changed = false;
+
+    for (const entry of body.entry) {
+      const pageId = String(entry?.id || '');
+      const messagingEvents: any[] = Array.isArray(entry?.messaging) ? entry.messaging : [];
+      if (!pageId || messagingEvents.length === 0) continue;
+
+      for (const conn of Object.values(store)) {
+        if (conn.pageId !== pageId) continue;
+        for (const ev of messagingEvents) {
+          const text = ev?.message?.text ? String(ev.message.text) : '';
+          const senderId = String(ev?.sender?.id || '');
+          const recipientId = String(ev?.recipient?.id || '');
+          if (!text || !senderId) continue;
+          const isFromPage = senderId === pageId || Boolean(ev?.message?.is_echo);
+          const peerPsid = isFromPage ? recipientId : senderId;
+          if (!peerPsid) continue;
+
+          const existingKey =
+            Object.keys(conn.conversations).find((k) => conn.conversations[k].participantId === peerPsid) ||
+            `psid_${peerPsid}`;
+          const tsIso = ev.timestamp ? new Date(Number(ev.timestamp)).toISOString() : new Date().toISOString();
+          const msgObj: MetaMessengerStoredMessage = {
+            id: String(ev?.message?.mid || `wh_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`),
+            senderId,
+            senderName: isFromPage ? (conn.pageName || 'Facebook Page') : (conn.conversations[existingKey]?.participantName || 'Facebook User'),
+            isFromPage,
+            text,
+            timestamp: tsIso,
+          };
+
+          if (!conn.conversations[existingKey]) {
+            conn.conversations[existingKey] = {
+              id: existingKey,
+              participantId: peerPsid,
+              participantName: `Facebook User (${peerPsid.slice(-4)})`,
+              updatedAt: tsIso,
+              lastMessageText: text,
+              unreadCount: isFromPage ? 0 : 1,
+              messages: [],
+            };
+          }
+          if (!conn.conversations[existingKey].messages.some((m) => m.id === msgObj.id)) {
+            conn.conversations[existingKey].messages.push(msgObj);
+            conn.conversations[existingKey].updatedAt = tsIso;
+            conn.conversations[existingKey].lastMessageText = text;
+            if (!isFromPage) conn.conversations[existingKey].unreadCount += 1;
+            changed = true;
+            sendWsToUser(conn.userId, 'meta:messenger:message', {
+              pageId,
+              conversationId: existingKey,
+              message: msgObj,
+            });
+          }
+        }
+      }
+    }
+
+    if (changed) writeMetaMessengerStore(store);
+  }
+
+  res.status(200).send('EVENT_RECEIVED');
+});
+
 async function startServer() {
   // Initialize active database backend (PostgreSQL + migrations OR persistent JSON adapter)
   await initDatabase();
@@ -14353,11 +15871,17 @@ async function startServer() {
   }, 15 * 60 * 1000);
   backupInterval.unref?.();
 
+  const warmPoolInterval = setInterval(() => {
+    void fetchMixedSocialDiscoveryFeed().catch(() => {});
+  }, 10 * 60 * 1000);
+  warmPoolInterval.unref?.();
+
   const handleGracefulShutdown = async (signal: string) => {
     console.log(`[MOTHERLAND] Received ${signal}. Flushing database & creating shutdown snapshot...`);
     try {
       clearInterval(storyExpiryInterval);
       clearInterval(backupInterval);
+      clearInterval(warmPoolInterval);
       await db.save();
       await closeDatabase();
     } catch (err) {

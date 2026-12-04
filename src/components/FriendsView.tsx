@@ -722,7 +722,7 @@ export const FriendsView: React.FC<FriendsViewProps> = ({
               placeholder="Search people by name or @username..."
               value={searchQuery}
               onChange={(e) => handleSearchUsers(e.target.value)}
-              className="w-full bg-transparent text-xs text-[var(--text-primary)] placeholder-[var(--text-muted)] focus:outline-none"
+              className="w-full bg-transparent text-base sm:text-xs text-[var(--text-primary)] placeholder-[var(--text-muted)] focus:outline-none"
             />
             {isSearching && <Loader2 className="w-4 h-4 animate-spin text-[var(--accent-primary)]" />}
             {searchQuery && (

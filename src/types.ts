@@ -200,6 +200,7 @@ export interface Story {
   isUserVerified?: boolean;
   source: PlatformSource;
   mediaUrl: string;
+  thumbnailUrl?: string;
   mediaType: 'image' | 'video';
   caption?: string;
   createdAt: string;
