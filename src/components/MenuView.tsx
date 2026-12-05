@@ -133,8 +133,17 @@ export const MenuView: React.FC<MenuViewProps> = ({
     if (item.kind === 'short' && onPlayOfflineShort) {
       const shortList = offlineVault.playableItems
         .filter((x) => x.kind === 'short')
-        .map((x) => x.payload as ShortVideo);
-      onPlayOfflineShort(item.payload as ShortVideo, shortList);
+        .map((x) => ({
+          ...(x.payload as ShortVideo),
+          source: 'motherland' as const,
+          youtubeId: undefined,
+        }));
+      const targetShort: ShortVideo = {
+        ...(item.payload as ShortVideo),
+        source: 'motherland',
+        youtubeId: undefined,
+      };
+      onPlayOfflineShort(targetShort, shortList);
       return;
     }
     if (!onPlayOfflineVideo) return;
@@ -142,8 +151,8 @@ export const MenuView: React.FC<MenuViewProps> = ({
       const p = item.payload as Post;
       const mapped: LongVideo = {
         id: p.id,
-        source: p.source === 'youtube' ? 'youtube' : 'motherland',
-        youtubeId: p.externalId,
+        source: 'motherland',
+        youtubeId: undefined,
         videoUrl: p.mediaUrl,
         thumbnailUrl: p.thumbnailUrl || '',
         title: p.content || `${p.author?.displayName || 'MOTHERLAND'} Video`,
@@ -165,7 +174,11 @@ export const MenuView: React.FC<MenuViewProps> = ({
       onPlayOfflineVideo(mapped);
       return;
     }
-    onPlayOfflineVideo(item.payload as LongVideo);
+    onPlayOfflineVideo({
+      ...(item.payload as LongVideo),
+      source: 'motherland',
+      youtubeId: undefined,
+    });
   };
 
   const loadOAuthStatus = async () => {
@@ -530,11 +543,10 @@ export const MenuView: React.FC<MenuViewProps> = ({
             type="button"
             data-testid="offline-clear-all-btn"
             onClick={() => void clearAllOfflineCache()}
-            disabled={offlineVault.isSyncing}
-            className="min-h-[36px] px-3 py-1.5 rounded-xl bg-[var(--danger-soft)] hover:opacity-90 border border-[var(--danger)]/30 text-[var(--danger)] text-xs font-bold flex items-center gap-1.5 shrink-0 disabled:opacity-40 cursor-pointer"
+            className="min-h-[36px] px-3 py-1.5 rounded-xl bg-[var(--danger-soft)] hover:opacity-90 border border-[var(--danger)]/30 text-[var(--danger)] text-xs font-bold flex items-center gap-1.5 shrink-0 cursor-pointer"
           >
             <Trash2 className="w-3.5 h-3.5" />
-            <span>Clear All</span>
+            <span>সব ক্লিয়ার</span>
           </button>
         </div>
 
@@ -572,7 +584,7 @@ export const MenuView: React.FC<MenuViewProps> = ({
           </p>
         )}
 
-        <div className="space-y-1.5">
+        <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
           {OFFLINE_TIER_OPTIONS.map((tier) => {
             const isSelected = offlineVault.targetPackCount === tier;
             const tierBn =
@@ -580,11 +592,13 @@ export const MenuView: React.FC<MenuViewProps> = ({
                 ? '৪০টি ভিডিও'
                 : tier === 80
                 ? '৮০টি ভিডিও'
-                : tier === 120
-                ? '১২০টি ভিডিও'
+                : tier === 180
+                ? '১৮০টি ভিডিও'
                 : tier === 240
                 ? '২৪০টি ভিডিও'
-                : '৪৮০টি ভিডিও';
+                : tier === 400
+                ? '৪০০টি ভিডিও'
+                : '৫০০টি ভিডিও';
             return (
               <button
                 key={tier}
@@ -592,34 +606,27 @@ export const MenuView: React.FC<MenuViewProps> = ({
                 data-testid={`offline-pack-${tier}`}
                 disabled={offlineVault.isSyncing || !isOnline}
                 onClick={() => void prepareOfflinePack(tier)}
-                className={`w-full min-h-[44px] px-3.5 py-2.5 rounded-xl border flex items-center justify-between text-left transition-all cursor-pointer disabled:opacity-55 ${
+                className={`min-h-[48px] px-3 py-2.5 rounded-xl border flex items-center justify-between gap-2 text-left transition-all cursor-pointer disabled:opacity-55 ${
                   isSelected
                     ? 'bg-[var(--accent-primary-soft)] border-[var(--accent-primary)] text-[var(--text-primary)]'
                     : 'bg-[var(--bg-surface-alt)] border-[var(--border-subtle)] text-[var(--text-primary)] hover:border-[var(--accent-primary-border)]'
                 }`}
               >
-                <div className="flex items-center gap-2.5">
+                <div className="flex items-center gap-2 min-w-0">
                   <Download
                     className={`w-4 h-4 shrink-0 ${
                       isSelected ? 'text-[var(--accent-primary)]' : 'text-[var(--text-secondary)]'
                     }`}
                   />
-                  <div>
-                    <p className="text-xs font-bold">{tierBn} ({tier} Videos Offline Pack)</p>
-                    <p className="text-[10px] text-[var(--text-secondary)]">
-                      হোম ফিড, শর্টস ও {tier}টি ভিডিও অফলাইনের জন্য সেভ করুন
+                  <div className="min-w-0">
+                    <p className="text-xs font-bold truncate">{tierBn}</p>
+                    <p className="text-[10px] text-[var(--text-secondary)] truncate">
+                      {isSelected ? 'প্রস্তুত ✓' : 'অফলাইন সেভ'}
                     </p>
                   </div>
                 </div>
-                {isSelected ? (
-                  <span className="inline-flex items-center gap-1 text-[11px] font-bold text-[var(--accent-primary)] shrink-0">
-                    <CheckCircle2 className="w-3.5 h-3.5" />
-                    <span>প্রস্তুত</span>
-                  </span>
-                ) : (
-                  <span className="text-[11px] font-semibold text-[var(--text-secondary)] shrink-0">
-                    সেভ করুন
-                  </span>
+                {isSelected && (
+                  <CheckCircle2 className="w-3.5 h-3.5 text-[var(--accent-primary)] shrink-0" />
                 )}
               </button>
             );
@@ -647,7 +654,7 @@ export const MenuView: React.FC<MenuViewProps> = ({
 
             {(showOfflineList || isOfflineModeActive) && (
               <div className="max-h-72 overflow-y-auto space-y-1.5 pr-0.5">
-                {offlineVault.playableItems.slice(0, 40).map((item) => (
+                {offlineVault.playableItems.slice(0, 60).map((item) => (
                   <button
                     key={`${item.kind}_${item.id}`}
                     type="button"
@@ -663,23 +670,13 @@ export const MenuView: React.FC<MenuViewProps> = ({
                         <div className="flex items-center gap-1.5 text-[10px] text-[var(--text-secondary)]">
                           <span className="truncate max-w-[120px]">{item.subtitle}</span>
                           <span>·</span>
-                          {item.hasFullVideoBlob ? (
-                            <span className="font-bold text-emerald-400">অফলাইনে প্লেযোগ্য ✓</span>
-                          ) : (
-                            <span className="text-amber-400">প্রিভিউ (নেট লাগবে)</span>
-                          )}
+                          <span className="font-bold text-emerald-400">অফলাইনে প্লেযোগ্য ✓</span>
                         </div>
                       </div>
                     </div>
-                    <span
-                      className={`px-2.5 py-1 rounded-lg text-[10px] font-bold flex items-center gap-1 shrink-0 ${
-                        item.hasFullVideoBlob
-                          ? 'bg-emerald-600 text-white'
-                          : 'bg-[var(--bg-surface)] text-[var(--text-secondary)] border border-[var(--border-subtle)]'
-                      }`}
-                    >
+                    <span className="px-2.5 py-1 rounded-lg text-[10px] font-bold flex items-center gap-1 shrink-0 bg-emerald-600 text-white">
                       <Play className="w-3 h-3 fill-current" />
-                      <span>{item.hasFullVideoBlob ? 'প্লে করুন' : 'প্রিভিউ'}</span>
+                      <span>প্লে করুন</span>
                     </span>
                   </button>
                 ))}

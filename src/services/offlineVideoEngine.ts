@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import type { LongVideo, Post, ShortVideo, Story } from '../types';
 import type { UnifiedVideo } from '../types/video';
 
-export const OFFLINE_TIER_OPTIONS = [40, 80, 120, 240, 480] as const;
+export const OFFLINE_TIER_OPTIONS = [40, 80, 180, 240, 400, 500] as const;
 export type OfflinePackTier = (typeof OFFLINE_TIER_OPTIONS)[number];
 
 const DB_NAME = 'motherland_offline_db_v1';
@@ -15,6 +15,7 @@ const STORE_BLOBS = 'offline_blobs';
 const MEDIA_CACHE_NAME = 'motherland-offline-media-v1';
 const VAULT_EVENT = 'motherland:offline-vault-updated';
 const CONNECTIVITY_EVENT = 'motherland:connectivity-changed';
+export const SERVER_AWAKE_EVENT = 'motherland:server-awake';
 const META_LS_KEY = 'motherland_offline_meta_ls_v1';
 
 export interface OfflineVaultMeta {
@@ -73,10 +74,14 @@ export interface OfflineVaultSnapshot {
 }
 
 let inMemorySyncing = false;
+let activeSyncGeneration = 0;
 let inMemoryProgress: { done: number; total: number } | null = null;
 let inMemoryStatus = '';
 let inferredNetworkDown = false;
 let motherlandServerDown = false;
+let silentWakeupRunning = false;
+let silentWakeupTimer: number | null = null;
+let silentWakeupAttempt = 0;
 const objectUrlCache = new Map<string, string>();
 const inFlightObjectUrlLookups = new Map<string, Promise<string>>();
 
@@ -109,17 +114,88 @@ export function isMotherlandServerAvailable(): boolean {
   return isAppOnline() && !motherlandServerDown;
 }
 
+export function startSilentServerWakeup(): void {
+  if (typeof window === 'undefined') return;
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+  if (silentWakeupRunning) return;
+
+  silentWakeupRunning = true;
+  silentWakeupAttempt = 0;
+
+  const scheduleNext = () => {
+    if (!silentWakeupRunning || !motherlandServerDown) {
+      silentWakeupRunning = false;
+      silentWakeupTimer = null;
+      return;
+    }
+    if (silentWakeupAttempt >= 32) {
+      // Stop after ~3 minutes of background wakeup tries; visibility/focus will resume if needed
+      silentWakeupRunning = false;
+      silentWakeupTimer = null;
+      return;
+    }
+    const delay =
+      silentWakeupAttempt < 4
+        ? 2500
+        : silentWakeupAttempt < 10
+        ? 4500
+        : 7500;
+    silentWakeupTimer = window.setTimeout(() => {
+      void probeServer();
+    }, delay);
+  };
+
+  const probeServer = async () => {
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      silentWakeupRunning = false;
+      silentWakeupTimer = null;
+      return;
+    }
+    silentWakeupAttempt += 1;
+    try {
+      const controller = new AbortController();
+      const timer = window.setTimeout(() => controller.abort(), 5500);
+      const res = await fetch('/api/health', {
+        cache: 'no-store',
+        signal: controller.signal,
+      });
+      window.clearTimeout(timer);
+      if (res.ok) {
+        markMotherlandServerOnline();
+        return;
+      }
+    } catch {
+      // Server is still cold-booting silently in background; retry invisibly
+    }
+    scheduleNext();
+  };
+
+  // Start immediate background health ping without blocking caller
+  void probeServer();
+}
+
 export function markMotherlandServerOffline() {
   motherlandServerDown = true;
+  startSilentServerWakeup();
 }
 
 export function markMotherlandServerOnline() {
+  const wasDown = motherlandServerDown;
   motherlandServerDown = false;
+  silentWakeupRunning = false;
+  silentWakeupAttempt = 0;
+  if (silentWakeupTimer !== null && typeof window !== 'undefined') {
+    window.clearTimeout(silentWakeupTimer);
+    silentWakeupTimer = null;
+  }
   if (inferredNetworkDown) {
     inferredNetworkDown = false;
     if (typeof window !== 'undefined') {
       window.dispatchEvent(new CustomEvent(CONNECTIVITY_EVENT));
     }
+  }
+  if (wasDown && typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent(SERVER_AWAKE_EVENT));
   }
 }
 
@@ -127,7 +203,7 @@ export function markConnectivityOffline() {
   // Only mark global internet offline when browser itself reports offline.
   // MOTHERLAND backend failures alone must never disable direct YouTube feeds/players.
   if (typeof navigator !== 'undefined' && navigator.onLine !== false) {
-    motherlandServerDown = true;
+    markMotherlandServerOffline();
     return;
   }
   if (!inferredNetworkDown) {
@@ -139,12 +215,16 @@ export function markConnectivityOffline() {
 }
 
 export function markConnectivityOnline() {
+  const wasDown = motherlandServerDown;
   motherlandServerDown = false;
   if (inferredNetworkDown) {
     inferredNetworkDown = false;
     if (typeof window !== 'undefined') {
       window.dispatchEvent(new CustomEvent(CONNECTIVITY_EVENT));
     }
+  }
+  if (wasDown && typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent(SERVER_AWAKE_EVENT));
   }
 }
 
@@ -372,10 +452,14 @@ async function cacheSingleAsset(rawUrl: string): Promise<{ ok: boolean; bytes: n
   }
 
   const sameOrigin = isSameOriginVideoFile(rawUrl);
+  const controller = new AbortController();
+  const timeoutMs = sameOrigin ? 24000 : 10000;
+  const timer = typeof window !== 'undefined' ? window.setTimeout(() => controller.abort(), timeoutMs) : null;
   try {
     const res = await fetch(rawUrl, {
       mode: sameOrigin ? 'same-origin' : 'cors',
       credentials: sameOrigin ? 'include' : 'omit',
+      signal: controller.signal,
     });
     if (!res || !res.ok) {
       throw new Error('non-ok');
@@ -444,6 +528,10 @@ async function cacheSingleAsset(rawUrl: string): Promise<{ ok: boolean; bytes: n
       } catch {
         // ignore
       }
+    }
+  } finally {
+    if (timer !== null && typeof window !== 'undefined') {
+      window.clearTimeout(timer);
     }
   }
   return { ok: false, bytes: 0 };
@@ -622,8 +710,19 @@ export async function getOfflineVaultSnapshot(): Promise<OfflineVaultSnapshot> {
     if (r.payload) {
       const safePayload =
         r.kind === 'post'
-          ? { ...r.payload, source: 'motherland', mediaType: 'video', mediaUrl: r.videoUrl }
-          : { ...r.payload, source: 'motherland', videoUrl: r.videoUrl };
+          ? {
+              ...r.payload,
+              source: 'motherland',
+              externalId: undefined,
+              mediaType: 'video',
+              mediaUrl: r.videoUrl,
+            }
+          : {
+              ...r.payload,
+              source: 'motherland',
+              youtubeId: undefined,
+              videoUrl: r.videoUrl,
+            };
       playableItems.push({
         id: r.id,
         kind: r.kind,
@@ -911,6 +1010,7 @@ export async function removeOfflineVideo(videoId: string): Promise<void> {
 }
 
 export async function clearAllOfflineCache(): Promise<void> {
+  activeSyncGeneration += 1;
   inMemorySyncing = false;
   inMemoryProgress = null;
   inMemoryStatus = 'অফলাইন ক্যাশ ক্লিয়ার করা হয়েছে — এখন নতুন প্যাক বেছে নিতে পারবেন';
@@ -934,10 +1034,24 @@ export async function clearAllOfflineCache(): Promise<void> {
   notifyVaultUpdated();
 }
 
+async function hasSufficientStorageHeadroom(minFreeBytes = 45 * 1024 * 1024): Promise<boolean> {
+  try {
+    if (typeof navigator !== 'undefined' && navigator.storage?.estimate) {
+      const est = await navigator.storage.estimate();
+      if (typeof est.quota === 'number' && typeof est.usage === 'number' && est.quota > 0) {
+        return est.quota - est.usage >= minFreeBytes;
+      }
+    }
+  } catch {
+    // assume ok if estimate unsupported
+  }
+  return true;
+}
+
 /**
- * Prepares & downloads REAL playable MP4 binary Blobs up to `targetCount` (40 / 80 / 120 / 240 / 480).
- * Every item stored in the Offline Vault from this pack is verified with a real video Blob in IndexedDB
- * so turning off mobile data / Wi-Fi plays every single downloaded video cleanly offline!
+ * Prepares & downloads REAL playable MP4 binary Blobs progressively up to `targetCount` (40 / 80 / 180 / 240 / 400 / 500).
+ * Fetches initial playable catalog slice fast (~2s) so downloads begin immediately, saves each Blob to IndexedDB
+ * right away, and stops safely if cancelled by Clear All or low device storage headroom.
  */
 export async function prepareOfflinePack(targetCount: OfflinePackTier): Promise<number> {
   if (inMemorySyncing) {
@@ -949,24 +1063,64 @@ export async function prepareOfflinePack(targetCount: OfflinePackTier): Promise<
     return 0;
   }
 
+  const myGeneration = ++activeSyncGeneration;
   inMemorySyncing = true;
   inMemoryProgress = { done: 0, total: targetCount };
-  inMemoryStatus = `${targetCount}টি আসল ভিডিও প্যাক খোঁজা হচ্ছে...`;
+  inMemoryStatus = `${targetCount}টি অফলাইন ভিডিও প্রস্তুত হচ্ছে...`;
   writeFastMeta({ ...readFastMeta(), targetPackCount: targetCount });
   notifyVaultUpdated();
 
   const existingRecords = await idbGetAll<OfflineStoredVideoRecord>(STORE_VIDEOS);
   const byId = new Map<string, OfflineStoredVideoRecord>();
   for (const r of existingRecords) {
-    if (r.manualDownload && r.hasFullVideoBlob) byId.set(r.id, r);
+    if (r.hasFullVideoBlob && r.videoUrl) {
+      byId.set(r.id, r);
+    }
   }
 
   const collectedPosts: Post[] = [];
   const candidateRecords: OfflineStoredVideoRecord[] = [];
+  const seenCandidateIds = new Set<string>(Array.from(byId.keys()));
   const thumbUrls: Array<string | undefined> = [];
 
+  const appendCatalogEntries = (entries: any[]) => {
+    for (const entry of entries) {
+      if (!entry?.id || !entry?.videoUrl || seenCandidateIds.has(entry.id)) continue;
+      seenCandidateIds.add(entry.id);
+      const rawPayload = entry.payload || {};
+      const cleanPayload = {
+        ...rawPayload,
+        source: 'motherland',
+        youtubeId: undefined,
+        videoUrl: entry.videoUrl,
+      };
+      const rec: OfflineStoredVideoRecord = {
+        id: entry.id,
+        kind: entry.kind === 'short' ? 'short' : 'long',
+        manualDownload: false,
+        cachedAt: Date.now(),
+        title: entry.title || 'Offline Video',
+        thumbnailUrl: entry.thumbnailUrl,
+        videoUrl: entry.videoUrl,
+        source: 'motherland',
+        hasFullVideoBlob: false,
+        payload: cleanPayload,
+      };
+      candidateRecords.push(rec);
+      thumbUrls.push(entry.thumbnailUrl, entry.authorAvatar);
+    }
+  };
+
   try {
-    // 1. Fetch Home Feed posts & Stories (native MOTHERLAND videos + photos for offline Home feed)
+    // 1. Fetch Stories + Posts + fast initial MP4 pack batch (first 80 or targetCount) in parallel so downloading starts fast
+    const firstCatalogCount = Math.min(targetCount, 80);
+    const fullCatalogPromise =
+      targetCount > firstCatalogCount
+        ? fetch(`/api/offline/pack-catalog?count=${targetCount}`)
+            .then((r) => (r.ok ? r.json() : null))
+            .catch(() => null)
+        : Promise.resolve(null);
+
     await Promise.all([
       (async () => {
         try {
@@ -1002,76 +1156,104 @@ export async function prepareOfflinePack(targetCount: OfflinePackTier): Promise<
           // ignore
         }
       })(),
+      (async () => {
+        try {
+          const catRes = await fetch(`/api/offline/pack-catalog?count=${firstCatalogCount}`);
+          if (catRes.ok) {
+            const catJson = await catRes.json();
+            if (Array.isArray(catJson?.items)) {
+              appendCatalogEntries(catJson.items);
+            }
+          }
+        } catch {
+          // ignore
+        }
+      })(),
     ]);
 
-    // 2. Fetch FULL Playable MP4 Pack Catalog from server (/api/offline/pack-catalog)
-    // Includes ALL native MOTHERLAND MP4s + verified TikWM / Archive MP4 clips up to targetCount!
-    const catRes = await fetch(`/api/offline/pack-catalog?count=${targetCount}`);
-    if (catRes.ok) {
-      const catJson = await catRes.json();
-      const entries: any[] = Array.isArray(catJson?.items) ? catJson.items : [];
-      for (const entry of entries) {
-        if (!entry?.id || !entry?.videoUrl) continue;
-        if (byId.has(entry.id)) continue;
-        const rec: OfflineStoredVideoRecord = {
-          id: entry.id,
-          kind: entry.kind === 'short' ? 'short' : 'long',
-          manualDownload: false,
-          cachedAt: Date.now(),
-          title: entry.title || 'Offline Video',
-          thumbnailUrl: entry.thumbnailUrl,
-          videoUrl: entry.videoUrl,
-          source: 'motherland',
-          hasFullVideoBlob: false,
-          payload: entry.payload,
-        };
-        candidateRecords.push(rec);
-        thumbUrls.push(entry.thumbnailUrl, entry.authorAvatar);
-      }
-    }
+    if (myGeneration !== activeSyncGeneration) return 0;
 
-    // 3. Download REAL binary MP4 Blobs sequentially in batches of 3 until we fill `targetCount`!
-    const needed = Math.max(0, targetCount - byId.size);
-    let downloadedNow = 0;
+    // 2. Download REAL binary MP4 Blobs progressively in batches of 2 so playback stays fluid and progress persists immediately
     let totalBytes = 0;
-    inMemoryProgress = { done: byId.size, total: Math.max(1, Math.min(targetCount, byId.size + candidateRecords.length)) };
-    inMemoryStatus = `ভিডিও ফাইল ডাউনলোড হচ্ছে (0/${targetCount})...`;
+    let storageLowStop = false;
+    let cursor = 0;
+    let mergedFullCatalog = false;
+
+    const tryMergeFullCatalog = async () => {
+      if (mergedFullCatalog || targetCount <= firstCatalogCount) return;
+      mergedFullCatalog = true;
+      const fullJson = await fullCatalogPromise;
+      if (myGeneration === activeSyncGeneration && Array.isArray(fullJson?.items)) {
+        appendCatalogEntries(fullJson.items);
+      }
+    };
+
+    inMemoryProgress = { done: Math.min(targetCount, byId.size), total: targetCount };
+    inMemoryStatus = `${Math.min(targetCount, byId.size)}/${targetCount}টি ভিডিও ডাউনলোড শুরু হচ্ছে...`;
     notifyVaultUpdated();
 
-    const batchSize = 3;
-    for (let i = 0; i < candidateRecords.length && downloadedNow < needed; i += batchSize) {
-      const slice = candidateRecords.slice(i, i + batchSize);
+    const batchSize = 2;
+    while (byId.size < targetCount && myGeneration === activeSyncGeneration) {
+      if (cursor >= candidateRecords.length) {
+        if (!mergedFullCatalog && targetCount > firstCatalogCount) {
+          await tryMergeFullCatalog();
+        }
+        if (cursor >= candidateRecords.length) break;
+      }
+
+      if (cursor > 0 && cursor % 20 === 0) {
+        const okHeadroom = await hasSufficientStorageHeadroom();
+        if (!okHeadroom) {
+          storageLowStop = true;
+          break;
+        }
+      }
+
+      const slice = candidateRecords.slice(cursor, cursor + batchSize);
+      cursor += slice.length;
+
       await Promise.all(
         slice.map(async (rec) => {
-          if (!rec.videoUrl) return;
+          if (myGeneration !== activeSyncGeneration || !rec.videoUrl) return;
           const res = await cacheSingleAsset(rec.videoUrl);
-          if (res.ok) {
+          if (res.ok && myGeneration === activeSyncGeneration) {
             rec.hasFullVideoBlob = true;
             rec.cachedAt = Date.now();
             byId.set(rec.id, rec);
-            downloadedNow += 1;
             totalBytes += res.bytes;
           }
         })
       );
 
-      // Persist progressively so even interrupting mid-pack keeps everything already downloaded!
+      if (myGeneration !== activeSyncGeneration) return 0;
+
       const confirmedSlice = slice.filter((r) => r.hasFullVideoBlob);
       if (confirmedSlice.length > 0) {
         await idbPutBatch(STORE_VIDEOS, confirmedSlice);
+        // Pre-cache matching thumbnails silently in small waves
+        void cacheAssetUrls(confirmedSlice.map((c) => c.thumbnailUrl));
       }
 
+      // Gently merge full catalog after first 12 videos are already saved
+      if (!mergedFullCatalog && cursor >= 12 && targetCount > firstCatalogCount) {
+        void tryMergeFullCatalog();
+      }
+
+      const doneCount = Math.min(targetCount, byId.size);
       const mbText = (totalBytes / (1024 * 1024)).toFixed(1);
-      inMemoryProgress = {
-        done: Math.min(targetCount, byId.size),
-        total: targetCount,
-      };
-      inMemoryStatus = `${Math.min(targetCount, byId.size)}/${targetCount}টি আসল ভিডিও ডাউনলোড হচ্ছে (${mbText} MB)...`;
+      inMemoryProgress = { done: doneCount, total: targetCount };
+      inMemoryStatus = `${doneCount}/${targetCount}টি অফলাইন ভিডিও সেভ হচ্ছে (${mbText} MB)...`;
       notifyVaultUpdated();
+
+      // Tiny yield keeps UI/scroll responsive even on 500-video downloads
+      await new Promise((r) => setTimeout(r, 40));
     }
 
-    // Cache thumbnails & feed posts in background without slowing MP4 downloads
-    void cacheAssetUrls(thumbUrls.slice(0, targetCount * 2));
+    if (myGeneration !== activeSyncGeneration) return 0;
+
+    if (thumbUrls.length > 0) {
+      void cacheAssetUrls(thumbUrls.slice(0, Math.min(120, targetCount)));
+    }
     if (collectedPosts.length > 0) {
       const downloadablePosts = collectedPosts.filter(
         (p) => p.mediaType !== 'video' || (p.source === 'motherland' && Boolean(p.mediaUrl))
@@ -1090,15 +1272,18 @@ export async function prepareOfflinePack(targetCount: OfflinePackTier): Promise<
       syncedCount: totalPlayable,
       lastSyncedAt: Date.now(),
     });
-    inMemoryStatus =
-      totalPlayable > 0
-        ? `${totalPlayable}টি আসল ভিডিও (${totalMb} MB) ডাউনলোড সম্পন্ন — এখন নেট বন্ধ করলেও প্লে হবে ✓`
-        : 'ভিডিও ডাউনলোড করা যায়নি — দয়া করে পুনরায় চেষ্টা করুন';
+    inMemoryStatus = storageLowStop
+      ? `ডিভাইস স্টোরেজ বাঁচাতে ${totalPlayable}টি ভিডিও (${totalMb} MB) অফলাইনে সেভ হয়েছে ✓`
+      : totalPlayable > 0
+      ? `${totalPlayable}টি ভিডিও (${totalMb} MB) ডাউনলোড সম্পন্ন — এখন ইন্টারনেট ছাড়াই চলবে ✓`
+      : 'ভিডিও ডাউনলোড করা যায়নি — একটু পরে পুনরায় চেষ্টা করুন';
     return totalPlayable;
   } finally {
-    inMemorySyncing = false;
-    inMemoryProgress = null;
-    notifyVaultUpdated();
+    if (myGeneration === activeSyncGeneration) {
+      inMemorySyncing = false;
+      inMemoryProgress = null;
+      notifyVaultUpdated();
+    }
   }
 }
 
@@ -1181,7 +1366,7 @@ export async function mirrorOnlineStories(stories: Story[]): Promise<void> {
 
 export async function getOfflineLongVideos(): Promise<LongVideo[]> {
   const meta = readFastMeta();
-  const limit = meta.targetPackCount || 480;
+  const limit = meta.targetPackCount || 500;
   const all = await idbGetAll<OfflineStoredVideoRecord>(STORE_VIDEOS);
   const blobKeys = new Set(await idbGetAllKeys(STORE_BLOBS));
 
@@ -1201,6 +1386,7 @@ export async function getOfflineLongVideos(): Promise<LongVideo[]> {
         video: {
           ...(r.payload as LongVideo),
           source: 'motherland',
+          youtubeId: undefined,
           videoUrl: r.videoUrl || (r.payload as LongVideo).videoUrl,
         },
       });
@@ -1212,6 +1398,7 @@ export async function getOfflineLongVideos(): Promise<LongVideo[]> {
         video: {
           id: s.id,
           source: 'motherland',
+          youtubeId: undefined,
           videoUrl: r.videoUrl || s.videoUrl,
           thumbnailUrl: s.thumbnailUrl || '',
           title: s.title,
@@ -1239,7 +1426,8 @@ export async function getOfflineLongVideos(): Promise<LongVideo[]> {
         video: {
           id: p.id,
           source: 'motherland',
-          videoUrl: p.mediaUrl,
+          youtubeId: undefined,
+          videoUrl: r.videoUrl || p.mediaUrl,
           thumbnailUrl: p.thumbnailUrl || '',
           title: p.content || `${p.author.displayName} Video`,
           description: p.content || '',
@@ -1284,6 +1472,7 @@ export async function getOfflineShorts(): Promise<ShortVideo[]> {
     .map((r) => ({
       ...(r.payload as ShortVideo),
       source: 'motherland',
+      youtubeId: undefined,
       videoUrl: r.videoUrl || (r.payload as ShortVideo).videoUrl,
     }));
 }

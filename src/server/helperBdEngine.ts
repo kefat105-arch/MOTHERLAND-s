@@ -70,6 +70,8 @@ export interface SocialDiscoveryCreator {
   source: 'motherland' | 'youtube' | 'instagram' | 'tiktok' | 'facebook';
   bio?: string;
   followersCount?: number;
+  videoCount?: number;
+  isVerified?: boolean;
 }
 
 const REQUEST_UA =
@@ -113,6 +115,26 @@ async function throttledTikWmFetchJson(url: string, init?: RequestInit): Promise
   const next = tikWmQueueTail.then(exec, exec);
   tikWmQueueTail = next.catch(() => undefined);
   return next;
+}
+
+async function fastSearchTikWmJson(url: string, timeoutMs = 2800): Promise<any | null> {
+  try {
+    const r = await fetch(url, {
+      headers: {
+        'User-Agent': REQUEST_UA,
+        Accept: 'application/json, text/plain, */*',
+      },
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!r.ok) return null;
+    const j: any = await r.json().catch(() => null);
+    if (j && j.code === -1 && String(j.msg || '').toLowerCase().includes('limit')) {
+      return null;
+    }
+    return j;
+  } catch {
+    return null;
+  }
 }
 
 export function isSafeExternalMediaUrl(raw: unknown): raw is string {
@@ -1026,8 +1048,62 @@ interface CatalogCache {
   items: OfflinePackCatalogEntry[];
 }
 
+const OFFLINE_CATALOG_SNAPSHOT_PATH = path.resolve(process.cwd(), 'data', 'offline_pack_catalog_snapshot.json');
 let catalogCache: CatalogCache = { fetchedAt: 0, items: [] };
+let catalogHydratedFromDisk = false;
 let inFlightCatalogPromise: Promise<OfflinePackCatalogEntry[]> | null = null;
+
+function hydrateOfflineCatalogFromDiskOnce(): void {
+  if (catalogHydratedFromDisk) return;
+  catalogHydratedFromDisk = true;
+  try {
+    if (!fs.existsSync(OFFLINE_CATALOG_SNAPSHOT_PATH)) return;
+    const raw = fs.readFileSync(OFFLINE_CATALOG_SNAPSHOT_PATH, 'utf8');
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed?.items) && parsed.items.length > 0 && catalogCache.items.length === 0) {
+      catalogCache = {
+        fetchedAt: Number(parsed.fetchedAt || Date.now()),
+        items: parsed.items.slice(0, 520),
+      };
+    }
+  } catch {
+    // ignore corrupt snapshot
+  }
+}
+
+function saveOfflineCatalogSnapshotAsync(items: OfflinePackCatalogEntry[]): void {
+  try {
+    const dir = path.dirname(OFFLINE_CATALOG_SNAPSHOT_PATH);
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+    const tmp = `${OFFLINE_CATALOG_SNAPSHOT_PATH}.tmp`;
+    fs.promises
+      .writeFile(
+        tmp,
+        JSON.stringify({ fetchedAt: Date.now(), items: items.slice(0, 520) }),
+        'utf8'
+      )
+      .then(() => fs.promises.rename(tmp, OFFLINE_CATALOG_SNAPSHOT_PATH))
+      .catch(() => {});
+  } catch {
+    // non-fatal
+  }
+}
+
+function mergeCatalogCache(incoming: OfflinePackCatalogEntry[]): OfflinePackCatalogEntry[] {
+  const uniq = new Map<string, OfflinePackCatalogEntry>();
+  for (const e of catalogCache.items) {
+    if (e?.id) uniq.set(e.id, e);
+  }
+  for (const e of incoming) {
+    if (e?.id) uniq.set(e.id, e);
+  }
+  const merged = Array.from(uniq.values()).slice(0, 540);
+  if (merged.length > 0) {
+    catalogCache = { fetchedAt: Date.now(), items: merged };
+    saveOfflineCatalogSnapshotAsync(merged);
+  }
+  return merged;
+}
 
 function formatSec(sec: number): string {
   const s = Math.max(1, Math.round(sec || 30));
@@ -1036,192 +1112,221 @@ function formatSec(sec: number): string {
   return `${m}:${rem < 10 ? '0' : ''}${rem}`;
 }
 
-async function fetchTikWmFeedBatch(): Promise<OfflinePackCatalogEntry[]> {
+async function fetchTikWmFeedBatch(targetNeeded = 120, deadlineMs = Date.now() + 8000): Promise<OfflinePackCatalogEntry[]> {
   const out: OfflinePackCatalogEntry[] = [];
   const seen = new Set<string>();
-  const regions = ['BD', 'PK', 'IN'];
+  const regions = [
+    'BD', 'PK', 'IN', 'ID', 'MY', 'US', 'GB', 'AE',
+    'TR', 'TH', 'VN', 'BR', 'FR', 'DE', 'JP', 'KR', 'ES', 'EG',
+  ];
 
-  for (const region of regions) {
+  let consecutiveRateLimits = 0;
+  for (let idx = 0; idx < regions.length; idx++) {
+    if (out.length >= targetNeeded || Date.now() >= deadlineMs || consecutiveRateLimits >= 3) break;
+    const region = regions[idx];
+    if (idx > 0) {
+      const waitMs = Math.min(1120, Math.max(0, deadlineMs - Date.now() - 1200));
+      if (waitMs <= 0) break;
+      await new Promise((resolve) => setTimeout(resolve, waitMs));
+    }
     try {
-      const j: any = await throttledTikWmFetchJson(
-        `https://www.tikwm.com/api/feed/list?region=${region}&count=30`,
-        {
-          headers: { 'User-Agent': REQUEST_UA },
-          signal: AbortSignal.timeout(5500),
-        }
+      const remaining = deadlineMs - Date.now();
+      if (remaining < 1000) break;
+      const j: any = await fastSearchTikWmJson(
+        `https://www.tikwm.com/api/feed/list?region=${region}&count=35`,
+        Math.min(2400, remaining)
       );
-      if (j) {
-        const rows: any[] = Array.isArray(j?.data) ? j.data : [];
-        for (const item of rows) {
-          const vid = String(item?.video_id || item?.id || '');
-          const play = item?.play || item?.hdplay;
-          if (!vid || !play || !isSafeExternalMediaUrl(play) || seen.has(vid)) continue;
-          seen.add(vid);
-          const title = String(item?.title || `Trending Clip #${vid.slice(-4)}`).trim();
-          const authorName = item?.author?.nickname || item?.author?.unique_id || 'Creator';
-          const authorAvatar = item?.author?.avatar || '';
-          const thumb = item?.cover || item?.origin_cover || '';
-          const durSec = Math.max(8, Math.min(180, Number(item?.duration || 22)));
-          const proxyPlayUrl = buildStreamProxyUrl(play, title, false);
+      const rows: any[] = Array.isArray(j?.data) ? j.data : [];
+      if (rows.length === 0) {
+        consecutiveRateLimits += 1;
+        continue;
+      }
+      consecutiveRateLimits = 0;
+      for (const item of rows) {
+        const vid = String(item?.video_id || item?.id || '');
+        const play = item?.play || item?.hdplay;
+        if (!vid || !play || !isSafeExternalMediaUrl(play) || seen.has(vid)) continue;
+        seen.add(vid);
+        const title = String(item?.title || `Trending Clip #${vid.slice(-4)}`).trim();
+        const authorName = item?.author?.nickname || item?.author?.unique_id || 'Creator';
+        const authorAvatar = item?.author?.avatar || '';
+        const thumb = item?.cover || item?.origin_cover || '';
+        const durSec = Math.max(8, Math.min(180, Number(item?.duration || 22)));
+        const proxyPlayUrl = buildStreamProxyUrl(play, title, false);
 
-          const shortPayload: ShortVideo = {
-            id: `ml_tk_${vid}`,
-            source: 'motherland',
-            videoUrl: proxyPlayUrl,
-            thumbnailUrl: thumb,
-            title,
-            caption: title,
-            durationSeconds: durSec,
-            aspectRatio: '9:16',
-            hashtags: ['Offline', 'Trending'],
-            creator: {
-              id: `tk_creator_${item?.author?.id || vid}`,
-              name: authorName,
-              username: String(item?.author?.unique_id || 'creator'),
-              avatar: authorAvatar,
-              isVerified: true,
-            },
-            stats: {
-              likes: Number(item?.digg_count || 0),
-              comments: Number(item?.comment_count || 0),
-              shares: Number(item?.share_count || 0),
-              views: Number(item?.play_count || 0),
-            },
-            createdAt: 'অফলাইন রেডি',
-          };
+        const shortPayload: ShortVideo = {
+          id: `ml_tk_${vid}`,
+          source: 'motherland',
+          videoUrl: proxyPlayUrl,
+          thumbnailUrl: thumb,
+          title,
+          caption: title,
+          durationSeconds: durSec,
+          aspectRatio: '9:16',
+          hashtags: ['Offline', 'Trending'],
+          creator: {
+            id: `tk_creator_${item?.author?.id || vid}`,
+            name: authorName,
+            username: String(item?.author?.unique_id || 'creator'),
+            avatar: authorAvatar,
+            isVerified: true,
+          },
+          stats: {
+            likes: Number(item?.digg_count || 0),
+            comments: Number(item?.comment_count || 0),
+            shares: Number(item?.share_count || 0),
+            views: Number(item?.play_count || 0),
+          },
+          createdAt: 'অফলাইন রেডি',
+        };
 
-          out.push({
-            id: shortPayload.id,
-            kind: 'short',
-            title,
-            author: authorName,
-            authorAvatar,
-            thumbnailUrl: thumb,
-            videoUrl: proxyPlayUrl,
-            duration: formatSec(durSec),
-            durationSeconds: durSec,
-            source: 'tiktok',
-            payload: shortPayload,
-          });
-        }
+        out.push({
+          id: shortPayload.id,
+          kind: 'short',
+          title,
+          author: authorName,
+          authorAvatar,
+          thumbnailUrl: thumb,
+          videoUrl: proxyPlayUrl,
+          duration: formatSec(durSec),
+          durationSeconds: durSec,
+          source: 'tiktok',
+          payload: shortPayload,
+        });
+        if (out.length >= targetNeeded) break;
       }
     } catch {
-      // skip region failure
+      consecutiveRateLimits += 1;
     }
-    if (out.length >= 60) break;
-    await new Promise((resolve) => setTimeout(resolve, 650));
   }
   return out;
 }
 
-async function fetchArchiveMp4Batch(neededCount: number, queryFilter?: string): Promise<OfflinePackCatalogEntry[]> {
+async function fetchArchiveMp4Batch(
+  neededCount: number,
+  queryFilter?: string,
+  deadlineMs = Date.now() + 9000,
+  startPage = 1
+): Promise<OfflinePackCatalogEntry[]> {
   const results: OfflinePackCatalogEntry[] = [];
   const seen = new Set<string>();
-  const pages = Math.min(8, Math.max(1, Math.ceil((neededCount + 20) / 40)));
 
   const baseQ = queryFilter
-    ? `(${queryFilter}) AND mediatype:movies AND format:"MPEG4" AND item_size:[400000 TO 22000000]`
-    : `mediatype:movies AND format:"MPEG4" AND item_size:[600000 TO 18000000] AND NOT subject:"test"`;
+    ? `(${queryFilter}) AND mediatype:movies AND format:"MPEG4" AND item_size:[350000 TO 15000000]`
+    : `mediatype:movies AND format:"MPEG4" AND item_size:[350000 TO 14000000] AND NOT subject:"test"`;
 
-  for (let page = 1; page <= pages && results.length < neededCount; page++) {
-    try {
+  const numPages = neededCount > 220 ? 4 : neededCount > 100 ? 2 : 1;
+  const pageNums = Array.from({ length: numPages }, (_, idx) => startPage + idx);
+
+  const searchSettled = await Promise.allSettled(
+    pageNums.map(async (page) => {
       const searchUrl = `https://archive.org/advancedsearch.php?q=${encodeURIComponent(
         baseQ
-      )}&fl[]=identifier,title,creator,downloads,item_size&sort[]=downloads+desc&rows=50&page=${page}&output=json`;
-
-      const sr = await fetch(searchUrl, { signal: AbortSignal.timeout(8000) });
-      if (!sr.ok) break;
+      )}&fl[]=identifier,title,creator,downloads,item_size&sort[]=downloads+desc&rows=120&page=${page}&output=json`;
+      const sr = await fetch(searchUrl, {
+        signal: AbortSignal.timeout(Math.max(1500, Math.min(4500, deadlineMs - Date.now()))),
+      });
+      if (!sr.ok) return [] as any[];
       const sj: any = await sr.json();
-      const docs: any[] = sj?.response?.docs || [];
-      if (docs.length === 0) break;
+      return Array.isArray(sj?.response?.docs) ? sj.response.docs : [];
+    })
+  );
 
-      // Resolve actual .mp4 file path cleanly in chunks of 20
-      for (let i = 0; i < docs.length && results.length < neededCount; i += 20) {
-        const chunk = docs.slice(i, i + 20);
-        const resolvedChunk = await Promise.all(
-          chunk.map(async (doc): Promise<OfflinePackCatalogEntry | null> => {
-            const identifier = String(doc?.identifier || '').trim();
-            if (!identifier || seen.has(identifier)) return null;
-            seen.add(identifier);
-            try {
-              const mr = await fetch(`https://archive.org/metadata/${encodeURIComponent(identifier)}`, {
-                signal: AbortSignal.timeout(4000),
-              });
-              if (!mr.ok) return null;
-              const mj: any = await mr.json();
-              const files: any[] = Array.isArray(mj?.files) ? mj.files : [];
-              const mp4File =
-                files.find(
-                  (f) =>
-                    typeof f?.name === 'string' &&
-                    f.name.toLowerCase().endsWith('.mp4') &&
-                    Number(f.size || 0) >= 200_000 &&
-                    Number(f.size || 0) <= 22_000_000
-                ) ||
-                files.find(
-                  (f) => typeof f?.name === 'string' && f.name.toLowerCase().endsWith('.mp4')
-                );
-              if (!mp4File?.name) return null;
-
-              const rawMp4Url = `https://archive.org/download/${encodeURIComponent(
-                identifier
-              )}/${mp4File.name
-                .split('/')
-                .map((seg: string) => encodeURIComponent(seg))
-                .join('/')}`;
-              const thumbUrl = `https://archive.org/services/img/${encodeURIComponent(identifier)}`;
-              const title = String(doc?.title || mj?.metadata?.title || identifier).trim();
-              const creator = String(
-                Array.isArray(doc?.creator) ? doc.creator[0] : doc?.creator || mj?.metadata?.creator || 'Archive Creator'
-              ).trim();
-              const durSec = Math.max(15, Math.min(900, Number(mp4File.length || 95)));
-              const proxyVideoUrl = buildStreamProxyUrl(rawMp4Url, title, false);
-
-              const longPayload: LongVideo = {
-                id: `ml_ar_${identifier}`,
-                source: 'motherland',
-                videoUrl: proxyVideoUrl,
-                thumbnailUrl: thumbUrl,
-                title,
-                description: typeof mj?.metadata?.description === 'string' ? mj.metadata.description.slice(0, 260) : title,
-                duration: formatSec(durSec),
-                channel: {
-                  id: `ar_ch_${creator.toLowerCase().replace(/\W+/g, '_').slice(0, 18) || 'archive'}`,
-                  title: creator || 'Archive Video',
-                  avatar: '',
-                  isVerified: true,
-                },
-                stats: {
-                  views: Number(doc?.downloads || 1200),
-                  likes: Math.round(Number(doc?.downloads || 500) / 45),
-                  comments: 0,
-                },
-                publishedAt: 'অফলাইন HD ✓',
-              };
-
-              return {
-                id: longPayload.id,
-                kind: 'long',
-                title,
-                author: creator || 'Archive Video',
-                thumbnailUrl: thumbUrl,
-                videoUrl: proxyVideoUrl,
-                duration: longPayload.duration,
-                durationSeconds: durSec,
-                source: 'archive',
-                payload: longPayload,
-              };
-            } catch {
-              return null;
-            }
-          })
-        );
-        for (const item of resolvedChunk) {
-          if (item && results.length < neededCount) results.push(item);
-        }
+  const allDocs: any[] = [];
+  for (const s of searchSettled) {
+    if (s.status === 'fulfilled' && Array.isArray(s.value)) {
+      for (const doc of s.value) {
+        const identifier = String(doc?.identifier || '').trim();
+        if (!identifier || seen.has(identifier)) continue;
+        seen.add(identifier);
+        allDocs.push(doc);
       }
-    } catch {
-      break;
+    }
+  }
+
+  for (let i = 0; i < allDocs.length && results.length < neededCount; i += 18) {
+    if (Date.now() >= deadlineMs) break;
+    const chunk = allDocs.slice(i, i + 18);
+    const timeoutLeft = Math.max(1000, Math.min(3000, deadlineMs - Date.now()));
+    const resolvedChunk = await Promise.all(
+      chunk.map(async (doc): Promise<OfflinePackCatalogEntry | null> => {
+        const identifier = String(doc?.identifier || '').trim();
+        if (!identifier) return null;
+        try {
+          const mr = await fetch(`https://archive.org/metadata/${encodeURIComponent(identifier)}`, {
+            signal: AbortSignal.timeout(timeoutLeft),
+          });
+          if (!mr.ok) return null;
+          const mj: any = await mr.json();
+          const files: any[] = Array.isArray(mj?.files) ? mj.files : [];
+          const mp4File =
+            files.find(
+              (f) =>
+                typeof f?.name === 'string' &&
+                f.name.toLowerCase().endsWith('.mp4') &&
+                Number(f.size || 0) >= 200_000 &&
+                Number(f.size || 0) <= 15_000_000
+            ) ||
+            files.find(
+              (f) => typeof f?.name === 'string' && f.name.toLowerCase().endsWith('.mp4')
+            );
+          if (!mp4File?.name) return null;
+
+          const rawMp4Url = `https://archive.org/download/${encodeURIComponent(
+            identifier
+          )}/${mp4File.name
+            .split('/')
+            .map((seg: string) => encodeURIComponent(seg))
+            .join('/')}`;
+          const thumbUrl = `https://archive.org/services/img/${encodeURIComponent(identifier)}`;
+          const title = String(doc?.title || mj?.metadata?.title || identifier).trim();
+          const creator = String(
+            Array.isArray(doc?.creator) ? doc.creator[0] : doc?.creator || mj?.metadata?.creator || 'Archive Creator'
+          ).trim();
+          const durSec = Math.max(15, Math.min(900, Number(mp4File.length || 95)));
+          const proxyVideoUrl = buildStreamProxyUrl(rawMp4Url, title, false);
+
+          const longPayload: LongVideo = {
+            id: `ml_ar_${identifier}`,
+            source: 'motherland',
+            videoUrl: proxyVideoUrl,
+            thumbnailUrl: thumbUrl,
+            title,
+            description: typeof mj?.metadata?.description === 'string' ? mj.metadata.description.slice(0, 260) : title,
+            duration: formatSec(durSec),
+            channel: {
+              id: `ar_ch_${creator.toLowerCase().replace(/\W+/g, '_').slice(0, 18) || 'archive'}`,
+              title: creator || 'Archive Video',
+              avatar: '',
+              isVerified: true,
+            },
+            stats: {
+              views: Number(doc?.downloads || 1200),
+              likes: Math.round(Number(doc?.downloads || 500) / 45),
+              comments: 0,
+            },
+            publishedAt: 'অফলাইন HD ✓',
+          };
+
+          return {
+            id: longPayload.id,
+            kind: 'long',
+            title,
+            author: creator || 'Archive Video',
+            thumbnailUrl: thumbUrl,
+            videoUrl: proxyVideoUrl,
+            duration: longPayload.duration,
+            durationSeconds: durSec,
+            source: 'archive',
+            payload: longPayload,
+          };
+        } catch {
+          return null;
+        }
+      })
+    );
+    for (const item of resolvedChunk) {
+      if (item && results.length < neededCount) results.push(item);
     }
   }
 
@@ -1232,9 +1337,12 @@ export async function getOfflinePlayablePackCatalog(
   targetCount: number,
   nativeVideos: LongVideo[],
   nativeShorts: ShortVideo[],
-  nativePosts: Post[]
+  nativePosts: Post[],
+  options?: { budgetMs?: number }
 ): Promise<OfflinePackCatalogEntry[]> {
-  const safeTarget = Math.min(480, Math.max(1, targetCount));
+  hydrateSocialDiscoveryFromDiskOnce();
+  hydrateOfflineCatalogFromDiskOnce();
+  const safeTarget = Math.min(500, Math.max(1, targetCount));
   const combined: OfflinePackCatalogEntry[] = [];
   const seenIds = new Set<string>();
 
@@ -1318,29 +1426,103 @@ export async function getOfflinePlayablePackCatalog(
     }
   }
 
+  // 3b. Previously cached discovery pool stream videos (already directly playable MP4 streams)
+  for (const p of mixedSocialDiscoveryCache.posts) {
+    if (
+      p.mediaType === 'video' &&
+      p.mediaUrl &&
+      (p.mediaUrl.startsWith('/api/helper-bd/stream') ||
+        p.mediaUrl.startsWith('/uploads/') ||
+        p.mediaUrl.startsWith('/api/media/'))
+    ) {
+      const durSec = 26;
+      const shortPayload: ShortVideo = {
+        id: p.id,
+        source: 'motherland',
+        videoUrl: p.mediaUrl,
+        thumbnailUrl: p.thumbnailUrl || '',
+        title: p.content || `${p.author?.displayName || 'Creator'} Clip`,
+        caption: p.content || '',
+        durationSeconds: durSec,
+        aspectRatio: '9:16',
+        hashtags: p.hashtags || ['Offline'],
+        creator: {
+          id: p.author?.id || p.id,
+          name: p.author?.displayName || 'Creator',
+          username: p.author?.username || 'creator',
+          avatar: p.author?.avatar || '',
+          isVerified: Boolean(p.author?.isVerified),
+        },
+        stats: {
+          likes: p.stats?.likes || 0,
+          comments: p.stats?.comments || 0,
+          shares: p.stats?.shares || 0,
+          views: p.stats?.views || 0,
+        },
+        createdAt: 'অফলাইন রেডি',
+      };
+      pushUnique({
+        id: shortPayload.id,
+        kind: 'short',
+        title: shortPayload.title,
+        author: shortPayload.creator.name,
+        authorAvatar: shortPayload.creator.avatar,
+        thumbnailUrl: shortPayload.thumbnailUrl,
+        videoUrl: p.mediaUrl,
+        duration: formatSec(durSec),
+        durationSeconds: durSec,
+        source: 'tiktok',
+        payload: shortPayload,
+      });
+    }
+    if (combined.length >= safeTarget) break;
+  }
+
   if (combined.length >= safeTarget) {
     return combined.slice(0, safeTarget);
   }
 
-  // 4. Cached / freshly fetched real TikTok + Archive MP4 catalog
-  const isCacheFresh =
-    Date.now() - catalogCache.fetchedAt < 25 * 60 * 1000 &&
-    catalogCache.items.length >= Math.min(safeTarget - combined.length, 480);
+  // 4. Cached / freshly fetched real TikTok + compact Archive MP4 catalog up to 500 (monotonically growing)
+  const remainingNeeded = Math.max(0, safeTarget - combined.length);
+  const cacheAge = Date.now() - catalogCache.fetchedAt;
+  const isCacheEnough =
+    catalogCache.items.length >= remainingNeeded && cacheAge < 35 * 60 * 1000;
+  const recentlyAttempted = catalogCache.items.length > 0 && cacheAge < 12 * 1000 && !options?.budgetMs;
 
-  let externalItems: OfflinePackCatalogEntry[] = [];
-  if (isCacheFresh) {
-    externalItems = catalogCache.items;
-  } else {
+  let externalItems: OfflinePackCatalogEntry[] = catalogCache.items;
+  if (!isCacheEnough && !recentlyAttempted) {
     if (!inFlightCatalogPromise) {
       inFlightCatalogPromise = (async () => {
-        const neededExternal = Math.max(45, Math.min(500, safeTarget + 10));
+        const budget = Math.max(9000, options?.budgetMs || 11000);
+        const deadlineMs = Date.now() + budget;
+        const missingCount = Math.max(40, remainingNeeded - catalogCache.items.length + 40);
+        const tikTarget = Math.min(260, Math.ceil(missingCount * 0.55));
+        const archTarget = Math.max(60, missingCount);
+        const startArchPage = 1 + Math.floor(catalogCache.items.filter((i) => i.source === 'archive').length / 60);
+
         const [tikItems, archItems] = await Promise.all([
-          fetchTikWmFeedBatch(),
-          fetchArchiveMp4Batch(neededExternal),
+          fetchTikWmFeedBatch(tikTarget, Math.min(deadlineMs, Date.now() + Math.floor(budget * 0.75))),
+          fetchArchiveMp4Batch(archTarget, undefined, Math.min(deadlineMs, Date.now() + Math.floor(budget * 0.9)), startArchPage),
         ]);
-        const merged = [...tikItems, ...archItems];
-        if (merged.length > 0) {
-          catalogCache = { fetchedAt: Date.now(), items: merged };
+
+        const interleaved: OfflinePackCatalogEntry[] = [];
+        const maxLen = Math.max(tikItems.length, archItems.length);
+        for (let i = 0; i < maxLen; i++) {
+          if (i < tikItems.length) interleaved.push(tikItems[i]);
+          if (i < archItems.length) interleaved.push(archItems[i]);
+        }
+
+        let merged = mergeCatalogCache(interleaved);
+        if (merged.length < safeTarget && Date.now() + 2000 < deadlineMs) {
+          const extraArch = await fetchArchiveMp4Batch(
+            safeTarget - merged.length + 30,
+            undefined,
+            deadlineMs,
+            startArchPage + 4
+          );
+          if (extraArch.length > 0) {
+            merged = mergeCatalogCache(extraArch);
+          }
         }
         return merged;
       })().finally(() => {
@@ -1348,16 +1530,6 @@ export async function getOfflinePlayablePackCatalog(
       });
     }
     externalItems = await inFlightCatalogPromise;
-    if (externalItems.length < safeTarget - combined.length && safeTarget > 80) {
-      // Top up archive cache when requesting larger tiers like 240 / 480
-      const extra = await fetchArchiveMp4Batch(safeTarget + 30);
-      if (extra.length > externalItems.length) {
-        const uniq = new Map<string, OfflinePackCatalogEntry>();
-        for (const e of [...externalItems, ...extra]) uniq.set(e.id, e);
-        externalItems = Array.from(uniq.values());
-        catalogCache = { fetchedAt: Date.now(), items: externalItems };
-      }
-    }
   }
 
   for (const item of externalItems) {
@@ -1366,6 +1538,24 @@ export async function getOfflinePlayablePackCatalog(
   }
 
   return combined.slice(0, safeTarget);
+}
+
+export async function prewarmOfflinePackCatalog(
+  nativeVideos: LongVideo[],
+  nativeShorts: ShortVideo[],
+  nativePosts: Post[]
+): Promise<void> {
+  try {
+    hydrateOfflineCatalogFromDiskOnce();
+    if (catalogCache.items.length >= 470 && Date.now() - catalogCache.fetchedAt < 25 * 60 * 1000) {
+      return;
+    }
+    await getOfflinePlayablePackCatalog(500, nativeVideos, nativeShorts, nativePosts, {
+      budgetMs: 28000,
+    });
+  } catch {
+    // non-fatal warm-up
+  }
 }
 
 export async function searchHelperBdCatalog(params: {
@@ -2142,7 +2332,10 @@ function buildSocialPostsAndCreatorsFromRaw(
     if (!vid || seenPostIds.has(vid)) continue;
 
     const playUrl = String(item?.play || item?.hdplay || '').trim();
-    if (!playUrl || !isSafeExternalMediaUrl(playUrl)) continue;
+    const resolveWebUrl = String(item?._resolveUrl || '').trim();
+    const hasDirect = Boolean(playUrl && isSafeExternalMediaUrl(playUrl));
+    const hasResolve = Boolean(resolveWebUrl && isSafeExternalMediaUrl(resolveWebUrl));
+    if (!hasDirect && !hasResolve) continue;
 
     seenPostIds.add(vid);
     const title = String(item?.title || '').trim();
@@ -2167,8 +2360,10 @@ function buildSocialPostsAndCreatorsFromRaw(
     const assignedSource = pickCreatorPlatform(authorKey);
 
     const prefix = assignedSource === 'tiktok' ? 'tk' : assignedSource === 'instagram' ? 'ig' : 'fb';
-    const proxyPlay = buildStreamProxyUrl(playUrl, title || `clip_${vid}`, false);
-    prewarmUrls.push(playUrl);
+    const proxyPlay = hasDirect
+      ? buildStreamProxyUrl(playUrl, title || `clip_${vid}`, false)
+      : buildSocialResolveStreamUrl(resolveWebUrl);
+    if (hasDirect) prewarmUrls.push(playUrl);
 
     const postObj: Post = {
       id: `${prefix}_${vid}`,
@@ -2991,6 +3186,7 @@ export function searchSocialDiscoveryPool(
   rawQuery: string,
   limit = 16
 ): { posts: Post[]; creators: SocialDiscoveryCreator[] } {
+  hydrateSocialDiscoveryFromDiskOnce();
   const clean = String(rawQuery || '').trim().toLowerCase();
   if (!clean) return { posts: [], creators: [] };
   const tokens = clean.split(/\s+/).filter((t) => t.length >= 2);
@@ -3040,6 +3236,297 @@ export function searchSocialDiscoveryPool(
     posts: scoredPosts.slice(0, limit).map((x) => x.post),
     creators: scoredCreators.slice(0, limit).map((x) => x.creator),
   };
+}
+
+const socialLiveSearchCache = new Map<
+  string,
+  { fetchedAt: number; posts: Post[]; creators: SocialDiscoveryCreator[] }
+>();
+const socialLiveSearchInflight = new Map<
+  string,
+  Promise<{ posts: Post[]; creators: SocialDiscoveryCreator[] }>
+>();
+
+export async function searchLiveSocialByQuery(
+  rawQuery: string,
+  limit = 21
+): Promise<{ posts: Post[]; creators: SocialDiscoveryCreator[] }> {
+  const clean = String(rawQuery || '').trim();
+  if (!clean) return { posts: [], creators: [] };
+  const cacheKey = clean.toLowerCase();
+
+  const cached = socialLiveSearchCache.get(cacheKey);
+  if (cached && Date.now() - cached.fetchedAt < 5 * 60 * 1000) {
+    return {
+      posts: cached.posts.slice(0, limit),
+      creators: cached.creators.slice(0, limit),
+    };
+  }
+
+  const inflight = socialLiveSearchInflight.get(cacheKey);
+  if (inflight) return inflight;
+
+  const task = (async (): Promise<{ posts: Post[]; creators: SocialDiscoveryCreator[] }> => {
+    const poolLocal = searchSocialDiscoveryPool(clean, limit);
+    const rawVideoRows: any[] = [];
+    const matchedRawUsers: Array<{
+      id: string;
+      uniqueId: string;
+      nickname: string;
+      avatar: string;
+      bio: string;
+      followers: number;
+      videoCount: number;
+      verified: boolean;
+    }> = [];
+
+    // Call ONLY open TikWM endpoints independently so challenge latency never cancels user/search or embeds
+    const tagCand = clean.replace(/\s+/g, '');
+    const delayMs = (ms: number) => new Promise((r) => setTimeout(r, ms));
+    const raceCap = <T>(p: Promise<T>, ms: number, fallback: T): Promise<T> =>
+      Promise.race([p, new Promise<T>((resolve) => setTimeout(() => resolve(fallback), ms))]);
+
+    const userPromise = raceCap(
+      fastSearchTikWmJson(
+        `https://www.tikwm.com/api/user/search?keywords=${encodeURIComponent(clean)}&count=14`,
+        2600
+      ),
+      2800,
+      null
+    );
+
+    const challengePromise = raceCap(
+      (async () => {
+        await delayMs(1120);
+        const chJson: any = await fastSearchTikWmJson(
+          `https://www.tikwm.com/api/challenge/search?keywords=${encodeURIComponent(tagCand || clean)}&count=4`,
+          1900
+        );
+        const list: any[] = Array.isArray(chJson?.data?.challenge_list) ? chJson.data.challenge_list : [];
+        const topCh = list.find((c) => c?.id);
+        if (!topCh?.id) return [] as any[];
+        await delayMs(1120);
+        const postsJson: any = await fastSearchTikWmJson(
+          `https://www.tikwm.com/api/challenge/posts?challenge_id=${encodeURIComponent(String(topCh.id))}&count=20`,
+          2200
+        );
+        return Array.isArray(postsJson?.data?.videos) ? postsJson.data.videos : [];
+      })(),
+      5600,
+      [] as any[]
+    );
+
+    // Wait for user/search (~1.5s) first, then immediately launch embed fetches IN PARALLEL with challengePromise!
+    const userJson: any = await userPromise;
+    const userList: any[] = Array.isArray(userJson?.data?.user_list) ? userJson.data.user_list : [];
+    for (const entry of userList) {
+      const u = entry?.user;
+      const st = entry?.stats;
+      const uniqueId = String(u?.uniqueId || '').trim();
+      if (!uniqueId) continue;
+      matchedRawUsers.push({
+        id: String(u?.id || `sr_${uniqueId}`),
+        uniqueId,
+        nickname: String(u?.nickname || uniqueId).trim(),
+        avatar: String(u?.avatarLarger || u?.avatarMedium || u?.avatarThumb || '').trim(),
+        bio: String(u?.signature || '').trim(),
+        followers: Number(st?.followerCount || u?.followerCount || 0),
+        videoCount: Number(st?.videoCount || u?.videoCount || 0),
+        verified: Boolean(u?.verified),
+      });
+    }
+
+    const topEmbedHandles = matchedRawUsers
+      .map((u) => u.uniqueId)
+      .filter((h) => h && !h.includes(' '))
+      .slice(0, 2);
+
+    const embedRowsPromise: Promise<any[]> =
+      topEmbedHandles.length > 0
+        ? Promise.allSettled(
+            topEmbedHandles.map(async (handle) => {
+              const uMeta = matchedRawUsers.find((u) => u.uniqueId === handle);
+              const r = await fetch(`https://www.tiktok.com/embed/@${encodeURIComponent(handle)}`, {
+                headers: { 'User-Agent': REQUEST_UA, Accept: 'text/html' },
+                signal: AbortSignal.timeout(2200),
+              });
+              if (!r.ok) return [] as any[];
+              const html = await r.text();
+              const m = html.match(/<script id="__FRONTITY_CONNECT_STATE__"[^>]*>([\s\S]*?)<\/script>/);
+              if (!m?.[1]) return [] as any[];
+              const parsed = JSON.parse(m[1]);
+              const dataMap = parsed?.source?.data || {};
+              const entry: any = Object.values(dataMap).find(
+                (v: any) => v && (v.userInfo || Array.isArray(v.videoList))
+              );
+              const vList: any[] = Array.isArray(entry?.videoList) ? entry.videoList : [];
+              return vList.slice(0, 6).map((v: any) => ({
+                video_id: String(v?.id || ''),
+                title: String(v?.desc || v?.title || `${uMeta?.nickname || handle} Video`),
+                play: String(v?.playAddr || v?.video?.playAddr || ''),
+                _resolveUrl: `https://www.tiktok.com/@${encodeURIComponent(handle)}/video/${encodeURIComponent(
+                  String(v?.id || '')
+                )}`,
+                cover: String(v?.originCoverUrl || v?.coverUrl || v?.cover || ''),
+                duration: Number(v?.duration || v?.video?.duration || 24),
+                digg_count: Number(v?.diggCount || v?.stats?.diggCount || 0),
+                comment_count: Number(v?.commentCount || v?.stats?.commentCount || 0),
+                share_count: Number(v?.shareCount || v?.stats?.shareCount || 0),
+                play_count: Number(v?.playCount || v?.stats?.playCount || 0),
+                create_time: v?.createTime,
+                author: {
+                  id: uMeta?.id || handle,
+                  unique_id: handle,
+                  nickname: uMeta?.nickname || handle,
+                  avatar: uMeta?.avatar || '',
+                },
+              }));
+            })
+          ).then((settled) => {
+            const rows: any[] = [];
+            for (const s of settled) {
+              if (s.status === 'fulfilled' && Array.isArray(s.value)) rows.push(...s.value);
+            }
+            return rows;
+          })
+        : Promise.resolve([] as any[]);
+
+    const [challengeRows, embedRows] = await Promise.all([challengePromise, embedRowsPromise]);
+    const feedSearchRows: any[] = [];
+
+    const combinedTopicRows = [...feedSearchRows, ...challengeRows];
+    const maxRaw = Math.max(combinedTopicRows.length, embedRows.length);
+    for (let i = 0; i < maxRaw; i++) {
+      if (i < combinedTopicRows.length) rawVideoRows.push(combinedTopicRows[i]);
+      if (i < embedRows.length) rawVideoRows.push(embedRows[i]);
+    }
+
+    // Sticky platform map so creators keep consistent platform across search results
+    const seedPlatforms = new Map<string, 'tiktok' | 'instagram' | 'facebook'>();
+    for (const existing of [...poolLocal.posts]) {
+      if (existing.source === 'tiktok' || existing.source === 'instagram' || existing.source === 'facebook') {
+        const k = String(existing.author?.username || existing.author?.id || '').toLowerCase();
+        if (k) seedPlatforms.set(k, existing.source);
+      }
+    }
+    for (const c of poolLocal.creators) {
+      if (c.source === 'tiktok' || c.source === 'instagram' || c.source === 'facebook') {
+        const k = String(c.username || c.id || '').toLowerCase();
+        if (k) seedPlatforms.set(k, c.source);
+      }
+    }
+
+    // Assign platforms deterministically 1:1:1 to searched creators first so TikTok, IG, and FB all appear
+    const socialCycle: Array<'tiktok' | 'instagram' | 'facebook'> = ['tiktok', 'instagram', 'facebook'];
+    const searchedCreators: SocialDiscoveryCreator[] = [];
+    const seenCreatorKeys = new Set<string>();
+    const countsByPlat: Record<'tiktok' | 'instagram' | 'facebook', number> = {
+      tiktok: 0,
+      instagram: 0,
+      facebook: 0,
+    };
+
+    for (const u of matchedRawUsers) {
+      const k = u.uniqueId.toLowerCase();
+      if (seenCreatorKeys.has(k)) continue;
+      seenCreatorKeys.add(k);
+
+      let assigned = seedPlatforms.get(k);
+      if (!assigned) {
+        const minC = Math.min(countsByPlat.tiktok, countsByPlat.instagram, countsByPlat.facebook);
+        const candidates = socialCycle.filter((p) => countsByPlat[p] === minC);
+        assigned = candidates[stableHashInt(k) % candidates.length];
+        seedPlatforms.set(k, assigned);
+      }
+      countsByPlat[assigned] += 1;
+      const prefix = assigned === 'tiktok' ? 'tk' : assigned === 'instagram' ? 'ig' : 'fb';
+      searchedCreators.push({
+        id: `${prefix}_${u.id}`,
+        source: assigned,
+        displayName: u.nickname,
+        username: u.uniqueId,
+        avatar: u.avatar,
+        bio: u.bio,
+        followersCount: u.followers,
+        videoCount: u.videoCount,
+        isVerified: u.verified,
+      });
+    }
+
+    const built = buildSocialPostsAndCreatorsFromRaw(rawVideoRows, seedPlatforms);
+    if (built.prewarmUrls.length > 0) {
+      void prewarmStreamHeadsBatch(built.prewarmUrls.slice(0, 8), 3);
+    }
+
+    // Merge built live posts + local discovery matches, balanced 1:1:1
+    const allSocialPosts: Post[] = [];
+    const seenPostUids = new Set<string>();
+    const addPost = (p: Post) => {
+      const uid = String(p.externalId || p.id);
+      if (!uid || seenPostUids.has(uid)) return;
+      seenPostUids.add(uid);
+      allSocialPosts.push(p);
+    };
+    built.posts.forEach(addPost);
+    poolLocal.posts.forEach(addPost);
+
+    const tkPosts = allSocialPosts.filter((p) => p.source === 'tiktok');
+    const igPosts = allSocialPosts.filter((p) => p.source === 'instagram');
+    const fbPosts = allSocialPosts.filter((p) => p.source === 'facebook');
+    const balancedPosts: Post[] = [];
+    const maxLen = Math.max(tkPosts.length, igPosts.length, fbPosts.length);
+    for (let i = 0; i < maxLen; i++) {
+      if (i < tkPosts.length) balancedPosts.push(tkPosts[i]);
+      if (i < igPosts.length) balancedPosts.push(igPosts[i]);
+      if (i < fbPosts.length) balancedPosts.push(fbPosts[i]);
+    }
+
+    // Merge searched creators + built creators + local pool creators evenly 1:1:1
+    const mergedCreators: SocialDiscoveryCreator[] = [];
+    const seenCId = new Set<string>();
+    const addCr = (c: SocialDiscoveryCreator) => {
+      const uk = `${c.source}:${(c.username || c.id).toLowerCase()}`;
+      if (seenCId.has(uk)) return;
+      seenCId.add(uk);
+      mergedCreators.push(c);
+    };
+    searchedCreators.forEach(addCr);
+    poolLocal.creators.forEach(addCr);
+    built.creators.forEach(addCr);
+
+    const tkCr = mergedCreators.filter((c) => c.source === 'tiktok');
+    const igCr = mergedCreators.filter((c) => c.source === 'instagram');
+    const fbCr = mergedCreators.filter((c) => c.source === 'facebook');
+    const balancedCreators: SocialDiscoveryCreator[] = [];
+    const maxCr = Math.max(tkCr.length, igCr.length, fbCr.length);
+    for (let i = 0; i < maxCr; i++) {
+      if (i < tkCr.length) balancedCreators.push(tkCr[i]);
+      if (i < igCr.length) balancedCreators.push(igCr[i]);
+      if (i < fbCr.length) balancedCreators.push(fbCr[i]);
+    }
+
+    if (balancedPosts.length > 0 || balancedCreators.length > 0) {
+      if (socialLiveSearchCache.size >= 80) {
+        const oldest = socialLiveSearchCache.keys().next().value;
+        if (oldest) socialLiveSearchCache.delete(oldest);
+      }
+      socialLiveSearchCache.set(cacheKey, {
+        fetchedAt: Date.now(),
+        posts: balancedPosts,
+        creators: balancedCreators,
+      });
+    }
+
+    return {
+      posts: balancedPosts.slice(0, limit),
+      creators: balancedCreators.slice(0, limit),
+    };
+  })().finally(() => {
+    socialLiveSearchInflight.delete(cacheKey);
+  });
+
+  socialLiveSearchInflight.set(cacheKey, task);
+  return task;
 }
 
 

@@ -134,9 +134,9 @@ export const PostCard: React.FC<PostCardProps> = ({
   const { isOnline } = useOfflineConnectivity();
   const resolvedVideoUrl = useOfflineMediaSrc(
     post.mediaType === 'video' ? post.mediaUrl : undefined,
-    false
+    Boolean(post.mediaUrl)
   );
-  const resolvedThumbUrl = useOfflineMediaSrc(post.thumbnailUrl, false);
+  const resolvedThumbUrl = useOfflineMediaSrc(post.thumbnailUrl, !isOnline);
   const offlineVault = useOfflineVaultState();
   const isVideoPost = post.mediaType === 'video' || post.source === 'youtube';
   const dubKey = post.externalId || post.id;

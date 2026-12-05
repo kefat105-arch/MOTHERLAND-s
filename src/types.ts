@@ -276,6 +276,21 @@ export interface LongVideo {
   };
 }
 
+export interface SearchAccountResult {
+  id: string;
+  source: PlatformSource;
+  displayName: string;
+  username: string;
+  avatar: string;
+  bio?: string;
+  isVerified?: boolean;
+  channelId?: string;
+  userId?: string;
+  followerCount?: number;
+  subscriberCount?: string;
+  videoCount?: number;
+}
+
 export interface YouTubeOAuthChannel {
   id: string;
   title: string;

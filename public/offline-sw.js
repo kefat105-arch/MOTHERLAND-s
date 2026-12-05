@@ -1,7 +1,7 @@
-// MOTHERLAND Lightweight Offline Service Worker (handles app shell, instant feeds, and offline media playback)
-const SHELL_CACHE = 'motherland-app-shell-v2';
+// MOTHERLAND Lightweight Offline Service Worker (handles instant app shell, sleeping-server / offline feeds, and offline media playback)
+const SHELL_CACHE = 'motherland-app-shell-v3';
 const MEDIA_CACHE = 'motherland-offline-media-v1';
-const API_CACHE = 'motherland-api-feed-v2';
+const API_CACHE = 'motherland-api-feed-v3';
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
@@ -13,8 +13,33 @@ self.addEventListener('install', (event) => {
 });
 
 self.addEventListener('activate', (event) => {
-  event.waitUntil(self.clients.claim());
+  event.waitUntil(
+    Promise.all([
+      self.clients.claim(),
+      caches.keys().then((keys) =>
+        Promise.all(
+          keys
+            .filter(
+              (k) =>
+                (k.startsWith('motherland-app-shell-') && k !== SHELL_CACHE) ||
+                (k.startsWith('motherland-api-feed-') && k !== API_CACHE)
+            )
+            .map((k) => caches.delete(k))
+        )
+      ),
+    ])
+  );
 });
+
+async function fetchWithTimeout(request, timeoutMs = 4000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(request, { signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 async function buildRangeResponse(request, cachedResponse) {
   const rangeHeader = request.headers.get('range');
@@ -64,7 +89,7 @@ self.addEventListener('fetch', (event) => {
   if (url.protocol !== 'http:' && url.protocol !== 'https:') return;
   if (url.pathname.startsWith('/ws') || (url.searchParams.has('t') && url.pathname.includes('@vite'))) return;
 
-  // 1. Uploaded & Offline Media Video Files: Network-first with zero pre-CacheStorage delay on live Range chunks
+  // 1. Uploaded & Offline Media Video Files: Serve from MediaCache immediately if already saved, else fetch & pass through
   if (
     url.pathname.startsWith('/uploads/') ||
     url.pathname.startsWith('/api/media/') ||
@@ -72,23 +97,27 @@ self.addEventListener('fetch', (event) => {
   ) {
     event.respondWith(
       (async () => {
+        const mediaCache = await caches.open(MEDIA_CACHE);
+        const cacheKey = url.pathname + url.search;
+        const preCached =
+          (await mediaCache.match(cacheKey)) ||
+          (await mediaCache.match(url.pathname)) ||
+          (await mediaCache.match(req));
+
+        // If navigator is explicitly offline or range-request hits already cached asset, serve straight from disk at 0ms
+        if (preCached && self.navigator && self.navigator.onLine === false) {
+          return buildRangeResponse(req, preCached);
+        }
+
         try {
           const networkRes = await fetch(req);
           if (networkRes && networkRes.status === 200 && !req.headers.get('range')) {
-            const mediaCache = await caches.open(MEDIA_CACHE);
-            const cacheKey = url.pathname + url.search;
             mediaCache.put(cacheKey, networkRes.clone()).catch(() => {});
           }
           return networkRes;
         } catch {
-          const mediaCache = await caches.open(MEDIA_CACHE);
-          const cacheKey = url.pathname + url.search;
-          const cached =
-            (await mediaCache.match(cacheKey)) ||
-            (await mediaCache.match(url.pathname)) ||
-            (await mediaCache.match(req));
-          if (cached) {
-            return buildRangeResponse(req, cached);
+          if (preCached) {
+            return buildRangeResponse(req, preCached);
           }
           return new Response('Offline media unavailable', { status: 503 });
         }
@@ -97,7 +126,7 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // 2. Read-only Feed APIs (Posts, Stories, Videos, Mixed Social, Live)
+  // 2. Read-only Feed APIs: fast network timeout + seamless cached fallback when sleeping/offline
   if (
     url.origin === self.location.origin &&
     (url.pathname === '/api/posts' ||
@@ -112,9 +141,15 @@ self.addEventListener('fetch', (event) => {
       (async () => {
         const apiCache = await caches.open(API_CACHE);
         try {
-          const res = await fetch(req);
+          const res = await fetchWithTimeout(req, 5500);
           if (res && res.ok) {
             apiCache.put(req, res.clone()).catch(() => {});
+            return res;
+          }
+          // If server is waking up (502/503/504), serve cached feed immediately if available
+          if (res && res.status >= 500) {
+            const cached = await apiCache.match(req);
+            if (cached) return cached;
           }
           return res;
         } catch {
@@ -135,15 +170,23 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // 3. App Shell & Static Assets (Same-Origin NetworkFirst so dev + offline reload both work)
+  // 3. App Shell & Static Assets: Fast timeout NetworkFirst with cached app-shell instant fallback
   if (url.origin === self.location.origin) {
     event.respondWith(
       (async () => {
         const shellCache = await caches.open(SHELL_CACHE);
         try {
-          const res = await fetch(req);
+          const res = await fetchWithTimeout(req, req.mode === 'navigate' ? 3000 : 4500);
           if (res && res.status === 200) {
             shellCache.put(req, res.clone()).catch(() => {});
+            return res;
+          }
+          if (res && res.status >= 500) {
+            const cached = await shellCache.match(req);
+            if (cached) return cached;
+            if (req.mode === 'navigate') {
+              return (await shellCache.match('/')) || (await shellCache.match('/index.html')) || res;
+            }
           }
           return res;
         } catch {

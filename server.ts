@@ -109,6 +109,7 @@ import {
 } from './src/server/recommendationEngine.ts';
 import {
   getOfflinePlayablePackCatalog,
+  prewarmOfflinePackCatalog,
   searchHelperBdCatalog,
   resolveSocialMediaVideo,
   proxyHelperBdStream,
@@ -116,6 +117,7 @@ import {
   looksLikeUrl,
   isSafeExternalMediaUrl,
   searchSocialDiscoveryPool,
+  searchLiveSocialByQuery,
   fetchMixedSocialDiscoveryFeed,
   expandMixedSocialDiscoveryPool,
   fetchSocialCreatorProfileAndVideos,
@@ -1338,16 +1340,16 @@ function parseDurationTextSeconds(durText?: string): number {
   return parts[0] || 0;
 }
 
-const ytWebSearchCache = new Map<string, { items: any[]; expiresAt: number }>();
+const ytWebSearchCache = new Map<string, { items: any[]; channels: any[]; expiresAt: number }>();
 
 async function searchYouTubeWebRich(
   query: string,
   pageNum = 1,
   pageSize = 15,
   videoDuration = ''
-): Promise<{ items: any[]; videoIds: string[]; nextPageToken: string | null }> {
+): Promise<{ items: any[]; channels: any[]; videoIds: string[]; nextPageToken: string | null }> {
   const cleanQuery = String(query || '').trim();
-  if (!cleanQuery) return { items: [], videoIds: [], nextPageToken: null };
+  if (!cleanQuery) return { items: [], channels: [], videoIds: [], nextPageToken: null };
 
   const directId = extractYouTubeVideoId(cleanQuery);
   if (directId) {
@@ -1366,6 +1368,7 @@ async function searchYouTubeWebRich(
           stats: { views: 0, likes: 0, comments: 0 },
         },
       ],
+      channels: [],
       videoIds: [directId],
       nextPageToken: null,
     };
@@ -1374,6 +1377,7 @@ async function searchYouTubeWebRich(
   const cacheKey = `${cleanQuery.toLowerCase()}__${videoDuration}`;
   const cached = ytWebSearchCache.get(cacheKey);
   let allItems: any[] = cached && cached.expiresAt > Date.now() ? cached.items : [];
+  let allChannels: any[] = cached && cached.expiresAt > Date.now() ? cached.channels : [];
 
   if (allItems.length === 0) {
     try {
@@ -1392,7 +1396,9 @@ async function searchYouTubeWebRich(
         const html = await response.text();
         const match = html.match(/var ytInitialData\s*=\s*(\{[\s\S]*?\});\s*<\/script>/);
         const found: any[] = [];
+        const foundChannels: any[] = [];
         const seenIds = new Set<string>();
+        const seenChannelIds = new Set<string>();
 
         if (match && match[1]) {
           try {
@@ -1497,6 +1503,47 @@ async function searchYouTubeWebRich(
                   });
                 }
               }
+              if (node.channelRenderer && node.channelRenderer.channelId) {
+                const cr = node.channelRenderer;
+                const chId = String(cr.channelId);
+                if (!seenChannelIds.has(chId)) {
+                  seenChannelIds.add(chId);
+                  const chTitle =
+                    cr.title?.simpleText ||
+                    cr.title?.runs?.map((r: any) => r.text).join('') ||
+                    'YouTube Channel';
+                  const canonUrl = String(
+                    cr.navigationEndpoint?.browseEndpoint?.canonicalBaseUrl || ''
+                  ).trim();
+                  const subText =
+                    cr.subscriberCountText?.simpleText ||
+                    cr.subscriberCountText?.runs?.map((r: any) => r.text).join('') ||
+                    '';
+                  const thumbs = cr.thumbnail?.thumbnails || [];
+                  const rawAvatar = String(thumbs[thumbs.length - 1]?.url || thumbs[0]?.url || '');
+                  const avatar = rawAvatar.startsWith('//') ? `https:${rawAvatar}` : rawAvatar;
+                  const desc =
+                    cr.descriptionSnippet?.runs?.map((r: any) => r.text).join('') || '';
+                  const cleanHandle = canonUrl
+                    ? canonUrl.replace(/^\/+@?/, '').replace(/^c\//, '')
+                    : chTitle.toLowerCase().replace(/[^a-z0-9._]+/g, '');
+                  const subLabel =
+                    subText && !subText.startsWith('@')
+                      ? subText
+                      : cr.videoCountText?.simpleText || 'YouTube Channel';
+                  foundChannels.push({
+                    id: chId,
+                    channelId: chId,
+                    source: 'youtube' as const,
+                    displayName: String(chTitle).trim(),
+                    username: cleanHandle || chId,
+                    avatar,
+                    bio: String(desc).trim(),
+                    subscriberCount: subLabel,
+                    isVerified: Boolean(cr.ownerBadges?.length),
+                  });
+                }
+              }
               for (const key of Object.keys(node)) {
                 walk(node[key]);
               }
@@ -1525,13 +1572,14 @@ async function searchYouTubeWebRich(
           }
         }
 
-        if (found.length > 0) {
+        if (found.length > 0 || foundChannels.length > 0) {
           allItems = found;
+          allChannels = foundChannels;
           if (ytWebSearchCache.size > 150) {
             const firstKey = ytWebSearchCache.keys().next().value;
             if (firstKey) ytWebSearchCache.delete(firstKey);
           }
-          ytWebSearchCache.set(cacheKey, { items: allItems, expiresAt: Date.now() + 5 * 60 * 1000 });
+          ytWebSearchCache.set(cacheKey, { items: allItems, channels: allChannels, expiresAt: Date.now() + 5 * 60 * 1000 });
         }
       }
     } catch (err) {
@@ -1544,6 +1592,7 @@ async function searchYouTubeWebRich(
   const hasMore = start + sliced.length < allItems.length;
   return {
     items: sliced,
+    channels: allChannels.slice(0, 8),
     videoIds: sliced.map((it) => it.youtubeId).filter(Boolean),
     nextPageToken: hasMore ? `dyn_${pageNum + 1}` : null,
   };
@@ -1782,18 +1831,44 @@ app.get('/api/youtube/search', async (req: Request, res: Response) => {
   }
 });
 
-// Unified Cross-Platform MOTHERLAND Search (Exact Query Match across YouTube, TikTok/IG/FB Pool, Native Videos/Shorts/Posts & Real Users)
+// Unified Cross-Platform MOTHERLAND Search (Exact Query Match across YouTube, TikTok, Instagram, Facebook & MOTHERLAND — Videos + Multi-Platform Accounts)
+const unifiedSearchCache = new Map<string, { at: number; body: any }>();
+
+function withSearchTimeout<T>(promise: Promise<T>, fallback: T, ms = 4200): Promise<T> {
+  return Promise.race([
+    promise.catch(() => fallback),
+    new Promise<T>((resolve) => setTimeout(() => resolve(fallback), ms)),
+  ]);
+}
+
 app.get('/api/search/all', ah(async (req: Request, res: Response) => {
   const q = String(req.query.q || '').trim();
+  const emptyCounts = { motherland: 0, youtube: 0, tiktok: 0, instagram: 0, facebook: 0 };
   if (!q) {
-    return res.json({ videos: [], shorts: [], posts: [], people: [] });
+    return res.json({
+      videos: [],
+      shorts: [],
+      posts: [],
+      people: [],
+      accounts: [],
+      accountPlatformCounts: emptyCounts,
+      videoPlatformCounts: emptyCounts,
+      queryLooksLikeName: false,
+    });
   }
 
   const lower = q.toLowerCase();
+  const cachedHit = unifiedSearchCache.get(lower);
+  if (cachedHit && Date.now() - cachedHit.at < 90 * 1000) {
+    return res.json(cachedHit.body);
+  }
+
+  const cleanHandleQuery = lower.replace(/^@/, '');
   const tokens = lower.split(/\s+/).filter((t) => t.length >= 2);
   const scoreText = (haystack: string): number => {
     const h = haystack.toLowerCase();
     if (h.includes(lower)) return 100;
+    if (cleanHandleQuery && h.includes(cleanHandleQuery)) return 95;
     if (tokens.length === 0) return 0;
     let hits = 0;
     for (const t of tokens) {
@@ -1810,8 +1885,17 @@ app.get('/api/search/all', ah(async (req: Request, res: Response) => {
     void db.recordRecommendationSignal(reqUserId, { signalType: 'search', searchQuery: q }).catch(() => {});
   }
 
-  const [ytWeb, longVideos, shortVideos, allPosts, allUsers, onlineIds] = await Promise.all([
-    searchYouTubeWebRich(q, 1, 14).catch(() => ({ items: [], videoIds: [], nextPageToken: null })),
+  const [ytWeb, liveSocial, longVideos, shortVideos, allPosts, allUsers, onlineIds] = await Promise.all([
+    withSearchTimeout(
+      searchYouTubeWebRich(q, 1, 14),
+      { items: [], channels: [], videoIds: [], nextPageToken: null },
+      4200
+    ),
+    withSearchTimeout(
+      searchLiveSocialByQuery(q, 24),
+      { posts: [] as Post[], creators: [] as SocialDiscoveryCreator[] },
+      6200
+    ),
     db.getLongVideos(),
     db.getShortVideos(),
     db.getAllPosts(),
@@ -1819,16 +1903,24 @@ app.get('/api/search/all', ah(async (req: Request, res: Response) => {
     getOnlineUserIds().catch(() => new Set<string>()),
   ]);
 
-  let ytVideos = ytWeb.items;
-  if (ytWeb.videoIds.length > 0) {
+  let ytVideos: LongVideo[] = ytWeb.items as LongVideo[];
+  if (ytWeb.videoIds.length > 0 && ytVideos.length < 8) {
     try {
-      const statsData = await fetchFromYouTubeApi('videos', {
-        part: 'snippet,contentDetails,statistics',
-        id: ytWeb.videoIds.join(','),
-      });
+      const statsData = await withSearchTimeout(
+        fetchFromYouTubeApi('videos', {
+          part: 'snippet,contentDetails,statistics',
+          id: ytWeb.videoIds.join(','),
+        }),
+        null as any,
+        2500
+      );
       if (statsData?.items?.length) {
-        const enriched = await enrichVideoItemsWithChannelMeta(statsData.items.map(mapYouTubeVideoDetailsToItem));
-        ytVideos = enriched;
+        const enriched = await withSearchTimeout(
+          enrichVideoItemsWithChannelMeta(statsData.items.map(mapYouTubeVideoDetailsToItem)),
+          [] as any[],
+          2500
+        );
+        if (enriched.length > 0) ytVideos = enriched as unknown as LongVideo[];
       }
     } catch {
       // Keep ytWeb.items directly without failing
@@ -1853,73 +1945,185 @@ app.get('/api/search/all', ah(async (req: Request, res: Response) => {
     .sort((a, b) => b.score - a.score)
     .map((x) => x.s);
 
-  const socialPoolMatches = searchSocialDiscoveryPool(q, 18);
   const socialShortMatches: ShortVideo[] = [];
-  const socialVideoMatches: LongVideo[] = [];
-  for (const p of socialPoolMatches.posts) {
+  const socialLongMatches: LongVideo[] = [];
+  for (const p of liveSocial.posts) {
     if (p.mediaType === 'video' && p.mediaUrl) {
-      if (p.mediaAspectRatio === '9:16') {
-        socialShortMatches.push({
-          id: p.id,
-          source: p.source,
-          videoUrl: p.mediaUrl,
-          thumbnailUrl: p.thumbnailUrl || '',
-          title: p.content,
-          caption: p.content,
-          durationSeconds: parseDurationTextSeconds(p.videoDuration) || 25,
-          aspectRatio: '9:16',
-          hashtags: p.hashtags || [],
-          creator: {
-            id: p.author.id,
-            name: p.author.displayName,
-            username: p.author.username,
-            avatar: p.author.avatar,
-            isVerified: p.author.isVerified,
-          },
-          stats: {
-            likes: p.stats?.likes || 0,
-            comments: p.stats?.comments || 0,
-            shares: p.stats?.shares || 0,
-            views: p.stats?.views || 0,
-          },
-          createdAt: p.createdAt,
-        });
-      } else {
-        socialVideoMatches.push({
-          id: p.id,
-          source: p.source,
-          videoUrl: p.mediaUrl,
-          thumbnailUrl: p.thumbnailUrl || '',
-          title: p.content,
-          description: p.content,
-          duration: p.videoDuration || '0:30',
-          channel: {
-            id: p.author.id,
-            title: p.author.displayName,
-            avatar: p.author.avatar,
-            isVerified: p.author.isVerified,
-          },
-          stats: {
-            views: p.stats?.views || 0,
-            likes: p.stats?.likes || 0,
-            comments: p.stats?.comments || 0,
-          },
-          publishedAt: p.createdAt,
-        });
-      }
+      socialShortMatches.push({
+        id: p.id,
+        source: p.source,
+        videoUrl: p.mediaUrl,
+        thumbnailUrl: p.thumbnailUrl || '',
+        title: p.content,
+        caption: p.content,
+        durationSeconds: parseDurationTextSeconds(p.videoDuration) || 25,
+        aspectRatio: '9:16',
+        hashtags: p.hashtags || [],
+        creator: {
+          id: p.author.id,
+          name: p.author.displayName,
+          username: p.author.username,
+          avatar: p.author.avatar,
+          isVerified: p.author.isVerified,
+        },
+        stats: {
+          likes: p.stats?.likes || 0,
+          comments: p.stats?.comments || 0,
+          shares: p.stats?.shares || 0,
+          views: p.stats?.views || 0,
+        },
+        createdAt: p.createdAt,
+      });
+
+      // Also expose every matched TikTok/Instagram/Facebook video inside Videos & All tabs so search results are never YouTube-only
+      socialLongMatches.push({
+        id: p.id,
+        source: p.source,
+        videoUrl: p.mediaUrl,
+        thumbnailUrl: p.thumbnailUrl || '',
+        title: p.content,
+        description: p.content,
+        duration: p.videoDuration || '0:30',
+        channel: {
+          id: p.author.id,
+          title: p.author.displayName,
+          avatar: p.author.avatar,
+          isVerified: p.author.isVerified,
+        },
+        stats: {
+          views: p.stats?.views || 0,
+          likes: p.stats?.likes || 0,
+          comments: p.stats?.comments || 0,
+        },
+        publishedAt: p.createdAt,
+      });
     }
   }
 
-  const matchedPosts: Post[] = [];
+  // Also include native MOTHERLAND video posts matching the query inside Videos
+  const matchedNativePosts: Post[] = [];
   for (const p of allPosts) {
     if (!(await db.canViewerSeePost(currentUserId, p))) continue;
     const sc = scoreText(`${p.content || ''} ${p.author?.displayName || ''} ${p.author?.username || ''}`);
     if (sc > 0) {
-      matchedPosts.push(await db.hydratePostForUser(p, currentUserId));
+      const hydrated = await db.hydratePostForUser(p, currentUserId);
+      matchedNativePosts.push(hydrated);
+      if (hydrated.mediaType === 'video' && hydrated.mediaUrl) {
+        matchedNativeLong.push({
+          id: hydrated.id,
+          source: hydrated.source || 'motherland',
+          videoUrl: hydrated.mediaUrl,
+          thumbnailUrl: hydrated.thumbnailUrl || '',
+          title: hydrated.content || `${hydrated.author.displayName} Video`,
+          description: hydrated.content || '',
+          duration: hydrated.videoDuration || '0:30',
+          channel: {
+            id: hydrated.author.id,
+            title: hydrated.author.displayName,
+            avatar: hydrated.author.avatar,
+            isVerified: hydrated.author.isVerified,
+          },
+          stats: {
+            views: hydrated.stats?.views || 0,
+            likes: hydrated.stats?.likes || 0,
+            comments: hydrated.stats?.comments || 0,
+          },
+          publishedAt: hydrated.createdAt,
+        });
+      }
     }
-    if (matchedPosts.length >= 16) break;
+    if (matchedNativePosts.length >= 16) break;
   }
 
+  // Interleave ALL platforms cleanly in videos: MOTHERLAND -> YouTube -> TikTok -> Instagram -> Facebook
+  const ytBucket = ytVideos.slice(0, 12);
+  const tkVideoBucket = socialLongMatches.filter((v) => v.source === 'tiktok');
+  const igVideoBucket = socialLongMatches.filter((v) => v.source === 'instagram');
+  const fbVideoBucket = socialLongMatches.filter((v) => v.source === 'facebook');
+  const mlVideoBucket = matchedNativeLong;
+
+  const mixedVideos: LongVideo[] = [];
+  const seenVidKey = new Set<string>();
+  const pushVid = (v: LongVideo | undefined) => {
+    if (!v || !v.id || seenVidKey.has(v.id)) return;
+    seenVidKey.add(v.id);
+    mixedVideos.push(v);
+  };
+  const maxVideoRounds = Math.max(
+    mlVideoBucket.length,
+    ytBucket.length,
+    tkVideoBucket.length,
+    igVideoBucket.length,
+    fbVideoBucket.length
+  );
+  for (let i = 0; i < maxVideoRounds && mixedVideos.length < 36; i++) {
+    if (i < mlVideoBucket.length) pushVid(mlVideoBucket[i]);
+    if (i < ytBucket.length) pushVid(ytBucket[i]);
+    if (i < tkVideoBucket.length) pushVid(tkVideoBucket[i]);
+    if (i < igVideoBucket.length) pushVid(igVideoBucket[i]);
+    if (i < fbVideoBucket.length) pushVid(fbVideoBucket[i]);
+  }
+
+  // Also include YouTube Shorts inside Shorts alongside TikTok / Instagram / Facebook / MOTHERLAND
+  const ytShortItems: ShortVideo[] = ytVideos
+    .filter((v: any) => {
+      const dur = Number(v.durationSeconds || parseDurationTextSeconds(v.duration) || 0);
+      return dur > 0 && dur <= 65;
+    })
+    .slice(0, 6)
+    .map((v: any) => ({
+      id: v.id,
+      source: 'youtube' as const,
+      youtubeId: v.youtubeId || v.id,
+      videoUrl: '',
+      thumbnailUrl: v.thumbnailUrl || '',
+      title: v.title,
+      caption: v.title,
+      hashtags: ['Shorts'],
+      durationSeconds: Number(v.durationSeconds || 45),
+      aspectRatio: '9:16',
+      creator: {
+        id: v.channel?.id || 'yt',
+        name: v.channel?.title || 'YouTube',
+        username: (v.channel?.title || 'youtube').toLowerCase().replace(/\s+/g, ''),
+        avatar: v.channel?.avatar || '',
+        isVerified: v.channel?.isVerified,
+      },
+      stats: {
+        likes: v.stats?.likes || 0,
+        comments: v.stats?.comments || 0,
+        shares: 0,
+        views: v.stats?.views || 0,
+      },
+      createdAt: v.publishedAt || new Date().toISOString(),
+    }));
+
+  const tkShorts = socialShortMatches.filter((s) => s.source === 'tiktok');
+  const igShorts = socialShortMatches.filter((s) => s.source === 'instagram');
+  const fbShorts = socialShortMatches.filter((s) => s.source === 'facebook');
+  const mixedShorts: ShortVideo[] = [];
+  const seenShortId = new Set<string>();
+  const pushShort = (s: ShortVideo | undefined) => {
+    if (!s || !s.id || seenShortId.has(s.id)) return;
+    seenShortId.add(s.id);
+    mixedShorts.push(s);
+  };
+  const maxShortRounds = Math.max(
+    matchedNativeShorts.length,
+    tkShorts.length,
+    igShorts.length,
+    fbShorts.length,
+    ytShortItems.length
+  );
+  for (let i = 0; i < maxShortRounds && mixedShorts.length < 30; i++) {
+    if (i < matchedNativeShorts.length) pushShort(matchedNativeShorts[i]);
+    if (i < tkShorts.length) pushShort(tkShorts[i]);
+    if (i < igShorts.length) pushShort(igShorts[i]);
+    if (i < fbShorts.length) pushShort(fbShorts[i]);
+    if (i < ytShortItems.length) pushShort(ytShortItems[i]);
+  }
+
+  // Unified Multi-Platform Account Results (MOTHERLAND + YouTube + TikTok + Instagram + Facebook)
   const matchingUsers: UserAccount[] = [];
   for (const u of allUsers) {
     const sc = scoreText(`${u.displayName} ${u.username} ${u.bio || ''}`);
@@ -1931,12 +2135,113 @@ app.get('/api/search/all', ah(async (req: Request, res: Response) => {
     matchingUsers.slice(0, 15).map((u) => db.toPublicProfile(u, currentUserId, onlineIds))
   );
 
-  res.json({
-    videos: [...matchedNativeLong, ...socialVideoMatches, ...ytVideos],
-    shorts: [...matchedNativeShorts, ...socialShortMatches],
-    posts: [...matchedPosts, ...socialPoolMatches.posts].slice(0, 20),
-    people,
+  const mlAccountBucket = people.map((u) => ({
+    id: u.id,
+    userId: u.id,
+    source: 'motherland' as const,
+    displayName: u.displayName,
+    username: u.username,
+    avatar: u.avatar || '',
+    bio: u.bio || '',
+    isVerified: Boolean(u.isVerified),
+    followerCount: u.followersCount || 0,
+  }));
+
+  const ytChannelSeen = new Set<string>();
+  const ytAccountBucket: any[] = [];
+  for (const ch of ytWeb.channels || []) {
+    if (!ch?.id || ytChannelSeen.has(ch.id)) continue;
+    ytChannelSeen.add(ch.id);
+    ytAccountBucket.push(ch);
+  }
+  if (ytAccountBucket.length < 3) {
+    for (const v of ytVideos) {
+      const cid = String(v.channel?.id || '').trim();
+      const cTitle = String(v.channel?.title || '').trim();
+      if (!cid || !cTitle || cTitle === 'YouTube' || ytChannelSeen.has(cid)) continue;
+      ytChannelSeen.add(cid);
+      ytAccountBucket.push({
+        id: cid,
+        channelId: cid,
+        source: 'youtube' as const,
+        displayName: cTitle,
+        username: cTitle.toLowerCase().replace(/[^a-z0-9._]+/g, ''),
+        avatar: v.channel?.avatar || '',
+        subscriberCount: v.channel?.subscriberCount || 'YouTube Channel',
+        isVerified: Boolean(v.channel?.isVerified),
+      });
+      if (ytAccountBucket.length >= 6) break;
+    }
+  }
+
+  const tkAccountBucket = liveSocial.creators.filter((c) => c.source === 'tiktok');
+  const igAccountBucket = liveSocial.creators.filter((c) => c.source === 'instagram');
+  const fbAccountBucket = liveSocial.creators.filter((c) => c.source === 'facebook');
+
+  const accounts: any[] = [];
+  const seenAccKey = new Set<string>();
+  const pushAccount = (a: any) => {
+    if (!a) return;
+    const key = `${a.source}:${String(a.username || a.id || '').toLowerCase()}`;
+    if (seenAccKey.has(key)) return;
+    seenAccKey.add(key);
+    accounts.push(a);
+  };
+  const maxAccRounds = Math.max(
+    mlAccountBucket.length,
+    ytAccountBucket.length,
+    tkAccountBucket.length,
+    igAccountBucket.length,
+    fbAccountBucket.length
+  );
+  for (let i = 0; i < maxAccRounds && accounts.length < 32; i++) {
+    if (i < mlAccountBucket.length) pushAccount(mlAccountBucket[i]);
+    if (i < ytAccountBucket.length) pushAccount(ytAccountBucket[i]);
+    if (i < tkAccountBucket.length) pushAccount(tkAccountBucket[i]);
+    if (i < igAccountBucket.length) pushAccount(igAccountBucket[i]);
+    if (i < fbAccountBucket.length) pushAccount(fbAccountBucket[i]);
+  }
+
+  const countBySource = <T extends { source?: string }>(arr: T[]) => ({
+    motherland: arr.filter((x) => !x.source || x.source === 'motherland').length,
+    youtube: arr.filter((x) => x.source === 'youtube').length,
+    tiktok: arr.filter((x) => x.source === 'tiktok').length,
+    instagram: arr.filter((x) => x.source === 'instagram').length,
+    facebook: arr.filter((x) => x.source === 'facebook').length,
   });
+
+  const hasExactAccountMatch = accounts.some((a) => {
+    const dn = String(a.displayName || '').toLowerCase();
+    const un = String(a.username || '').toLowerCase();
+    return dn === lower || un === cleanHandleQuery || dn.startsWith(lower) || un.startsWith(cleanHandleQuery);
+  });
+  const queryLooksLikeName = Boolean(
+    accounts.length > 0 &&
+      (hasExactAccountMatch || (tokens.length <= 3 && accounts.length >= 2))
+  );
+
+  const responseBody = {
+    videos: mixedVideos,
+    shorts: mixedShorts,
+    posts: [...matchedNativePosts, ...liveSocial.posts].slice(0, 24),
+    people,
+    accounts,
+    accountPlatformCounts: countBySource(accounts),
+    videoPlatformCounts: countBySource(mixedVideos),
+    queryLooksLikeName,
+  };
+  if (
+    responseBody.videos.length > 0 ||
+    responseBody.shorts.length > 0 ||
+    responseBody.accounts.length > 0
+  ) {
+    if (unifiedSearchCache.size >= 60) {
+      const oldestKey = unifiedSearchCache.keys().next().value;
+      if (oldestKey) unifiedSearchCache.delete(oldestKey);
+    }
+    unifiedSearchCache.set(lower, { at: Date.now(), body: responseBody });
+  }
+  res.json(responseBody);
 }));
 
 // Progressive Non-Repeating YouTube & Shorts Feed (Seeded fresh rotation + personalized signals + >200 item pagination + 7-day watch suppression)
@@ -4516,6 +4821,109 @@ app.delete('/api/media/:idOrFilename', ah(async (req: Request, res: Response) =>
 // MOTHERLAND CORE SOCIAL API
 // ==========================================
 
+// Check whether the single Founder & Owner account still needs one-time first-run setup
+app.get('/api/auth/founder-status', ah(async (_req: Request, res: Response) => {
+  const allUsers = await db.getAllUsers();
+  const hasOwner = allUsers.some((u) => u.role === 'owner' && !u.deactivated);
+  res.json({
+    hasOwner,
+    needsBootstrap: allUsers.length === 0,
+    totalUsers: allUsers.length,
+  });
+}));
+
+// Strictly one-time first-run Founder & Owner account creation (permanently locks once any user exists)
+app.post('/api/auth/bootstrap-founder', sensitiveAuthRateLimiter, ah(async (req: Request, res: Response) => {
+  const existingUsers = await db.getAllUsers();
+  if (existingUsers.length > 0) {
+    return res.status(403).json({
+      error: 'FOUNDER_ALREADY_INITIALIZED',
+      message: 'Founder & Owner account is already initialized and permanently locked.',
+    });
+  }
+
+  const body = req.body || {};
+  const rawLoginNumber = String(body.loginNumber || body.identifier || body.phoneNumber || '').trim();
+  const rawPassword = String(body.password || '');
+  const rawDisplayName = String(body.displayName || 'Founder & Owner').trim() || 'Founder & Owner';
+  const requestedUsername = String(body.username || 'founder')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_]/g, '');
+
+  const digitsOnly = rawLoginNumber.replace(/[\s\-()+]/g, '');
+  if (!rawLoginNumber || rawLoginNumber.includes('@') || /[a-zA-Z]/.test(rawLoginNumber) || digitsOnly.length < 6 || digitsOnly.length > 20) {
+    return res.status(400).json({
+      error: 'Please provide a valid non-mobile numeric Login Number (6 to 20 digits).',
+    });
+  }
+  if (!rawPassword || rawPassword.length < 4 || rawPassword.length > 128) {
+    return res.status(400).json({
+      error: 'Please enter a valid Founder password (minimum 4 characters).',
+    });
+  }
+
+  const cleanUsername =
+    requestedUsername && requestedUsername !== 'motherland' && requestedUsername.length >= 3
+      ? requestedUsername
+      : 'founder';
+  const cleanDisplayName =
+    rawDisplayName.toLowerCase() === 'motherland' ? 'Founder & Owner' : rawDisplayName.slice(0, 60);
+
+  const { hash, salt, iterations } = hashPassword(rawPassword);
+  const nowIso = new Date().toISOString();
+  const founderId = `usr_founder_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+
+  const founderAccount: UserAccount = {
+    id: founderId,
+    username: cleanUsername,
+    email: '',
+    phoneNumber: digitsOnly,
+    passwordHash: hash,
+    passwordSalt: salt,
+    passwordIterations: iterations,
+    hasPassword: true,
+    authProvider: 'password',
+    authProviders: ['password'],
+    displayName: cleanDisplayName,
+    avatar: `https://api.dicebear.com/7.x/identicon/svg?seed=${cleanUsername}`,
+    coverImage: 'https://images.unsplash.com/photo-1618005182384-a83a8bd57fbe?w=1600&auto=format&fit=crop&q=80',
+    bio: 'Official Founder & Owner',
+    joinedDate: 'December 2026',
+    isVerified: true,
+    role: 'owner',
+    isEmailVerified: false,
+    isPhoneVerified: true,
+    twoFactorEnabled: false,
+    isPrivate: false,
+    privacy: {
+      profileVisibility: 'public',
+      showOnlineStatus: true,
+      allowDirectMessages: 'everyone',
+      showContactInfo: false,
+    },
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  };
+
+  await db.createUser(founderAccount);
+  const session = await db.createSession(founderId, req.headers['user-agent'], {
+    ipAddress: req.ip,
+    authMethod: 'password',
+  });
+  setAuthCookie(res, req, session.token);
+  setRefreshCookie(res, req, session.refreshToken);
+  const publicProfile = await db.toPublicProfile(founderAccount, founderId, await getOnlineUserIds());
+
+  res.status(201).json({
+    token: session.token,
+    refreshToken: session.refreshToken,
+    sessionId: session.id,
+    user: publicProfile,
+    message: 'Founder & Owner account initialized with full security.',
+  });
+}));
+
 // Current User & Auth Endpoints
 app.post('/api/auth/register', registerRateLimiter, ah(async (req: Request, res: Response) => {
   const body = req.body || {};
@@ -4575,41 +4983,6 @@ app.post('/api/auth/register', registerRateLimiter, ah(async (req: Request, res:
   if (existingUser) {
     if (existingUser.deactivated) {
       return res.status(403).json({ error: 'This account has been deactivated.' });
-    }
-    if (existingUser.role === 'owner') {
-      const envOwnerPass = (process.env.OWNER_PASSWORD || '').trim();
-      const matchesDb = verifyPassword(
-        rawPassword,
-        existingUser.passwordHash,
-        existingUser.passwordSalt,
-        existingUser.passwordIterations
-      );
-      const matchesEnv = Boolean(envOwnerPass && rawPassword === envOwnerPass);
-      if (matchesDb || matchesEnv) {
-        if (matchesEnv && !matchesDb) {
-          const upgraded = hashPassword(rawPassword);
-          await db.updateUser(existingUser.id, {
-            passwordHash: upgraded.hash,
-            passwordSalt: upgraded.salt,
-            passwordIterations: upgraded.iterations,
-          });
-        }
-        const session = await db.createSession(existingUser.id, req.headers['user-agent'], {
-          ipAddress: req.ip,
-          authMethod: 'password',
-        });
-        setAuthCookie(res, req, session.token);
-        setRefreshCookie(res, req, session.refreshToken);
-        const publicProfile = await db.toPublicProfile(existingUser, existingUser.id, await getOnlineUserIds());
-        return res.status(200).json({
-          token: session.token,
-          refreshToken: session.refreshToken,
-          sessionId: session.id,
-          user: publicProfile,
-          message: 'Signed in successfully',
-        });
-      }
-      return res.status(401).json({ error: 'An account with this number or email already exists. Enter the correct password to sign in.' });
     }
     return res.status(400).json({ error: 'An account with this phone number or email already exists' });
   }
@@ -4881,19 +5254,18 @@ app.post('/api/auth/google', sensitiveAuthRateLimiter, ah(async (req: Request, r
     }
     const gInfo: any = await infoRes.json();
     const verifiedEmail = String(gInfo.email || '').trim().toLowerCase();
-    if (!verifiedEmail) {
-      return res.status(400).json({ error: 'Google account did not provide a verified email address' });
+    if (!verifiedEmail || gInfo.email_verified !== true) {
+      return res.status(401).json({ error: 'Google account must provide a verified email address' });
     }
 
     let user = await db.findUserByEmailOrUsername(verifiedEmail);
-    const ownerEmailEnv = (process.env.OWNER_EMAIL || '').trim().toLowerCase();
-    if (!user && ownerEmailEnv && verifiedEmail === ownerEmailEnv) {
-      user = (await db.getAllUsers()).find((u) => u.role === 'owner');
-    }
     const nowIso = new Date().toISOString();
     if (user) {
       if (user.deactivated) {
         return res.status(403).json({ error: 'This account has been deactivated.' });
+      }
+      if (user.role === 'owner' && user.googleEmail?.toLowerCase() !== verifiedEmail) {
+        return res.status(403).json({ error: 'Founder & Owner account does not allow unlinked Google sign-in.' });
       }
       const nextProviders = Array.from(
         new Set([...(user.authProviders || ['password']), 'google'])
@@ -4939,7 +5311,7 @@ app.post('/api/auth/google', sensitiveAuthRateLimiter, ah(async (req: Request, r
         joinedDate: 'November 2026',
         isVerified: false,
         role: 'user',
-        isEmailVerified: Boolean(gInfo.email_verified ?? true),
+        isEmailVerified: true,
         isPhoneVerified: false,
         twoFactorEnabled: false,
         isPrivate: false,
@@ -5066,14 +5438,13 @@ app.post('/api/auth/firebase', sensitiveAuthRateLimiter, ah(async (req: Request,
     }
 
     let user = await db.findUserByEmailOrUsername(verifiedEmail);
-    const ownerEmailEnv = (process.env.OWNER_EMAIL || '').trim().toLowerCase();
-    if (!user && ownerEmailEnv && verifiedEmail === ownerEmailEnv) {
-      user = (await db.getAllUsers()).find((u) => u.role === 'owner');
-    }
     const nowIso = new Date().toISOString();
     if (user) {
       if (user.deactivated) {
         return res.status(403).json({ error: 'This account has been deactivated.' });
+      }
+      if (user.role === 'owner' && user.googleEmail?.toLowerCase() !== verifiedEmail) {
+        return res.status(403).json({ error: 'Founder & Owner account does not allow unlinked Google sign-in.' });
       }
       const nextProviders = Array.from(
         new Set([...(user.authProviders || ['password']), 'google'])
@@ -5217,14 +5588,10 @@ app.post('/api/auth/send-otp', otpRateLimiter, ah(async (req: Request, res: Resp
   const code = String(crypto.randomInt(100000, 1000000));
   await db.setOtp(identifier, code, type || 'register');
 
-  const payload: any = {
+  res.json({
     success: true,
-    message: `6-digit verification code sent to ${identifier}`,
-  };
-  if (process.env.NODE_ENV !== 'production') {
-    payload.debugOtp = code;
-  }
-  res.json(payload);
+    message: `6-digit verification code dispatched for ${identifier}.`,
+  });
 }));
 
 app.post('/api/auth/verify-otp', otpRateLimiter, ah(async (req: Request, res: Response) => {
@@ -5248,17 +5615,18 @@ app.post('/api/auth/forgot-password', otpRateLimiter, ah(async (req: Request, re
   if (!user) {
     return res.status(404).json({ error: 'No account found matching this identifier' });
   }
+  if (user.role === 'owner') {
+    return res.status(403).json({
+      error: 'Founder & Owner account is protected and cannot be reset via unverified OTP.',
+    });
+  }
   const code = String(crypto.randomInt(100000, 1000000));
   await db.setOtp(identifier, code, 'forgot_password');
 
-  const payload: any = {
+  res.json({
     success: true,
-    message: 'Password reset OTP sent to registered contact',
-  };
-  if (process.env.NODE_ENV !== 'production') {
-    payload.debugOtp = code;
-  }
-  res.json(payload);
+    message: 'Password reset verification requested for registered contact.',
+  });
 }));
 
 app.post('/api/auth/reset-password', sensitiveAuthRateLimiter, ah(async (req: Request, res: Response) => {
@@ -5268,6 +5636,12 @@ app.post('/api/auth/reset-password', sensitiveAuthRateLimiter, ah(async (req: Re
   }
   if (String(newPassword).length < 6) {
     return res.status(400).json({ error: 'New password must be at least 6 characters' });
+  }
+  const targetUser = await db.findUserByEmailOrUsername(identifier);
+  if (targetUser?.role === 'owner') {
+    return res.status(403).json({
+      error: 'Founder & Owner account is protected and cannot be reset via OTP.',
+    });
   }
   const isValid = await db.verifyOtp(identifier, code, 'forgot_password');
   if (!isValid) {
@@ -5294,7 +5668,9 @@ app.post('/api/auth/claim-owner', sensitiveAuthRateLimiter, ah(async (req: Reque
     return res.status(503).json({ error: 'OWNER_SECRET is not configured on this server.' });
   }
 
-  if (secret !== OWNER_SECRET) {
+  const secretDigest = crypto.createHash('sha256').update(secret).digest();
+  const expectedDigest = crypto.createHash('sha256').update(OWNER_SECRET).digest();
+  if (!secret || !crypto.timingSafeEqual(secretDigest, expectedDigest)) {
     return res.status(403).json({ error: 'Invalid Owner Authorization Secret' });
   }
 
@@ -5371,12 +5747,18 @@ app.delete('/api/users/me', sensitiveAuthRateLimiter, ah(async (req: Request, re
     return res.status(403).json({ error: 'Username confirmation is required to delete your Google-linked account.' });
   }
 
+  if (user.role === 'owner' && String(confirmUsername || '').trim().toLowerCase() !== user.username.toLowerCase()) {
+    return res.status(403).json({
+      error: 'Founder & Owner deletion also requires exact username confirmation.',
+    });
+  }
+
   const deleted = await db.deleteUserAccount(user.id);
   if (!deleted.ok) {
     return res.status(404).json({ error: deleted.error || 'Account not found.' });
   }
   clearAuthCookie(res, req);
-  res.json({ success: true, message: 'Your MOTHERLAND account has been permanently deleted.' });
+  res.json({ success: true, deletedUserId: user.id, message: 'Your MOTHERLAND account has been permanently deleted.' });
 }));
 
 app.put('/api/users/profile', ah(async (req: Request, res: Response) => {
@@ -10825,9 +11207,9 @@ app.get('/api/videos/long', ah(async (req: Request, res: Response) => {
   });
 }));
 
-// Real MP4 Offline Pack Catalog (40 / 80 / 120 / 240 / 480 playable videos with zero fake stubs)
+// Real MP4 Offline Pack Catalog (40 / 80 / 180 / 240 / 400 / 500 playable videos with zero fake stubs)
 app.get('/api/offline/pack-catalog', ah(async (req: Request, res: Response) => {
-  const count = Math.min(480, Math.max(10, parseInt(String(req.query.count || '40'), 10) || 40));
+  const count = Math.min(500, Math.max(10, parseInt(String(req.query.count || '40'), 10) || 40));
   const [nativeVideos, nativeShorts, allPosts] = await Promise.all([
     db.getLongVideos(),
     db.getShortVideos(),
@@ -14574,8 +14956,8 @@ async function syncOwnerCredentialsFromEnv(): Promise<void> {
     const { hash, salt, iterations } = hashPassword(ownerPassword);
     const nowIso = new Date().toISOString();
     await db.createUser({
-      id: `usr_owner_${Date.now()}`,
-      username: 'motherland',
+      id: `usr_founder_${Date.now()}`,
+      username: 'founder',
       email: ownerEmail || '',
       googleEmail: ownerEmail || undefined,
       phoneNumber: ownerNumber || undefined,
@@ -14584,12 +14966,12 @@ async function syncOwnerCredentialsFromEnv(): Promise<void> {
       passwordIterations: iterations,
       hasPassword: true,
       authProvider: 'password',
-      authProviders: ['password', 'google'],
-      displayName: 'Motherland',
+      authProviders: ownerEmail ? ['password', 'google'] : ['password'],
+      displayName: 'Founder & Owner',
       avatar: '',
       coverImage: '',
-      bio: 'Welcome to MOTHERLAND',
-      joinedDate: 'November 2026',
+      bio: 'Official Founder & Owner',
+      joinedDate: 'December 2026',
       isVerified: true,
       role: 'owner',
       isEmailVerified: Boolean(ownerEmail),
@@ -14600,7 +14982,7 @@ async function syncOwnerCredentialsFromEnv(): Promise<void> {
         profileVisibility: 'public',
         showOnlineStatus: true,
         allowDirectMessages: 'everyone',
-        showContactInfo: true,
+        showContactInfo: false,
       },
       createdAt: nowIso,
       updatedAt: nowIso,
@@ -15911,6 +16293,11 @@ async function startServer() {
     );
     // Warm mixed social feed & creators cache immediately in background
     void fetchMixedSocialDiscoveryFeed().catch(() => {});
+    setTimeout(() => {
+      void Promise.all([db.getLongVideos(), db.getShortVideos(), db.getAllPosts()])
+        .then(([lv, sv, ps]) => prewarmOfflinePackCatalog(lv, sv, ps))
+        .catch(() => {});
+    }, 8500).unref?.();
   });
 }
 

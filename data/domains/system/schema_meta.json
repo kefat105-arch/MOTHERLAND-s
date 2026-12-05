@@ -1,0 +1,29 @@
+{
+  "schemaVersion": 4,
+  "migrationsApplied": [
+    {
+      "version": 1,
+      "name": "v1_collections_and_user_defaults",
+      "appliedAt": "2026-11-14T10:47:26.314Z",
+      "backupFile": "backup_pre_migration_v0_to_v3_2026-11-14T10-47-26-312Z_651e96.json"
+    },
+    {
+      "version": 2,
+      "name": "v2_persistent_multi_device_sessions",
+      "appliedAt": "2026-11-14T10:47:26.314Z",
+      "backupFile": "backup_pre_migration_v0_to_v3_2026-11-14T10-47-26-312Z_651e96.json"
+    },
+    {
+      "version": 3,
+      "name": "v3_media_asset_metadata_registry",
+      "appliedAt": "2026-11-14T10:47:26.314Z",
+      "backupFile": "backup_pre_migration_v0_to_v3_2026-11-14T10-47-26-312Z_651e96.json"
+    },
+    {
+      "version": 4,
+      "name": "v4_facebook_identity_deactivation_and_privacy",
+      "appliedAt": "2026-11-22T14:17:23.177Z"
+    }
+  ],
+  "lastBackupAt": "2026-12-05T09:14:13.971Z"
+}

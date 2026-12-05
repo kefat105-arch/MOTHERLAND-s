@@ -66,13 +66,15 @@ export const PersistentWatchPlayer: React.FC<PersistentWatchPlayerProps> = ({
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
   const { isOnline } = useOfflineConnectivity();
-  const hasOfflineNativeVideo = !isOnline && Boolean(video?.videoUrl);
-  const isYouTube = !hasOfflineNativeVideo && Boolean(video?.source === 'youtube' && video?.youtubeId);
-  const resolvedNativeUrl = useOfflineMediaSrc(
-    !isYouTube && video?.videoUrl ? video.videoUrl : undefined,
-    !isOnline
+  const resolvedCandidateUrl = useOfflineMediaSrc(
+    video?.videoUrl ? video.videoUrl : undefined,
+    Boolean(video?.videoUrl)
   );
-  const resolvedPosterUrl = useOfflineMediaSrc(video?.thumbnailUrl, !isOnline);
+  const hasCachedBlob = resolvedCandidateUrl.startsWith('blob:');
+  const hasOfflineNativeVideo = Boolean(video?.videoUrl && (!isOnline || hasCachedBlob || video?.source !== 'youtube'));
+  const isYouTube = !hasOfflineNativeVideo && Boolean(video?.source === 'youtube' && video?.youtubeId);
+  const resolvedNativeUrl = !isYouTube ? resolvedCandidateUrl : '';
+  const resolvedPosterUrl = useOfflineMediaSrc(video?.thumbnailUrl, !isOnline || hasCachedBlob);
   const [fallbackBlobUrl, setFallbackBlobUrl] = useState<string>('');
   const [viewportWidth, setViewportWidth] = useState(
     typeof window !== 'undefined' ? window.innerWidth : 390

@@ -390,7 +390,7 @@ export const ShortsPlayerModal: React.FC<ShortsPlayerModalProps> = ({
     }
     let cancelled = false;
     const resolveSlot = async (slotIdx: 0 | 1, item: ShortVideo | null | undefined) => {
-      if (!item || !item.videoUrl || (isOnline && item.source === 'youtube')) {
+      if (!item || !item.videoUrl || (isOnline && item.source === 'youtube' && !item.videoUrl)) {
         if (!cancelled) {
           setSlotNativeSrcs((prev) => {
             if (prev[slotIdx] === '') return prev;
@@ -401,9 +401,8 @@ export const ShortsPlayerModal: React.FC<ShortsPlayerModalProps> = ({
         }
         return;
       }
-      const nextUrl = isOnline
-        ? item.videoUrl
-        : await resolveOfflineMediaUrl(item.videoUrl, true);
+      const cachedUrl = await resolveOfflineMediaUrl(item.videoUrl, true);
+      const nextUrl = cachedUrl.startsWith('blob:') ? cachedUrl : isOnline ? item.videoUrl : cachedUrl;
       if (!cancelled) {
         setSlotNativeSrcs((prev) => {
           const val = nextUrl || item.videoUrl || '';
@@ -1240,7 +1239,9 @@ export const ShortsPlayerModal: React.FC<ShortsPlayerModalProps> = ({
           {([0, 1] as const).map((slot) => {
             const slotShort = slot === activeSlot ? currentShort : nextShortItem;
             const isActive = slot === activeSlot;
-            const slotIsYt = Boolean(slotShort?.source === 'youtube' && slotShort?.youtubeId);
+            const slotIsYt = Boolean(
+              slotShort?.source === 'youtube' && slotShort?.youtubeId && !slotShort?.videoUrl
+            );
             const hasYtSlotUrl = Boolean(ytSlotUrls[slot]);
 
             return (

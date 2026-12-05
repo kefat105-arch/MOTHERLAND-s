@@ -33,6 +33,8 @@ import {
   getOfflineShorts,
   getOfflineLongVideos,
   getOfflineStories,
+  SERVER_AWAKE_EVENT,
+  startSilentServerWakeup,
 } from './services/offlineVideoEngine';
 import { api } from './api';
 import type {
@@ -149,22 +151,120 @@ function readBootSnapshot(): BootSnapshotData | null {
   }
 }
 
+function compactText(val: unknown, maxLen: number): string {
+  const s = typeof val === 'string' ? val : '';
+  if (!s) return '';
+  if (s.startsWith('data:') && s.length > 4096) return '';
+  return s.length > maxLen ? s.slice(0, maxLen) : s;
+}
+
+function compactUrlForBoot(val: unknown): string {
+  const s = typeof val === 'string' ? val : '';
+  if (!s) return '';
+  // Never store giant base64 media payloads inside boot localStorage snapshot
+  if (s.startsWith('data:') && s.length > 4096) return '';
+  return s;
+}
+
 function writeBootSnapshot(snap: BootSnapshotData): void {
   if (typeof window === 'undefined') return;
   try {
+    const compactPosts: Post[] = (snap.posts || []).slice(0, 60).map((p) => ({
+      ...p,
+      content: compactText(p.content, 240),
+      mediaUrl: compactUrlForBoot(p.mediaUrl) || undefined,
+      thumbnailUrl: compactUrlForBoot(p.thumbnailUrl) || undefined,
+      images: Array.isArray(p.images)
+        ? p.images.slice(0, 4).map(compactUrlForBoot).filter(Boolean)
+        : undefined,
+      author: {
+        ...p.author,
+        avatar: compactUrlForBoot(p.author?.avatar),
+      },
+      comments: undefined,
+    }));
+
+    const compactShorts: ShortVideo[] = (snap.shorts || []).slice(0, 60).map((s) => ({
+      ...s,
+      title: compactText(s.title, 140),
+      caption: compactText(s.caption, 140),
+      thumbnailUrl: compactUrlForBoot(s.thumbnailUrl),
+      videoUrl: compactUrlForBoot(s.videoUrl),
+      creator: {
+        ...s.creator,
+        avatar: compactUrlForBoot(s.creator?.avatar),
+      },
+    }));
+
+    const compactLongVideos: LongVideo[] = (snap.longVideos || []).slice(0, 40).map((v) => ({
+      ...v,
+      title: compactText(v.title, 140),
+      description: compactText(v.description, 160),
+      thumbnailUrl: compactUrlForBoot(v.thumbnailUrl),
+      videoUrl: v.videoUrl ? compactUrlForBoot(v.videoUrl) || undefined : undefined,
+      channel: {
+        ...v.channel,
+        avatar: compactUrlForBoot(v.channel?.avatar),
+      },
+    }));
+
+    const compactStories: Story[] = (snap.stories || []).slice(0, 30).map((st) => ({
+      ...st,
+      mediaUrl: compactUrlForBoot(st.mediaUrl),
+      userAvatar: compactUrlForBoot(st.userAvatar),
+    }));
+
+    const compactLive: LongVideo[] = (snap.liveStreams || []).slice(0, 18).map((v) => ({
+      ...v,
+      title: compactText(v.title, 120),
+      description: '',
+      thumbnailUrl: compactUrlForBoot(v.thumbnailUrl),
+      channel: {
+        ...v.channel,
+        avatar: compactUrlForBoot(v.channel?.avatar),
+      },
+    }));
+
+    const compactCreators = (snap.socialCreators || []).slice(0, 28).map((c) => ({
+      ...c,
+      avatar: compactUrlForBoot(c.avatar),
+    }));
+
     const compact: BootSnapshotData = {
       savedAt: Date.now(),
       userId: snap.userId || null,
-      posts: (snap.posts || []).slice(0, 12),
-      stories: (snap.stories || []).slice(0, 12),
-      shorts: (snap.shorts || []).slice(0, 14),
-      longVideos: (snap.longVideos || []).slice(0, 10),
-      liveStreams: (snap.liveStreams || []).slice(0, 10),
-      socialCreators: (snap.socialCreators || []).slice(0, 18),
+      posts: compactPosts,
+      stories: compactStories,
+      shorts: compactShorts,
+      longVideos: compactLongVideos,
+      liveStreams: compactLive,
+      socialCreators: compactCreators,
     };
     localStorage.setItem(BOOT_SNAPSHOT_KEY, JSON.stringify(compact));
   } catch {
-    // Ignore quota limits
+    // Fallback smaller compact slice if device localStorage quota is tight
+    try {
+      const tiny: BootSnapshotData = {
+        savedAt: Date.now(),
+        userId: snap.userId || null,
+        posts: (snap.posts || []).slice(0, 28).map((p) => ({
+          ...p,
+          content: compactText(p.content, 160),
+          mediaUrl: compactUrlForBoot(p.mediaUrl) || undefined,
+          thumbnailUrl: compactUrlForBoot(p.thumbnailUrl) || undefined,
+          images: undefined,
+          comments: undefined,
+        })),
+        stories: (snap.stories || []).slice(0, 15),
+        shorts: (snap.shorts || []).slice(0, 28),
+        longVideos: (snap.longVideos || []).slice(0, 20),
+        liveStreams: [],
+        socialCreators: [],
+      };
+      localStorage.setItem(BOOT_SNAPSHOT_KEY, JSON.stringify(tiny));
+    } catch {
+      // ignore quota limits
+    }
   }
 }
 
@@ -340,7 +440,13 @@ export default function App() {
       { posts: Post[]; page: number; hasMore: boolean; ytCursor: string; loadedOnce: boolean }
     >
   >({
-    all: { posts: [], page: 1, hasMore: true, ytCursor: '', loadedOnce: false },
+    all: {
+      posts: Array.isArray(bootSnap.posts) ? bootSnap.posts : [],
+      page: 1,
+      hasMore: true,
+      ytCursor: '',
+      loadedOnce: Boolean(Array.isArray(bootSnap.posts) && bootSnap.posts.length > 0),
+    },
     for_you: { posts: [], page: 1, hasMore: true, ytCursor: '', loadedOnce: false },
     motherland: { posts: [], page: 1, hasMore: true, ytCursor: '', loadedOnce: false },
     saved: { posts: [], page: 1, hasMore: false, ytCursor: '', loadedOnce: false },
@@ -616,19 +722,68 @@ export default function App() {
     parseGoogleOAuthHashRedirect()
       .then((gAuth) => {
         if (gAuth) {
-          bootstrapApp();
+          void bootstrapApp();
         }
       })
       .catch(() => {});
-    bootstrapApp();
+
+    // Pre-hydrate IndexedDB offline vault on startup if Frame-0 boot snapshot is sparse/empty
+    if (
+      postsRef.current.length === 0 ||
+      shortsRef.current.length === 0 ||
+      longVideosRef.current.length === 0
+    ) {
+      void Promise.all([
+        getOfflinePosts(),
+        getOfflineShorts(),
+        getOfflineLongVideos(),
+        getOfflineStories(),
+      ]).then(([offPosts, offShorts, offLong, offStories]) => {
+        if (postsRef.current.length === 0 && offPosts.length > 0) {
+          setPosts(offPosts);
+          setIsFetchingInitialPosts(false);
+        }
+        if (shortsRef.current.length === 0 && offShorts.length > 0) {
+          setShorts(offShorts);
+        }
+        if (longVideosRef.current.length === 0 && offLong.length > 0) {
+          setLongVideos(offLong);
+        }
+        if (offStories.length > 0) {
+          setStories((prev) => (prev.length === 0 ? offStories : prev));
+        }
+      });
+    }
+
+    void bootstrapApp();
     void resolveAndOpenDeepLink();
+
+    // Invisible silent background re-hydration when a sleeping free-tier host wakes up after 1-2 mins
+    const onServerAwake = () => {
+      if (
+        !shortsPlayerState.isOpen &&
+        !(activeWatchVideo && !isWatchMinimized) &&
+        getActiveInlineVideoIds().size === 0
+      ) {
+        void bootstrapApp({ preserveExisting: true, silent: true });
+      } else {
+        void refreshCurrentUserCounts();
+        void refreshNotifications();
+        void refreshUnreadMessages();
+      }
+    };
+    window.addEventListener(SERVER_AWAKE_EVENT, onServerAwake);
 
     const keepWarmPing = () => {
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
       if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
-      void fetch('/api/health', { cache: 'no-store' }).catch(() => {});
+      fetch('/api/health', { cache: 'no-store' })
+        .then((r) => {
+          if (!r.ok && r.status >= 500) startSilentServerWakeup();
+        })
+        .catch(() => startSilentServerWakeup());
     };
-    const keepWarmTimer = window.setInterval(keepWarmPing, 3 * 60 * 1000);
+    const keepWarmTimer = window.setInterval(keepWarmPing, 2.5 * 60 * 1000);
     const onVisibilityWake = () => {
       if (document.visibilityState === 'visible') {
         keepWarmPing();
@@ -641,6 +796,7 @@ export default function App() {
     };
     window.addEventListener('popstate', onPopState);
     return () => {
+      window.removeEventListener(SERVER_AWAKE_EVENT, onServerAwake);
       window.clearInterval(keepWarmTimer);
       document.removeEventListener('visibilitychange', onVisibilityWake);
       window.removeEventListener('popstate', onPopState);
@@ -1019,8 +1175,9 @@ export default function App() {
     }
   };
 
-  const bootstrapApp = async (options?: { preserveExisting?: boolean }) => {
+  const bootstrapApp = async (options?: { preserveExisting?: boolean; silent?: boolean }) => {
     const preserveExisting = options?.preserveExisting !== false;
+    const isSilent = Boolean(options?.silent);
     const activeFilterAtStart = feedFilterRef.current;
     const postsSeq = ++homePostsReqSeqRef.current;
     const shortsSeq = ++shortsReqSeqRef.current;
@@ -1043,10 +1200,10 @@ export default function App() {
     shortsAbortRef.current = shortsController;
     longVideosAbortRef.current = longController;
 
-    if (postsRef.current.length === 0) {
+    if (!isSilent && postsRef.current.length === 0) {
       setIsLoadingHomePosts(true);
     }
-    if (shortsRef.current.length === 0) {
+    if (!isSilent && shortsRef.current.length === 0) {
       setIsLoadingHomeShorts(true);
     }
 
@@ -1202,25 +1359,39 @@ export default function App() {
           const pData = postsRes.value;
           const nextPosts = dedupeHomePosts(pData.posts || []);
           const apiErr = (pData as any).errorMessage ? String((pData as any).errorMessage) : '';
-          commitHomeFeedResult(
-            activeFilterAtStart,
-            nextPosts,
-            pData.hasMore !== false,
-            (pData as any).nextYtCursor || '',
-            {
-              allowEmpty: !apiErr && !(pData as any).quotaExceeded,
-              preserveExisting,
-              errorMsg: apiErr,
+          if (nextPosts.length === 0 && postsRef.current.length === 0) {
+            const offFallback = await getOfflinePosts().catch(() => []);
+            if (offFallback.length > 0) {
+              commitHomeFeedResult(activeFilterAtStart, offFallback, true, '', {
+                allowEmpty: false,
+                preserveExisting: true,
+              });
             }
-          );
+          } else {
+            commitHomeFeedResult(
+              activeFilterAtStart,
+              nextPosts,
+              pData.hasMore !== false,
+              (pData as any).nextYtCursor || '',
+              {
+                allowEmpty: !apiErr && !(pData as any).quotaExceeded,
+                preserveExisting,
+                errorMsg: '',
+              }
+            );
+          }
         } else {
           const reason = postsRes.reason as any;
           if (reason?.name !== 'AbortError') {
-            commitHomeFeedResult(activeFilterAtStart, [], true, '', {
-              allowEmpty: false,
-              preserveExisting,
-              errorMsg: reason?.message || 'Unable to load feed',
-            });
+            if (postsRef.current.length === 0) {
+              const offFallback = await getOfflinePosts().catch(() => []);
+              if (offFallback.length > 0) {
+                commitHomeFeedResult(activeFilterAtStart, offFallback, true, '', {
+                  allowEmpty: false,
+                  preserveExisting: true,
+                });
+              }
+            }
           }
         }
       }
@@ -3079,6 +3250,13 @@ export default function App() {
           onTabChange={(tab) => {
             if (tab === 'shorts') {
               const latestUnsuppressed = filterUnsuppressed(shortsRef.current).filter(isEligibleShortVideo);
+              if (!isOnline) {
+                void getOfflineShorts().then((offList) => {
+                  const chosen = offList.length > 0 ? offList : latestUnsuppressed;
+                  openShortsPlayer(chosen, 0);
+                });
+                return;
+              }
               openShortsPlayer(latestUnsuppressed, 0);
               const reqSeq = ++shortsReqSeqRef.current;
               shortsAbortRef.current?.abort();
@@ -3315,6 +3493,10 @@ export default function App() {
       <SearchModal
         isOpen={isSearchOpen}
         onClose={() => setIsSearchOpen(false)}
+        cachedPosts={posts}
+        cachedShorts={shorts}
+        cachedLongVideos={longVideos}
+        cachedCreators={socialCreators}
         onWatchVideo={(video) => {
           setIsSearchOpen(false);
           setActiveWatchVideo(video);
@@ -3333,6 +3515,18 @@ export default function App() {
             username: user.username,
             avatar: user.avatar,
             source: 'motherland',
+          });
+        }}
+        onOpenSocialCreator={(account) => {
+          setIsSearchOpen(false);
+          setCreatorTarget({
+            userId: account.userId || account.id,
+            channelId: account.channelId,
+            displayName: account.displayName,
+            username: account.username,
+            avatar: account.avatar,
+            source: account.source,
+            subscriberCount: account.subscriberCount,
           });
         }}
       />

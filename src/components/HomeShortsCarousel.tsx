@@ -41,11 +41,11 @@ const ShortPreviewCard: React.FC<ShortPreviewCardProps> = ({
   const [previewReady, setPreviewReady] = useState(false);
   const resolvedThumb = useOfflineMediaSrc(short.thumbnailUrl, false);
   const resolvedVideo = useOfflineMediaSrc(
-    short.videoUrl && short.source !== 'youtube' ? short.videoUrl : undefined,
-    false
+    short.videoUrl ? short.videoUrl : undefined,
+    Boolean(short.videoUrl)
   );
 
-  const isYouTube = Boolean(short.youtubeId && (short.source === 'youtube' || !short.videoUrl));
+  const isYouTube = Boolean(short.youtubeId && (short.source === 'youtube' || !short.videoUrl) && !resolvedVideo.startsWith('blob:'));
   const nativeVideoSrc = resolvedVideo || (!isYouTube ? short.videoUrl : '');
 
   useEffect(() => {

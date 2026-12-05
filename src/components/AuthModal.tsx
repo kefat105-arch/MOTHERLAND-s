@@ -2,12 +2,15 @@ import React, { useEffect, useState } from 'react';
 import {
   AlertCircle,
   ArrowRight,
+  Crown,
   Eye,
   EyeOff,
   Globe,
+  Hash,
   KeyRound,
   Lock,
   Mail,
+  ShieldCheck,
   User,
   X,
 } from 'lucide-react';
@@ -36,7 +39,8 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   initialTab = 'login',
   expiredSessionHint = null,
 }) => {
-  const [activeTab, setActiveTab] = useState<'login' | 'register' | 'forgot'>(initialTab);
+  const [activeTab, setActiveTab] = useState<'login' | 'register' | 'forgot' | 'founder_setup'>(initialTab);
+  const [needsFounderBootstrap, setNeedsFounderBootstrap] = useState(false);
 
   // Sign In state
   const [loginIdentifier, setLoginIdentifier] = useState(expiredSessionHint?.username || '');
@@ -48,6 +52,11 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   const [regPassword, setRegPassword] = useState('');
   const [showRegPassword, setShowRegPassword] = useState(false);
   const [regFullName, setRegFullName] = useState('');
+
+  // First-Run Founder Setup state (active ONLY when 0 accounts exist)
+  const [founderNumber, setFounderNumber] = useState('');
+  const [founderPassword, setFounderPassword] = useState('');
+  const [showFounderPassword, setShowFounderPassword] = useState(false);
 
   // Shared auth status state
   const [authError, setAuthError] = useState('');
@@ -70,12 +79,29 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     if (!isOpen) return;
     setAuthError('');
     setForgotError('');
+    let cancelled = false;
+    api
+      .getFounderStatus()
+      .then((status) => {
+        if (cancelled) return;
+        const needsBoot = Boolean(status?.needsBootstrap);
+        setNeedsFounderBootstrap(needsBoot);
+        if (needsBoot) {
+          setActiveTab('founder_setup');
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setNeedsFounderBootstrap(false);
+      });
     if (expiredSessionHint?.username) {
       setActiveTab('login');
       setLoginIdentifier((prev) => prev || expiredSessionHint.username || '');
     } else {
       setActiveTab(initialTab);
     }
+    return () => {
+      cancelled = true;
+    };
   }, [isOpen, initialTab, expiredSessionHint?.username]);
 
   useBackHandler(
@@ -98,7 +124,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     e.preventDefault();
     const identifier = loginIdentifier.trim();
     if (!identifier || !loginPassword) {
-      setAuthError('Please enter your phone number or Gmail and password.');
+      setAuthError('Please enter your Login Number, phone, or Gmail and password.');
       return;
     }
 
@@ -118,6 +144,34 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       }
     } catch (err: any) {
       setAuthError(err?.message || 'Failed to sign in');
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  const handleFounderSetupSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleanNum = founderNumber.trim();
+    if (!cleanNum || !founderPassword) {
+      setAuthError('Please enter a non-mobile Login Number and password.');
+      return;
+    }
+    setAuthError('');
+    setIsSubmitting(true);
+    try {
+      const res = await api.bootstrapFounder({
+        loginNumber: cleanNum,
+        password: founderPassword,
+      });
+      if (res.token && res.user) {
+        setNeedsFounderBootstrap(false);
+        onAuthSuccess(res.user);
+        onClose();
+      } else {
+        setAuthError(res.message || 'Could not initialize Founder account');
+      }
+    } catch (err: any) {
+      setAuthError(err?.message || 'Failed to initialize Founder account');
     } finally {
       setIsSubmitting(false);
     }
@@ -183,11 +237,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       const res = await api.forgotPassword(identifier);
       if (res.success) {
         setIsForgotOtpSent(true);
-        setForgotNotice(
-          res.debugOtp
-            ? `Reset code sent! (Code: ${res.debugOtp})`
-            : 'Reset code sent! Check your device.'
-        );
+        setForgotNotice('Reset code requested. Check your registered contact.');
       } else {
         setForgotError(res.message || 'Could not send reset code');
       }
@@ -250,15 +300,17 @@ export const AuthModal: React.FC<AuthModalProps> = ({
           </div>
           <h2 className="text-2xl font-black tracking-wider text-[var(--text-primary)]">MOTHERLAND</h2>
           <p className="text-xs text-[var(--text-secondary)] tracking-wide mt-1">
-            {activeTab === 'register'
+            {activeTab === 'founder_setup'
+              ? 'First-run Founder & Owner security setup'
+              : activeTab === 'register'
               ? 'Create your account with phone, Gmail, or Google'
               : activeTab === 'forgot'
               ? 'Recover access to your account'
-              : 'Sign in with phone, Gmail, or Google'}
+              : 'Sign in with Login Number, phone, Gmail, or Google'}
           </p>
         </div>
 
-        {activeTab !== 'forgot' && (
+        {activeTab !== 'forgot' && activeTab !== 'founder_setup' && (
           <div className="flex bg-[var(--bg-surface-alt)] p-1 rounded-xl border border-[var(--border-subtle)] mb-5">
             <button
               type="button"
@@ -321,18 +373,96 @@ export const AuthModal: React.FC<AuthModalProps> = ({
           </div>
         )}
 
+        {activeTab === 'founder_setup' && needsFounderBootstrap && (
+          <form onSubmit={handleFounderSetupSubmit} className="space-y-4">
+            <div className="p-3 rounded-xl bg-[var(--accent-gold-soft)] border border-[var(--accent-gold-border)] flex items-start gap-2.5 text-xs">
+              <Crown className="w-4 h-4 text-[var(--accent-gold)] shrink-0 mt-0.5" />
+              <div>
+                <p className="font-bold text-[var(--text-primary)]">One-Time Founder &amp; Owner Claim</p>
+                <p className="text-[11px] text-[var(--text-secondary)] mt-0.5">
+                  Configure your dedicated numeric Login ID and password. This setup locks permanently once completed.
+                </p>
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-[var(--text-secondary)] mb-1">
+                Dedicated Login Number (Non-Mobile ID)
+              </label>
+              <div className="relative">
+                <input
+                  type="text"
+                  value={founderNumber}
+                  onChange={(e) => setFounderNumber(e.target.value)}
+                  placeholder="Enter 6-20 digit Login Number"
+                  autoComplete="username"
+                  required
+                  className="w-full bg-[var(--bg-surface-alt)] border border-[var(--border-subtle)] rounded-xl px-4 py-2.5 pl-10 text-sm text-[var(--text-primary)] placeholder-[var(--text-muted)] focus:outline-none focus:border-[var(--accent-primary)] transition-colors"
+                />
+                <Hash className="w-4 h-4 text-[var(--text-muted)] absolute left-3.5 top-3" />
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-[var(--text-secondary)] mb-1">
+                Founder Password
+              </label>
+              <div className="relative">
+                <input
+                  type={showFounderPassword ? 'text' : 'password'}
+                  value={founderPassword}
+                  onChange={(e) => setFounderPassword(e.target.value)}
+                  placeholder="Enter Founder password"
+                  autoComplete="new-password"
+                  required
+                  className="w-full bg-[var(--bg-surface-alt)] border border-[var(--border-subtle)] rounded-xl px-4 py-2.5 pl-10 pr-11 text-sm text-[var(--text-primary)] placeholder-[var(--text-muted)] focus:outline-none focus:border-[var(--accent-primary)] transition-colors"
+                />
+                <Lock className="w-4 h-4 text-[var(--text-muted)] absolute left-3.5 top-3" />
+                <button
+                  type="button"
+                  onClick={() => setShowFounderPassword((prev) => !prev)}
+                  aria-label={showFounderPassword ? 'Hide password' : 'Show password'}
+                  className="absolute right-1.5 top-1/2 -translate-y-1/2 w-9 h-9 flex items-center justify-center text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                >
+                  {showFounderPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                </button>
+              </div>
+            </div>
+
+            <button
+              type="submit"
+              disabled={isBusy}
+              className="w-full min-h-[44px] py-3 bg-[var(--accent-primary)] hover:bg-[var(--accent-primary-hover)] text-[var(--accent-primary-contrast)] font-bold rounded-xl text-sm transition-all shadow-md flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
+            >
+              <ShieldCheck className="w-4 h-4" />
+              <span>{isSubmitting ? 'Initializing Owner...' : 'Activate Founder Account'}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setAuthError('');
+                setActiveTab('login');
+              }}
+              className="w-full text-xs text-[var(--text-secondary)] hover:text-[var(--text-primary)] py-1.5 cursor-pointer"
+            >
+              Switch to standard Sign In
+            </button>
+          </form>
+        )}
+
         {activeTab === 'login' && (
           <form onSubmit={handleLoginSubmit} className="space-y-4">
             <div>
               <label className="block text-xs font-medium text-[var(--text-secondary)] mb-1">
-                Phone Number or Gmail
+                Login Number, Phone, or Gmail
               </label>
               <div className="relative">
                 <input
                   type="text"
                   value={loginIdentifier}
                   onChange={(e) => setLoginIdentifier(e.target.value)}
-                  placeholder="Enter phone number or Gmail"
+                  placeholder="Enter Login Number, phone, or Gmail"
                   autoComplete="username"
                   required
                   className="w-full bg-[var(--bg-surface-alt)] border border-[var(--border-subtle)] rounded-xl px-4 py-2.5 pl-10 text-sm text-[var(--text-primary)] placeholder-[var(--text-muted)] focus:outline-none focus:border-[var(--accent-primary)] transition-colors"

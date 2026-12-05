@@ -9,6 +9,7 @@ import type {
   Story,
   ShortVideo,
   LongVideo,
+  SearchAccountResult,
   YouTubeCommentThread,
   YouTubeOAuthStatus,
   YouTubeUploadResult,
@@ -382,22 +383,60 @@ function buildAuthHeaders(url: string, options: RequestInit, tokenOverride?: str
   return headers;
 }
 
-async function authFetch(url: string, options: RequestInit = {}): Promise<Response> {
-  const headers = buildAuthHeaders(url, options);
+async function authFetch(
+  url: string,
+  options: RequestInit & { timeoutMs?: number } = {}
+): Promise<Response> {
+  const { timeoutMs, ...fetchOptions } = options;
+  const headers = buildAuthHeaders(url, fetchOptions);
+
+  // Guard standard GET/POST boot/feed/search requests from hanging 90s while a sleeping free-tier server wakes up
+  const defaultTimeout =
+    url.includes('/upload') || url.includes('/offline/pack')
+      ? 0
+      : fetchOptions.method && fetchOptions.method !== 'GET'
+      ? 15000
+      : 7500;
+  const effectiveTimeout = timeoutMs !== undefined ? timeoutMs : defaultTimeout;
+  let timeoutController: AbortController | null = null;
+  let timeoutId: number | null = null;
+  let combinedSignal = fetchOptions.signal;
+
+  if (effectiveTimeout > 0 && typeof AbortController !== 'undefined') {
+    timeoutController = new AbortController();
+    const externalSig = fetchOptions.signal;
+    if (externalSig) {
+      if (externalSig.aborted) {
+        timeoutController.abort();
+      } else {
+        externalSig.addEventListener('abort', () => timeoutController?.abort(), { once: true });
+      }
+    }
+    if (typeof window !== 'undefined') {
+      timeoutId = window.setTimeout(() => timeoutController?.abort(), effectiveTimeout);
+    }
+    combinedSignal = timeoutController.signal;
+  }
+
   let res: Response;
   try {
     res = await fetch(url, {
-      credentials: options.credentials || 'same-origin',
-      ...options,
+      credentials: fetchOptions.credentials || 'same-origin',
+      ...fetchOptions,
+      signal: combinedSignal,
       headers,
     });
   } catch (err) {
     if (typeof navigator !== 'undefined' && navigator.onLine === false) {
       markConnectivityOffline();
-    } else if ((err as any)?.name !== 'AbortError') {
+    } else if (!fetchOptions.signal?.aborted) {
       markMotherlandServerOffline();
     }
     throw err;
+  } finally {
+    if (timeoutId !== null && typeof window !== 'undefined') {
+      window.clearTimeout(timeoutId);
+    }
   }
 
   if (isBackendUnavailableStatus(res.status)) {
@@ -521,12 +560,91 @@ export const api = {
     shorts: ShortVideo[];
     posts: Post[];
     people: UserProfile[];
+    accounts: SearchAccountResult[];
+    accountPlatformCounts: {
+      motherland: number;
+      youtube: number;
+      tiktok: number;
+      instagram: number;
+      facebook: number;
+    };
+    videoPlatformCounts: {
+      motherland: number;
+      youtube: number;
+      tiktok: number;
+      instagram: number;
+      facebook: number;
+    };
+    queryLooksLikeName?: boolean;
   }> {
     const clean = query.trim();
-    if (!clean) return { videos: [], shorts: [], posts: [], people: [] };
+    if (!clean) {
+      const zero = { motherland: 0, youtube: 0, tiktok: 0, instagram: 0, facebook: 0 };
+      return {
+        videos: [],
+        shorts: [],
+        posts: [],
+        people: [],
+        accounts: [],
+        accountPlatformCounts: zero,
+        videoPlatformCounts: zero,
+        queryLooksLikeName: false,
+      };
+    }
     recordFeedSignal({ signalType: 'search', searchQuery: clean });
-    const res = await authFetch(`${API_BASE}/search/all?q=${encodeURIComponent(clean)}`, { signal });
-    return parseJsonOrThrow(res);
+    try {
+      const res = await authFetch(`${API_BASE}/search/all?q=${encodeURIComponent(clean)}`, {
+        signal,
+        timeoutMs: 8500,
+      });
+      return await parseJsonOrThrow(res);
+    } catch (err: any) {
+      if (err?.name === 'AbortError' && signal?.aborted) throw err;
+      // If backend is still cold-waking or unavailable while browser has internet, fall back to direct YouTube search seamlessly
+      const zero = { motherland: 0, youtube: 0, tiktok: 0, instagram: 0, facebook: 0 };
+      if (isAppOnline()) {
+        try {
+          const ytDirect = await directYouTubeService.searchVideos(clean, '', 12, '', {
+            continuous: false,
+            signal,
+          });
+          const ytVideos: LongVideo[] = (ytDirect?.items || []).map((item: any) => ({
+            id: item.id,
+            source: 'youtube',
+            youtubeId: item.youtubeId,
+            thumbnailUrl: item.thumbnailUrl,
+            title: item.title,
+            description: item.description || '',
+            duration: item.duration || '0:00',
+            channel: item.channel,
+            stats: item.stats || { views: 0, likes: 0, comments: 0 },
+            publishedAt: item.publishedAt || '',
+          }));
+          return {
+            videos: ytVideos,
+            shorts: [],
+            posts: [],
+            people: [],
+            accounts: [],
+            accountPlatformCounts: { ...zero, youtube: ytVideos.length },
+            videoPlatformCounts: { ...zero, youtube: ytVideos.length },
+            queryLooksLikeName: false,
+          };
+        } catch {
+          // ignore
+        }
+      }
+      return {
+        videos: [],
+        shorts: [],
+        posts: [],
+        people: [],
+        accounts: [],
+        accountPlatformCounts: zero,
+        videoPlatformCounts: zero,
+        queryLooksLikeName: false,
+      };
+    }
   },
 
   async getYouTubeVideos(ids: string) {
@@ -900,6 +1018,36 @@ export const api = {
   },
 
   // Authentication & Users (Multi-User Sovereign Accounts)
+  async getFounderStatus(): Promise<{ hasOwner: boolean; needsBootstrap: boolean; totalUsers: number }> {
+    const res = await authFetch(`${API_BASE}/auth/founder-status`);
+    return parseJsonOrThrow(res);
+  },
+
+  async bootstrapFounder(data: {
+    loginNumber: string;
+    password: string;
+    displayName?: string;
+    username?: string;
+  }): Promise<AuthResult> {
+    const res = await authFetch(`${API_BASE}/auth/bootstrap-founder`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(data),
+    });
+    const result = await parseJsonOrThrow<AuthResult>(res);
+    if (result.token) {
+      setStoredAuthToken(result.token);
+      if (result.refreshToken) {
+        setStoredRefreshToken(result.refreshToken);
+      }
+      if (result.user) {
+        setCachedUserProfile(result.user);
+        saveAccount(result.user, result.token, result.refreshToken);
+      }
+    }
+    return result;
+  },
+
   async register(data: RegisterPayload): Promise<AuthResult> {
     const res = await authFetch(`${API_BASE}/auth/register`, {
       method: 'POST',
@@ -1106,7 +1254,7 @@ export const api = {
     return data;
   },
 
-  async sendOtp(identifier: string, type: 'register' | 'phone_verify' | 'forgot_password'): Promise<{ success: boolean; message: string; debugOtp?: string }> {
+  async sendOtp(identifier: string, type: 'register' | 'phone_verify' | 'forgot_password'): Promise<{ success: boolean; message: string }> {
     const res = await authFetch(`${API_BASE}/auth/send-otp`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -1124,7 +1272,7 @@ export const api = {
     return parseJsonOrThrow(res);
   },
 
-  async forgotPassword(identifier: string): Promise<{ success: boolean; message: string; debugOtp?: string }> {
+  async forgotPassword(identifier: string): Promise<{ success: boolean; message: string }> {
     const res = await authFetch(`${API_BASE}/auth/forgot-password`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
