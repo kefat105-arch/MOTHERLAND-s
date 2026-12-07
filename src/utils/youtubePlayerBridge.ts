@@ -8,6 +8,7 @@ export interface YTPlayerStateMessage {
   playerState?: number; // -1 unstarted, 0 ended, 1 playing, 2 paused, 3 buffering, 5 cued
   muted?: boolean;
   videoId?: string;
+  errorCode?: number; // 2 invalid param, 5 HTML5 error, 100 removed/private, 101/150 embed disabled
 }
 
 export function buildYouTubeEmbedUrl(
@@ -136,9 +137,15 @@ export function parseYTInfoMessage(
     if (typeof data.info.duration === 'number') out.duration = data.info.duration;
     if (typeof data.info.playerState === 'number') out.playerState = data.info.playerState;
     if (typeof data.info.muted === 'boolean') out.muted = data.info.muted;
+    if (typeof data.info.errorCode === 'number') out.errorCode = data.info.errorCode;
+    else if (typeof data.info.playerError === 'number') out.errorCode = data.info.playerError;
     const vidId = data.info.videoData?.video_id;
     if (typeof vidId === 'string' && vidId) out.videoId = vidId;
     return out;
+  }
+
+  if (data.event === 'onError' && typeof data.info === 'number') {
+    return { errorCode: data.info };
   }
 
   if (data.event === 'onStateChange' && typeof data.info === 'number') {

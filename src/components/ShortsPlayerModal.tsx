@@ -33,7 +33,7 @@ import {
   useOfflineMediaSrc,
   resolveOfflineMediaUrl,
 } from '../services/offlineVideoEngine';
-import type { ShortVideo } from '../types';
+import type { PlatformSource, ShortVideo } from '../types';
 import { api } from '../api';
 import {
   buildYouTubeEmbedUrl,
@@ -61,6 +61,13 @@ import {
   VideoVoiceLanguageMenuItem,
   VideoDubbingSubtitleBar,
 } from './video/VideoVoiceMenuSection';
+import {
+  BROKEN_VIDEO_DETECTED_EVENT,
+  BrokenVideoDetail,
+  filterPlayableVideos,
+  markBrokenVideo,
+  matchesBrokenVideoDetail,
+} from '../services/brokenVideoGuard';
 
 interface ShortsPlayerModalProps {
   isOpen: boolean;
@@ -71,7 +78,13 @@ interface ShortsPlayerModalProps {
   isLoadingMore?: boolean;
   hasMoreShorts?: boolean;
   exhaustedNotice?: string;
-  onOpenComments: (info: { postId?: string; youtubeVideoId?: string; title?: string }) => void;
+  onOpenComments: (info: {
+    postId?: string;
+    youtubeVideoId?: string;
+    title?: string;
+    source?: PlatformSource;
+    externalUrl?: string;
+  }) => void;
   onOpenCreator?: (target: CreatorProfileTarget) => void;
   onSupportChanged?: () => void;
 }
@@ -97,7 +110,7 @@ export const ShortsPlayerModal: React.FC<ShortsPlayerModalProps> = ({
   onSupportChanged,
 }) => {
   const filterStrictShorts = (list: ShortVideo[]) =>
-    list.filter((s) =>
+    filterPlayableVideos(list).filter((s) =>
       Boolean(s.isLive) ||
       (Array.isArray(s.hashtags) && s.hashtags.includes('LIVE')) ||
       (typeof s.durationSeconds === 'number'
@@ -107,6 +120,10 @@ export const ShortsPlayerModal: React.FC<ShortsPlayerModalProps> = ({
 
   const [currentIndex, setCurrentIndex] = useState(initialIndex);
   const [items, setItems] = useState<ShortVideo[]>(() => filterStrictShorts(shorts));
+  const itemsRef = useRef<ShortVideo[]>(items);
+  itemsRef.current = items;
+  const currentIndexRef = useRef(currentIndex);
+  currentIndexRef.current = currentIndex;
   const [isPlaying, setIsPlaying] = useState(true);
   const [isMuted, setIsMuted] = useState(false);
   const [controlsVisible, setControlsVisible] = useState(true);
@@ -182,6 +199,23 @@ export const ShortsPlayerModal: React.FC<ShortsPlayerModalProps> = ({
       return appended.length > 0 ? [...prev, ...appended] : prev;
     });
   }, [shorts, isOpen]);
+
+  useEffect(() => {
+    const onBroken = (event: Event) => {
+      const detail = (event as CustomEvent<BrokenVideoDetail>).detail;
+      if (!detail) return;
+      setItems((prev) => {
+        const idx = currentIndexRef.current;
+        const next = prev.filter((item, i) => {
+          if (isOpen && i === idx) return true;
+          return !matchesBrokenVideoDetail(item, detail);
+        });
+        return next.length === prev.length ? prev : next;
+      });
+    };
+    window.addEventListener(BROKEN_VIDEO_DETECTED_EVENT, onBroken);
+    return () => window.removeEventListener(BROKEN_VIDEO_DETECTED_EVENT, onBroken);
+  }, [isOpen]);
 
   useEffect(() => {
     const justOpened = isOpen && !wasOpenRef.current;
@@ -616,6 +650,12 @@ export const ShortsPlayerModal: React.FC<ShortsPlayerModalProps> = ({
       const activeParsed = activeFrame ? parseYTInfoMessage(event, activeFrame) : null;
       if (activeParsed) {
         const targetYtId = currentShort?.youtubeId;
+        if (typeof activeParsed.errorCode === 'number' && currentShort) {
+          if (!activeParsed.videoId || !targetYtId || activeParsed.videoId === targetYtId) {
+            skipAndQuarantineShort(currentShort, `shorts_yt_error_${activeParsed.errorCode}`);
+            return;
+          }
+        }
         if (!activeParsed.videoId || !targetYtId || activeParsed.videoId === targetYtId) {
           if (typeof activeParsed.currentTime === 'number') setCurrentTime(activeParsed.currentTime);
           if (typeof activeParsed.duration === 'number' && activeParsed.duration > 0) setDuration(activeParsed.duration);
@@ -661,6 +701,19 @@ export const ShortsPlayerModal: React.FC<ShortsPlayerModalProps> = ({
       // Check preload slot so we know when nextShort finishes cuing silently in background
       const preloadFrame = ytSlotRefs.current[preloadSlot];
       const preloadParsed = preloadFrame ? parseYTInfoMessage(event, preloadFrame) : null;
+      if (preloadParsed && typeof preloadParsed.errorCode === 'number' && nextShortItem?.youtubeId) {
+        if (!preloadParsed.videoId || preloadParsed.videoId === nextShortItem.youtubeId) {
+          markBrokenVideo({
+            id: nextShortItem.id,
+            youtubeId: nextShortItem.youtubeId,
+            mediaUrl: nextShortItem.videoUrl,
+            source: nextShortItem.source,
+            reason: `shorts_preload_yt_error_${preloadParsed.errorCode}`,
+          });
+          setItems((prev) => prev.filter((item) => item.id !== nextShortItem.id));
+        }
+        return;
+      }
       if (preloadParsed && preloadParsed.playerState === 5 && nextShortItem?.youtubeId) {
         if (!preloadParsed.videoId || preloadParsed.videoId === nextShortItem.youtubeId) {
           ytSlotReadyIdRef.current[preloadSlot] = nextShortItem.youtubeId;
@@ -669,7 +722,7 @@ export const ShortsPlayerModal: React.FC<ShortsPlayerModalProps> = ({
     };
     window.addEventListener('message', onMessage);
     return () => window.removeEventListener('message', onMessage);
-  }, [isOpen, activeSlot, preloadSlot, currentIndex, currentShort?.id, currentShort?.youtubeId, nextShortItem?.youtubeId]);
+  }, [isOpen, activeSlot, preloadSlot, currentIndex, currentShort, nextShortItem]);
 
   const shortDubKey = currentShort ? currentShort.youtubeId || currentShort.id : null;
   const { language: shortVoiceLang, silenceOriginalAudio, hardMuteOriginalVideo, activeSubtitle: shortActiveSubtitle } = useVideoVoiceDubbing({
@@ -709,6 +762,38 @@ export const ShortsPlayerModal: React.FC<ShortsPlayerModalProps> = ({
     silenceOriginalRef.current = silenceOriginalAudio;
     hardMuteOriginalRef.current = hardMuteOriginalVideo;
   }, [silenceOriginalAudio, hardMuteOriginalVideo]);
+
+  const skipAndQuarantineShort = useCallback(
+    (badShort: ShortVideo, reason: string) => {
+      markBrokenVideo({
+        id: badShort.id,
+        youtubeId: badShort.youtubeId,
+        mediaUrl: badShort.videoUrl,
+        source: badShort.source,
+        reason,
+      });
+      const currentList = itemsRef.current;
+      const idx = currentIndexRef.current;
+      const remaining = currentList.filter(
+        (s) => s.id !== badShort.id && (!badShort.youtubeId || s.youtubeId !== badShort.youtubeId)
+      );
+      setItems(remaining);
+      setDragOffsetY(0);
+      setIsTransitioning(false);
+      setFrameReady(false);
+      setIsBuffering(true);
+      if (remaining.length === 0) {
+        if (hasMoreShorts && onLoadMore && !isLoadingMore) {
+          onLoadMore();
+        } else {
+          onClose();
+        }
+        return;
+      }
+      setCurrentIndex(Math.min(idx, remaining.length - 1));
+    },
+    [hasMoreShorts, onLoadMore, isLoadingMore, onClose]
+  );
 
   const goNext = useCallback(() => {
     if (currentIndex < items.length - 1) {
@@ -1324,16 +1409,39 @@ export const ShortsPlayerModal: React.FC<ShortsPlayerModalProps> = ({
                     playsInline
                     muted={!isActive || isMuted || hardMuteOriginalVideo}
                     onError={() => {
+                      const handleBrokenNativeShort = () => {
+                        const activeItem = itemsRef.current[currentIndexRef.current];
+                        if (isActive || activeItem?.id === slotShort.id) {
+                          skipAndQuarantineShort(slotShort, 'shorts_video_error');
+                        } else {
+                          markBrokenVideo({
+                            id: slotShort.id,
+                            youtubeId: slotShort.youtubeId,
+                            mediaUrl: slotShort.videoUrl,
+                            source: slotShort.source,
+                            reason: 'shorts_preload_video_error',
+                          });
+                          setItems((prev) => prev.filter((item) => item.id !== slotShort.id));
+                        }
+                      };
                       if (slotShort.videoUrl) {
-                        void resolveOfflineMediaUrl(slotShort.videoUrl, true).then((blobUrl) => {
-                          if (blobUrl && blobUrl !== (slotNativeSrcs[slot] || slotShort.videoUrl)) {
-                            setSlotNativeSrcs((prev) => {
-                              const next: [string, string] = [...prev] as [string, string];
-                              next[slot] = blobUrl;
-                              return next;
-                            });
-                          }
-                        });
+                        void resolveOfflineMediaUrl(slotShort.videoUrl, true)
+                          .then((blobUrl) => {
+                            if (blobUrl && blobUrl !== (slotNativeSrcs[slot] || slotShort.videoUrl)) {
+                              setSlotNativeSrcs((prev) => {
+                                const next: [string, string] = [...prev] as [string, string];
+                                next[slot] = blobUrl;
+                                return next;
+                              });
+                            } else {
+                              handleBrokenNativeShort();
+                            }
+                          })
+                          .catch(() => {
+                            handleBrokenNativeShort();
+                          });
+                      } else {
+                        handleBrokenNativeShort();
                       }
                     }}
                     onLoadedData={() => {
@@ -1371,7 +1479,24 @@ export const ShortsPlayerModal: React.FC<ShortsPlayerModalProps> = ({
                       if (isActive) setCurrentTime(e.currentTarget.currentTime);
                     }}
                     onLoadedMetadata={(e) => {
-                      if (isActive) setDuration(e.currentTarget.duration);
+                      const vid = e.currentTarget;
+                      if (vid.videoWidth === 0 && vid.videoHeight === 0) {
+                        const activeItem = itemsRef.current[currentIndexRef.current];
+                        if (isActive || activeItem?.id === slotShort.id) {
+                          skipAndQuarantineShort(slotShort, 'shorts_audio_only_stream');
+                        } else {
+                          markBrokenVideo({
+                            id: slotShort.id,
+                            youtubeId: slotShort.youtubeId,
+                            mediaUrl: slotShort.videoUrl,
+                            source: slotShort.source,
+                            reason: 'shorts_preload_audio_only_stream',
+                          });
+                          setItems((prev) => prev.filter((item) => item.id !== slotShort.id));
+                        }
+                        return;
+                      }
+                      if (isActive) setDuration(vid.duration);
                     }}
                     className="w-full h-full object-cover"
                   />
@@ -1726,6 +1851,8 @@ export const ShortsPlayerModal: React.FC<ShortsPlayerModalProps> = ({
                   postId: currentShort.id,
                   youtubeVideoId: currentShort.youtubeId,
                   title: currentShort.title,
+                  source: currentShort.source,
+                  externalUrl: currentShort.videoUrl,
                 })
               }
               className="w-11 h-11 rounded-2xl border border-orange-500/30 bg-black/55 hover:border-orange-400/50 backdrop-blur-md flex items-center justify-center active:scale-90 transition-all"

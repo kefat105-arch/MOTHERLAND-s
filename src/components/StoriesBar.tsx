@@ -1,8 +1,9 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { Plus, X, Trash2, Send } from 'lucide-react';
-import type { Story, UserProfile } from '../types';
+import { Plus, X, Trash2, Send, Volume2, VolumeX, ExternalLink } from 'lucide-react';
+import type { PlatformSource, Story, UserProfile } from '../types';
 import { useBackHandler } from '../hooks/useBackNavigation';
 import { FireLikeIcon } from './fire/MotherlandIcons';
+import { filterPlayableVideos, markBrokenVideo } from '../services/brokenVideoGuard';
 
 interface StoriesBarProps {
   currentUser: UserProfile | null;
@@ -10,6 +11,14 @@ interface StoriesBarProps {
   onCreateStory: () => void;
   onStoryViewed: (storyId: string) => void;
   onDeleteStory: (storyId: string) => void;
+  onOpenCreator?: (creator: {
+    id: string;
+    name: string;
+    username?: string;
+    avatar?: string;
+    source?: PlatformSource;
+    profileUrl?: string;
+  }) => void;
 }
 
 export const StoriesBar: React.FC<StoriesBarProps> = ({
@@ -18,10 +27,13 @@ export const StoriesBar: React.FC<StoriesBarProps> = ({
   onCreateStory,
   onStoryViewed,
   onDeleteStory,
+  onOpenCreator,
 }) => {
   const [selectedStoryIndex, setSelectedStoryIndex] = useState<number | null>(null);
   const [progress, setProgress] = useState(0);
   const [isPaused, setIsPaused] = useState(false);
+  const [isStoryMuted, setIsStoryMuted] = useState(false);
+  const [showUnmutePrompt, setShowUnmutePrompt] = useState(false);
   const [replyText, setReplyText] = useState('');
   const [replySentNotice, setReplySentNotice] = useState(false);
   const [likedStories, setLikedStories] = useState<Record<string, boolean>>({});
@@ -31,6 +43,7 @@ export const StoriesBar: React.FC<StoriesBarProps> = ({
   const touchStartXRef = useRef<number | null>(null);
   const touchStartYRef = useRef<number | null>(null);
   const storyStageRef = useRef<HTMLDivElement | null>(null);
+  const storyVideoRef = useRef<HTMLVideoElement | null>(null);
   const lastTapTimeRef = useRef<number>(0);
   const lastBurstTimeRef = useRef<number>(0);
   const burstIdRef = useRef<number>(0);
@@ -42,9 +55,10 @@ export const StoriesBar: React.FC<StoriesBarProps> = ({
     68
   );
 
-  const ownStory = currentUser ? stories.find((s) => s.userId === currentUser.id) : undefined;
-  const otherStories = currentUser ? stories.filter((s) => s.userId !== currentUser.id) : stories;
-  const viewerStories = stories;
+  const playableStories = filterPlayableVideos(stories);
+  const ownStory = currentUser ? playableStories.find((s) => s.userId === currentUser.id) : undefined;
+  const otherStories = currentUser ? playableStories.filter((s) => s.userId !== currentUser.id) : playableStories;
+  const viewerStories = playableStories;
   const currentStory = selectedStoryIndex !== null ? viewerStories[selectedStoryIndex] : null;
 
   useEffect(() => {
@@ -71,6 +85,28 @@ export const StoriesBar: React.FC<StoriesBarProps> = ({
 
     return () => clearInterval(interval);
   }, [selectedStoryIndex, isPaused, viewerStories.length]);
+
+  useEffect(() => {
+    const vid = storyVideoRef.current;
+    if (!vid || selectedStoryIndex === null || !currentStory || currentStory.mediaType !== 'video') {
+      setShowUnmutePrompt(false);
+      return;
+    }
+    vid.muted = isStoryMuted;
+    vid.volume = 1;
+    if (!isStoryMuted) {
+      setShowUnmutePrompt(false);
+    }
+    const p = vid.play();
+    if (p && typeof p.catch === 'function') {
+      p.catch(() => {
+        vid.muted = true;
+        setIsStoryMuted(true);
+        setShowUnmutePrompt(true);
+        vid.play().catch(() => {});
+      });
+    }
+  }, [selectedStoryIndex, currentStory?.id, isStoryMuted]);
 
   const handleNext = () => {
     if (selectedStoryIndex !== null && selectedStoryIndex < viewerStories.length - 1) {
@@ -172,6 +208,14 @@ export const StoriesBar: React.FC<StoriesBarProps> = ({
                     muted
                     playsInline
                     preload="metadata"
+                    onError={() => {
+                      markBrokenVideo({
+                        id: ownStory.id,
+                        mediaUrl: ownStory.mediaUrl,
+                        source: ownStory.source,
+                        reason: 'own_story_thumb_video_error',
+                      });
+                    }}
                     className="w-full h-full object-cover"
                   />
                 ) : (
@@ -287,6 +331,14 @@ export const StoriesBar: React.FC<StoriesBarProps> = ({
                   muted
                   playsInline
                   preload="metadata"
+                  onError={() => {
+                    markBrokenVideo({
+                      id: story.id,
+                      mediaUrl: story.mediaUrl,
+                      source: story.source,
+                      reason: 'story_thumb_video_error',
+                    });
+                  }}
                   className="w-full h-full object-cover"
                 />
               ) : (
@@ -377,22 +429,42 @@ export const StoriesBar: React.FC<StoriesBarProps> = ({
             </div>
 
             {/* Header */}
-            <div className="absolute top-7 left-3 right-3 z-30 flex items-center justify-between text-white">
-              <div className="flex items-center gap-2.5">
+            <div className="absolute top-7 left-3 right-3 z-30 flex items-center justify-between gap-2 text-white">
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  if (onOpenCreator) {
+                    onOpenCreator({
+                      id: currentStory.userId,
+                      name: currentStory.userDisplayName,
+                      username: currentStory.userUsername,
+                      avatar: currentStory.userAvatar,
+                      source: currentStory.source || 'motherland',
+                      profileUrl: currentStory.profileUrl,
+                    });
+                    setSelectedStoryIndex(null);
+                  }
+                }}
+                className="flex items-center gap-2.5 min-w-0 text-left hover:opacity-90 cursor-pointer"
+              >
                 {currentStory.userAvatar ? (
                   <img
                     src={currentStory.userAvatar}
                     alt={currentStory.userDisplayName}
-                    className="w-9 h-9 rounded-xl object-cover border border-[#D0AF72]/50"
+                    referrerPolicy="no-referrer"
+                    className="w-9 h-9 rounded-xl object-cover border border-[#D0AF72]/50 shrink-0"
                   />
                 ) : (
-                  <span className="w-9 h-9 rounded-xl bg-[var(--accent-primary)] text-white text-xs font-bold flex items-center justify-center border border-[#D0AF72]/50">
+                  <span className="w-9 h-9 rounded-xl bg-[var(--accent-primary)] text-white text-xs font-bold flex items-center justify-center border border-[#D0AF72]/50 shrink-0">
                     {currentStory.userDisplayName?.[0] || 'U'}
                   </span>
                 )}
-                <div>
-                  <span className="font-bold text-sm block leading-tight">{currentStory.userDisplayName}</span>
-                  <span className="text-[10px] text-[#9CB0CA]">
+                <div className="min-w-0">
+                  <span className="font-bold text-sm block leading-tight truncate hover:underline">
+                    {currentStory.userDisplayName}
+                  </span>
+                  <span className="text-[10px] text-[#9CB0CA] block truncate">
                     {currentStory.source === 'instagram'
                       ? 'Instagram Story'
                       : currentStory.source === 'tiktok'
@@ -403,17 +475,53 @@ export const StoriesBar: React.FC<StoriesBarProps> = ({
                     · {new Date(currentStory.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
                   </span>
                 </div>
-              </div>
+              </button>
 
-              <div className="flex items-center gap-1.5">
+              <div className="flex items-center gap-1.5 shrink-0">
+                {currentStory.mediaType === 'video' && currentStory.mediaUrl && (
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      const nextMuted = !isStoryMuted;
+                      setIsStoryMuted(nextMuted);
+                      setShowUnmutePrompt(false);
+                      const vid = storyVideoRef.current;
+                      if (vid) {
+                        vid.muted = nextMuted;
+                        vid.volume = 1;
+                        vid.play().catch(() => {});
+                      }
+                    }}
+                    className="w-11 h-11 rounded-xl bg-black/50 text-white flex items-center justify-center border border-white/15"
+                    aria-label={isStoryMuted ? 'Unmute story sound' : 'Mute story sound'}
+                    title={isStoryMuted ? 'Unmute sound' : 'Mute sound'}
+                  >
+                    {isStoryMuted ? <VolumeX className="w-4 h-4 text-amber-300" /> : <Volume2 className="w-4 h-4 text-white" />}
+                  </button>
+                )}
+                {(currentStory.originalUrl || currentStory.profileUrl) && (
+                  <a
+                    href={currentStory.originalUrl || currentStory.profileUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    onClick={(e) => e.stopPropagation()}
+                    className="w-11 h-11 rounded-xl bg-black/50 text-white flex items-center justify-center border border-white/15"
+                    aria-label="Open on original platform"
+                    title="Open original profile"
+                  >
+                    <ExternalLink className="w-4 h-4" />
+                  </a>
+                )}
                 {currentUser && currentStory.userId === currentUser.id && (
                   <button
                     type="button"
-                    onClick={() => {
+                    onClick={(e) => {
+                      e.stopPropagation();
                       onDeleteStory(currentStory.id);
                       setSelectedStoryIndex(null);
                     }}
-                    className="w-9 h-9 rounded-lg bg-black/45 text-red-400 flex items-center justify-center"
+                    className="w-11 h-11 rounded-xl bg-black/50 text-red-400 flex items-center justify-center"
                     title="Delete Story"
                   >
                     <Trash2 className="w-4 h-4" />
@@ -421,8 +529,12 @@ export const StoriesBar: React.FC<StoriesBarProps> = ({
                 )}
                 <button
                   type="button"
-                  onClick={() => setSelectedStoryIndex(null)}
-                  className="w-9 h-9 rounded-lg bg-black/45 text-white flex items-center justify-center"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setSelectedStoryIndex(null);
+                  }}
+                  aria-label="Close story viewer"
+                  className="w-11 h-11 rounded-xl bg-black/50 text-white flex items-center justify-center"
                 >
                   <X className="w-5 h-5" />
                 </button>
@@ -440,11 +552,33 @@ export const StoriesBar: React.FC<StoriesBarProps> = ({
               {currentStory.mediaType === 'video' ? (
                 currentStory.mediaUrl ? (
                   <video
+                    ref={storyVideoRef}
+                    key={currentStory.id}
                     src={currentStory.mediaUrl}
                     autoPlay
                     playsInline
                     loop
-                    muted
+                    muted={isStoryMuted}
+                    onError={() => {
+                      markBrokenVideo({
+                        id: currentStory.id,
+                        mediaUrl: currentStory.mediaUrl,
+                        source: currentStory.source,
+                        reason: 'story_video_error',
+                      });
+                      handleNext();
+                    }}
+                    onLoadedMetadata={(e) => {
+                      if (e.currentTarget.videoWidth === 0 && e.currentTarget.videoHeight === 0) {
+                        markBrokenVideo({
+                          id: currentStory.id,
+                          mediaUrl: currentStory.mediaUrl,
+                          source: currentStory.source,
+                          reason: 'story_audio_only_video',
+                        });
+                        handleNext();
+                      }
+                    }}
                     className="w-full h-full object-contain"
                   />
                 ) : null
@@ -455,6 +589,27 @@ export const StoriesBar: React.FC<StoriesBarProps> = ({
                   className="w-full h-full object-cover select-none"
                 />
               ) : null}
+
+              {currentStory.mediaType === 'video' && isStoryMuted && showUnmutePrompt && (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setIsStoryMuted(false);
+                    setShowUnmutePrompt(false);
+                    const vid = storyVideoRef.current;
+                    if (vid) {
+                      vid.muted = false;
+                      vid.volume = 1;
+                      vid.play().catch(() => {});
+                    }
+                  }}
+                  className="absolute bottom-24 left-1/2 -translate-x-1/2 z-30 min-h-[40px] px-4 py-2 rounded-full bg-black/75 border border-white/25 text-white text-xs font-bold flex items-center gap-2 shadow-xl backdrop-blur-md"
+                >
+                  <VolumeX className="w-4 h-4 text-amber-300" />
+                  <span>Tap for sound</span>
+                </button>
+              )}
 
               {/* Tap Navigation Zones */}
               <div className="absolute inset-y-0 left-0 w-1/3 z-20 cursor-pointer" onClick={handlePrev} />

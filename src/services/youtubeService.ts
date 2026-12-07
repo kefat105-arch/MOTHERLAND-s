@@ -2344,10 +2344,17 @@ export function saveStudioUploadedVideo(video: StudioUploadedVideo): void {
   if (typeof window === 'undefined') return;
   try {
     const current = getStudioUploadedVideos();
-    const updated = [video, ...current];
+    const compactVideo: StudioUploadedVideo = {
+      ...video,
+      thumbnailUrl:
+        video.thumbnailUrl?.startsWith('data:') && video.thumbnailUrl.length > 8192
+          ? ''
+          : video.thumbnailUrl,
+    };
+    const updated = [compactVideo, ...current].slice(0, 40);
     localStorage.setItem(YOUTUBE_USER_VIDEOS_STORAGE_KEY, JSON.stringify(updated));
-  } catch (e) {
-    console.error('Failed saving uploaded video to studio:', e);
+  } catch {
+    // ignore storage quota errors
   }
 }
 
@@ -2357,8 +2364,8 @@ export function deleteStudioUploadedVideo(id: string): void {
     const current = getStudioUploadedVideos();
     const updated = current.filter((v) => v.id !== id && v.videoId !== id);
     localStorage.setItem(YOUTUBE_USER_VIDEOS_STORAGE_KEY, JSON.stringify(updated));
-  } catch (e) {
-    console.error('Failed deleting studio video:', e);
+  } catch {
+    // ignore storage quota errors
   }
 }
 

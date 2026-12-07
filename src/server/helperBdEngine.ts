@@ -84,7 +84,7 @@ async function throttledTikWmFetchJson(url: string, init?: RequestInit): Promise
   const exec = async (): Promise<any | null> => {
     for (let attempt = 0; attempt < 3; attempt++) {
       const gap = Date.now() - lastTikWmRequestAt;
-      const minGap = attempt === 0 ? 1350 : 1550;
+      const minGap = attempt === 0 ? 1080 : 1350;
       if (gap < minGap) {
         await new Promise((r) => setTimeout(r, minGap - gap));
       }
@@ -97,7 +97,7 @@ async function throttledTikWmFetchJson(url: string, init?: RequestInit): Promise
             Accept: 'application/json',
             ...(init?.headers || {}),
           },
-          signal: init?.signal || AbortSignal.timeout(7000),
+          signal: init?.signal || AbortSignal.timeout(5500),
         });
         if (!r.ok) return null;
         const j: any = await r.json().catch(() => null);
@@ -164,6 +164,88 @@ export function isSafeExternalMediaUrl(raw: unknown): raw is string {
   } catch {
     return false;
   }
+}
+
+const serverDeadSocialKeys = new Set<string>();
+function rememberServerDeadKey(key: string): void {
+  const k = key.trim();
+  if (!k) return;
+  if (serverDeadSocialKeys.size >= 1000) {
+    const oldest = serverDeadSocialKeys.values().next().value;
+    if (oldest) serverDeadSocialKeys.delete(oldest);
+  }
+  serverDeadSocialKeys.add(k);
+}
+
+export function unwrapServerProxyMediaUrl(raw?: string): string {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  if (s.includes('/api/helper-bd/stream') || s.includes('/api/helper-bd/resolve-stream')) {
+    try {
+      const u = s.startsWith('http') ? new URL(s) : new URL(`https://motherland.local${s}`);
+      const inner = u.searchParams.get('url');
+      if (inner) return inner.trim();
+    } catch {
+      // ignore
+    }
+  }
+  return s;
+}
+
+export function isServerExpiredMediaUrl(raw?: string): boolean {
+  const unwrapped = unwrapServerProxyMediaUrl(raw);
+  if (!unwrapped) return false;
+  if (serverDeadSocialKeys.has(unwrapped)) return true;
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  // TikTok CDN path hex timestamp: /{32-hex}/{8-hex}/
+  const tkMatch = unwrapped.match(/\/[a-f0-9]{32}\/([a-f0-9]{8})\//i);
+  if (tkMatch?.[1]) {
+    const ts = parseInt(tkMatch[1], 16);
+    if (Number.isFinite(ts) && ts > 1_600_000_000 && ts < nowSec + 30) {
+      return true;
+    }
+  }
+  // Meta CDN ?oe={8-hex}
+  const oeMatch = unwrapped.match(/[?&]oe=([a-f0-9]{8})(?:&|$)/i);
+  if (oeMatch?.[1]) {
+    const ts = parseInt(oeMatch[1], 16);
+    if (Number.isFinite(ts) && ts > 1_600_000_000 && ts < nowSec + 30) {
+      return true;
+    }
+  }
+  // Decimal 10-digit Unix expiry query params
+  const expMatch = unwrapped.match(/[?&](?:x-expires|expires|exp)=(\d{10})(?:&|$)/i);
+  if (expMatch?.[1]) {
+    const ts = parseInt(expMatch[1], 10);
+    if (Number.isFinite(ts) && ts > 1_600_000_000 && ts < nowSec + 30) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function isServerNonPlayableMediaUrl(raw?: string): boolean {
+  const s = String(raw || '').trim();
+  if (!s) return true;
+  if (serverDeadSocialKeys.has(s)) return true;
+  if (s.startsWith('blob:') || s.startsWith('data:')) return true;
+  if (s.includes('/api/helper-bd/resolve-stream')) return true;
+
+  const unwrapped = unwrapServerProxyMediaUrl(s);
+  if (!unwrapped) return true;
+  if (serverDeadSocialKeys.has(unwrapped)) return true;
+
+  const noQuery = unwrapped.split('?')[0].split('#')[0].toLowerCase();
+  if (/\.(mp3|m4a|aac|ogg|wav|opus|flac|weba)$/.test(noQuery)) return true;
+  if (/\.(jpe?g|png|webp|gif|bmp|avif|svg)$/.test(noQuery)) return true;
+
+  if (/^https?:\/\/(www\.)?tiktok\.com\/@[^/]+\/video\//i.test(unwrapped)) return true;
+  if (/^https?:\/\/(www\.)?instagram\.com\/(p|reel|reels|tv)\//i.test(unwrapped)) return true;
+  if (/^https?:\/\/(www\.|m\.)?facebook\.com\/(watch|reel|[^/]+\/videos)\b/i.test(unwrapped)) return true;
+
+  if (isServerExpiredMediaUrl(unwrapped)) return true;
+  return false;
 }
 
 export interface MotherlandResolveContext {
@@ -1146,6 +1228,9 @@ async function fetchTikWmFeedBatch(targetNeeded = 120, deadlineMs = Date.now() +
         const vid = String(item?.video_id || item?.id || '');
         const play = item?.play || item?.hdplay;
         if (!vid || !play || !isSafeExternalMediaUrl(play) || seen.has(vid)) continue;
+        if (Array.isArray(item?.images) && item.images.length > 0) continue;
+        if (Number(item?.duration || 0) <= 0) continue;
+        if (isServerNonPlayableMediaUrl(String(play))) continue;
         seen.add(vid);
         const title = String(item?.title || `Trending Clip #${vid.slice(-4)}`).trim();
         const authorName = item?.author?.nickname || item?.author?.unique_id || 'Creator';
@@ -1816,7 +1901,7 @@ function buildUpstreamMediaHeaders(rawUrl: string, rangeHeader?: string): Record
 }
 
 export async function prewarmStreamHead(rawUrl: string): Promise<StreamHeadEntry | null> {
-  if (!isSafeExternalMediaUrl(rawUrl)) return null;
+  if (!isSafeExternalMediaUrl(rawUrl) || isServerNonPlayableMediaUrl(rawUrl)) return null;
   const existing = getCachedStreamHead(rawUrl);
   if (existing) return existing;
   const inflight = streamHeadInflight.get(rawUrl);
@@ -1829,10 +1914,31 @@ export async function prewarmStreamHead(rawUrl: string): Promise<StreamHeadEntry
         redirect: 'follow',
         signal: AbortSignal.timeout(9000),
       });
-      if (!r.ok && r.status !== 206) return null;
+      if (!r.ok && r.status !== 206) {
+        purgeDeadMediaUrlFromSocialCaches(rawUrl);
+        return null;
+      }
+      const contentTypeRaw = (r.headers.get('content-type') || 'video/mp4').toLowerCase();
+      if (
+        contentTypeRaw.startsWith('text/html') ||
+        contentTypeRaw.startsWith('application/json') ||
+        contentTypeRaw.startsWith('audio/') ||
+        contentTypeRaw.startsWith('image/')
+      ) {
+        purgeDeadMediaUrlFromSocialCaches(rawUrl);
+        return null;
+      }
       const ab = await r.arrayBuffer();
       const buf = Buffer.from(ab);
-      if (buf.length === 0) return null;
+      if (buf.length === 0) {
+        purgeDeadMediaUrlFromSocialCaches(rawUrl);
+        return null;
+      }
+      const headProbe = buf.subarray(0, Math.min(32, buf.length)).toString('utf8').trimStart().toLowerCase();
+      if (headProbe.startsWith('<!doctype') || headProbe.startsWith('<html') || headProbe.startsWith('<head')) {
+        purgeDeadMediaUrlFromSocialCaches(rawUrl);
+        return null;
+      }
       const contentType = r.headers.get('content-type') || 'video/mp4';
       const crTotal = parseContentRangeTotal(r.headers.get('content-range'));
       const cl = Number(r.headers.get('content-length') || 0) || null;
@@ -1860,7 +1966,7 @@ export async function prewarmStreamHead(rawUrl: string): Promise<StreamHeadEntry
 }
 
 async function prewarmStreamHeadsBatch(urls: string[], concurrency = 4): Promise<void> {
-  const queue = urls.filter((u) => isSafeExternalMediaUrl(u));
+  const queue = urls.filter((u) => isSafeExternalMediaUrl(u) && !isServerNonPlayableMediaUrl(u));
   if (queue.length === 0) return;
   let cursor = 0;
   const workers = Array.from({ length: Math.min(concurrency, queue.length) }, async () => {
@@ -1894,8 +2000,9 @@ export async function proxyHelperBdStreamWithUrl(
   const isDownload = Boolean(opts?.isDownload);
   const requestedName = opts?.filename || 'helper_bd_video.mp4';
 
-  if (!isSafeExternalMediaUrl(rawUrl)) {
-    res.status(400).json({ error: 'INVALID_URL', message: 'A valid public http/https video URL is required.' });
+  if (!isSafeExternalMediaUrl(rawUrl) || isServerNonPlayableMediaUrl(rawUrl)) {
+    purgeDeadMediaUrlFromSocialCaches(rawUrl);
+    res.status(410).json({ error: 'UNPLAYABLE_OR_EXPIRED_URL', message: 'Video URL is expired or unplayable.' });
     return;
   }
 
@@ -2047,6 +2154,7 @@ export async function proxyHelperBdStreamWithUrl(
     });
 
     if (!upstream.ok && upstream.status !== 206) {
+      purgeDeadMediaUrlFromSocialCaches(rawUrl);
       res.status(upstream.status === 403 ? 502 : upstream.status).json({
         error: 'UPSTREAM_BLOCKED',
         status: upstream.status,
@@ -2056,6 +2164,21 @@ export async function proxyHelperBdStreamWithUrl(
     }
 
     const ct = upstream.headers.get('content-type') || 'video/mp4';
+    const ctLower = ct.toLowerCase();
+    if (
+      ctLower.startsWith('text/html') ||
+      ctLower.startsWith('application/json') ||
+      ctLower.startsWith('audio/') ||
+      ctLower.startsWith('image/')
+    ) {
+      purgeDeadMediaUrlFromSocialCaches(rawUrl);
+      res.status(422).json({
+        error: 'NON_VIDEO_UPSTREAM',
+        contentType: ct,
+        message: 'Upstream returned non-video media.',
+      });
+      return;
+    }
     const cl = upstream.headers.get('content-length');
     const cr = upstream.headers.get('content-range');
     const totalFromCr = parseContentRangeTotal(cr);
@@ -2178,6 +2301,111 @@ const persistentByAuthorKey = new Map<string, Post[]>();
 const SOCIAL_SNAPSHOT_PATH = path.resolve(process.cwd(), 'data', 'social_discovery_snapshot.json');
 let socialSnapshotLoaded = false;
 
+function matchesBadMediaKey(
+  candidateUrl: string | undefined,
+  candidateId: string | undefined,
+  targetRaw: string,
+  targetUnwrapped: string
+): boolean {
+  const cUrl = String(candidateUrl || '').trim();
+  const cUnwrapped = unwrapServerProxyMediaUrl(cUrl);
+  const cId = String(candidateId || '').trim();
+  if (targetRaw && (cUrl === targetRaw || cId === targetRaw)) return true;
+  if (targetUnwrapped && (cUrl === targetUnwrapped || cUnwrapped === targetUnwrapped || cId === targetUnwrapped)) {
+    return true;
+  }
+  return false;
+}
+
+export function purgeDeadMediaUrlFromSocialCaches(badUrlOrId: string): void {
+  const raw = String(badUrlOrId || '').trim();
+  if (!raw) return;
+  const unwrapped = unwrapServerProxyMediaUrl(raw);
+  rememberServerDeadKey(raw);
+  if (unwrapped && unwrapped !== raw) {
+    rememberServerDeadKey(unwrapped);
+  }
+
+  streamHeadCache.delete(raw);
+  if (unwrapped) streamHeadCache.delete(unwrapped);
+
+  let diskDirty = false;
+  if (mixedSocialDiscoveryCache.posts.length > 0) {
+    const before = mixedSocialDiscoveryCache.posts.length;
+    const filtered = mixedSocialDiscoveryCache.posts.filter(
+      (p) => !matchesBadMediaKey(p.mediaUrl, p.externalId || p.id, raw, unwrapped)
+    );
+    if (filtered.length !== before) {
+      mixedSocialDiscoveryCache.posts = filtered;
+      if (filtered.length < 6) mixedSocialDiscoveryCache.fetchedAt = 0;
+      for (const [k, arr] of mixedSocialDiscoveryCache.byAuthorKey.entries()) {
+        mixedSocialDiscoveryCache.byAuthorKey.set(
+          k,
+          arr.filter((p) => !matchesBadMediaKey(p.mediaUrl, p.externalId || p.id, raw, unwrapped))
+        );
+      }
+      diskDirty = true;
+    }
+  }
+
+  for (const [country, bucket] of perCountrySocialCache.entries()) {
+    const filtered = bucket.posts.filter(
+      (p) => !matchesBadMediaKey(p.mediaUrl, p.externalId || p.id, raw, unwrapped)
+    );
+    if (filtered.length !== bucket.posts.length) {
+      bucket.posts = filtered;
+      if (filtered.length < 4) bucket.fetchedAt = 0;
+      perCountrySocialCache.set(country, bucket);
+    }
+  }
+
+  for (const [k, arr] of persistentByAuthorKey.entries()) {
+    const filtered = arr.filter(
+      (p) => !matchesBadMediaKey(p.mediaUrl, p.externalId || p.id, raw, unwrapped)
+    );
+    if (filtered.length !== arr.length) persistentByAuthorKey.set(k, filtered);
+  }
+
+  for (const [k, entry] of creatorProfileCache.entries()) {
+    const filtered = entry.data.videos.filter(
+      (v) => !matchesBadMediaKey(v.videoUrl, v.id, raw, unwrapped)
+    );
+    if (filtered.length !== entry.data.videos.length) {
+      entry.data.videos = filtered;
+      creatorProfileCache.set(k, entry);
+    }
+  }
+
+  for (const [webUrl, entry] of resolvedTikTokDirectCache.entries()) {
+    if (
+      webUrl === raw ||
+      webUrl === unwrapped ||
+      entry.directUrl === raw ||
+      entry.directUrl === unwrapped
+    ) {
+      resolvedTikTokDirectCache.delete(webUrl);
+    }
+  }
+
+  for (const [qKey, entry] of socialLiveSearchCache.entries()) {
+    const filtered = entry.posts.filter(
+      (p) => !matchesBadMediaKey(p.mediaUrl, p.externalId || p.id, raw, unwrapped)
+    );
+    if (filtered.length !== entry.posts.length) {
+      entry.posts = filtered;
+      socialLiveSearchCache.set(qKey, entry);
+    }
+  }
+
+  if (diskDirty) {
+    saveSocialDiscoverySnapshotAsync(
+      mixedSocialDiscoveryCache.posts,
+      mixedSocialDiscoveryCache.creators,
+      mixedSocialDiscoveryCache.fetchedAt || Date.now()
+    );
+  }
+}
+
 function hydrateSocialDiscoveryFromDiskOnce(): void {
   if (socialSnapshotLoaded) return;
   socialSnapshotLoaded = true;
@@ -2187,7 +2415,13 @@ function hydrateSocialDiscoveryFromDiskOnce(): void {
     const parsed = JSON.parse(raw);
     if (!parsed || !Array.isArray(parsed.posts) || parsed.posts.length === 0) return;
 
-    const hydratedPosts: Post[] = parsed.posts;
+    const hydratedPosts: Post[] = (parsed.posts as Post[]).filter(
+      (p) =>
+        p &&
+        p.mediaType === 'video' &&
+        Boolean(p.mediaUrl) &&
+        !isServerNonPlayableMediaUrl(p.mediaUrl)
+    );
     const hydratedCreators: SocialDiscoveryCreator[] = Array.isArray(parsed.creators)
       ? parsed.creators
       : [];
@@ -2206,12 +2440,41 @@ function hydrateSocialDiscoveryFromDiskOnce(): void {
         }
       }
     }
+    const validFetchedAt = hydratedPosts.length >= 6 ? Number(parsed.fetchedAt || 0) : 0;
     mixedSocialDiscoveryCache = {
-      fetchedAt: Number(parsed.fetchedAt || 0),
+      fetchedAt: validFetchedAt,
       posts: hydratedPosts,
       creators: hydratedCreators,
       byAuthorKey,
     };
+
+    // Seed per-country cache immediately from hydrated snapshot only when valid non-expired posts exist
+    const seededAt = validFetchedAt || 0;
+    const regionMap: Record<string, string> = {
+      Bangladesh: 'BD',
+      India: 'IN',
+      Pakistan: 'PK',
+      Nepal: 'NP',
+    };
+    const groupedByCountry = new Map<string, Post[]>();
+    for (const p of hydratedPosts) {
+      const tag = (p.hashtags || []).find((h) => regionMap[h]);
+      if (tag) {
+        const code = regionMap[tag];
+        const list = groupedByCountry.get(code) || [];
+        list.push(p);
+        groupedByCountry.set(code, list);
+      }
+    }
+    for (const [code, list] of groupedByCountry.entries()) {
+      if (list.length >= 3 && !perCountrySocialCache.has(code)) {
+        perCountrySocialCache.set(code, {
+          fetchedAt: seededAt,
+          posts: list,
+          creators: hydratedCreators.slice(0, 18),
+        });
+      }
+    }
   } catch {
     // Ignore corrupt snapshot cleanly
   }
@@ -2266,9 +2529,11 @@ function stableHashInt(input: string): number {
 }
 
 const ALL_DISCOVERY_REGIONS = [
-  'IN', 'ID', 'GB', 'MY', 'BD', 'PK', 'PH', 'BR',
+  'BD', 'IN', 'PK', 'NP', 'ID', 'GB', 'MY', 'PH', 'BR',
   'TH', 'VN', 'SA', 'EG', 'AE', 'US', 'SG', 'FR', 'DE', 'CA', 'AU',
 ];
+const perCountrySocialCache = new Map<string, { fetchedAt: number; posts: Post[]; creators: SocialDiscoveryCreator[] }>();
+const perCountrySocialInflight = new Map<string, Promise<void>>();
 
 function buildSocialPostsAndCreatorsFromRaw(
   rawRows: any[],
@@ -2330,17 +2595,22 @@ function buildSocialPostsAndCreatorsFromRaw(
   for (const item of rawRows) {
     const vid = String(item?.video_id || item?.id || '').trim();
     if (!vid || seenPostIds.has(vid)) continue;
+    if (Array.isArray(item?.images) && item.images.length > 0) continue;
+    if (Number(item?.duration || 0) <= 0) continue;
 
     const playUrl = String(item?.play || item?.hdplay || '').trim();
     const resolveWebUrl = String(item?._resolveUrl || '').trim();
-    const hasDirect = Boolean(playUrl && isSafeExternalMediaUrl(playUrl));
-    const hasResolve = Boolean(resolveWebUrl && isSafeExternalMediaUrl(resolveWebUrl));
-    if (!hasDirect && !hasResolve) continue;
+    const hasDirect = Boolean(
+      playUrl && isSafeExternalMediaUrl(playUrl) && !isServerNonPlayableMediaUrl(playUrl)
+    );
+    if (!hasDirect) continue;
 
     seenPostIds.add(vid);
     const title = String(item?.title || '').trim();
-    const authorId = String(item?.author?.id || `creator_${vid}`);
-    const authorUsername = String(item?.author?.unique_id || `user_${vid.slice(-5)}`).trim();
+    const rawHandle = String(item?.author?.unique_id || '').trim();
+    if (!rawHandle || /^user_\d+$/i.test(rawHandle)) continue;
+    const authorId = String(item?.author?.id || rawHandle);
+    const authorUsername = rawHandle;
     const authorName = String(item?.author?.nickname || authorUsername || 'Creator').trim();
     const authorAvatar = String(item?.author?.avatar || '').trim();
     const coverUrl = String(item?.origin_cover || item?.cover || '').trim();
@@ -2360,15 +2630,19 @@ function buildSocialPostsAndCreatorsFromRaw(
     const assignedSource = pickCreatorPlatform(authorKey);
 
     const prefix = assignedSource === 'tiktok' ? 'tk' : assignedSource === 'instagram' ? 'ig' : 'fb';
-    const proxyPlay = hasDirect
-      ? buildStreamProxyUrl(playUrl, title || `clip_${vid}`, false)
-      : buildSocialResolveStreamUrl(resolveWebUrl);
-    if (hasDirect) prewarmUrls.push(playUrl);
+    const proxyPlay = buildStreamProxyUrl(playUrl, title || `clip_${vid}`, false);
+    prewarmUrls.push(playUrl);
+    const hasResolve = Boolean(resolveWebUrl && isSafeExternalMediaUrl(resolveWebUrl));
+    const canonicalOrigUrl =
+      hasResolve
+        ? resolveWebUrl
+        : `https://www.tiktok.com/@${encodeURIComponent(authorUsername)}/video/${encodeURIComponent(vid)}`;
 
     const postObj: Post = {
       id: `${prefix}_${vid}`,
       source: assignedSource,
       externalId: vid,
+      originalUrl: canonicalOrigUrl,
       author: {
         id: `${prefix}_${authorId}`,
         username: authorUsername,
@@ -2395,6 +2669,8 @@ function buildSocialPostsAndCreatorsFromRaw(
           ? 'India'
           : regionTag === 'PK'
           ? 'Pakistan'
+          : regionTag === 'NP'
+          ? 'Nepal'
           : 'Viral',
         assignedSource === 'instagram' ? 'Reels' : assignedSource === 'facebook' ? 'Facebook' : 'TikTok',
       ],
@@ -2454,11 +2730,30 @@ async function fetchTikWmRegionRows(regions: string[]): Promise<any[]> {
   for (const region of regions) {
     const j: any = await throttledTikWmFetchJson(
       `https://www.tikwm.com/api/feed/list?region=${region}&count=30`,
-      { signal: AbortSignal.timeout(6000) }
+      { signal: AbortSignal.timeout(5500) }
     );
     if (Array.isArray(j?.data) && j.data.length > 0) {
       fetchedSocialRegions.add(region);
-      rawByRegion.push(j.data.map((row: any) => ({ ...row, _region: region })));
+      const taggedRows = j.data.map((row: any) => ({ ...row, _region: region }));
+      rawByRegion.push(taggedRows);
+
+      // Immediately populate per-country cache so subsequent /api/social/mixed & /api/stories hits are instant
+      try {
+        const builtCountry = buildSocialPostsAndCreatorsFromRaw(taggedRows);
+        if (builtCountry.posts.length > 0) {
+          if (perCountrySocialCache.size > 40) {
+            const oldest = perCountrySocialCache.keys().next().value;
+            if (oldest) perCountrySocialCache.delete(oldest);
+          }
+          perCountrySocialCache.set(region, {
+            fetchedAt: Date.now(),
+            posts: builtCountry.posts,
+            creators: builtCountry.creators,
+          });
+        }
+      } catch {
+        // Non-fatal cache warm failure
+      }
     }
   }
   const maxLen = rawByRegion.reduce((m, arr) => Math.max(m, arr.length), 0);
@@ -2471,9 +2766,22 @@ async function fetchTikWmRegionRows(regions: string[]): Promise<any[]> {
   return interleavedRaw;
 }
 
+function refreshCountryCacheInBackground(countryCode: string): void {
+  const cleanCountry = String(countryCode || '').trim().toUpperCase();
+  if (!/^[A-Z]{2}$/.test(cleanCountry)) return;
+  if (perCountrySocialInflight.has(cleanCountry)) return;
+  const task = fetchTikWmRegionRows([cleanCountry])
+    .then(() => undefined)
+    .catch(() => undefined)
+    .finally(() => {
+      perCountrySocialInflight.delete(cleanCountry);
+    });
+  perCountrySocialInflight.set(cleanCountry, task);
+}
+
 export async function expandMixedSocialDiscoveryPool(): Promise<void> {
   if (mixedSocialExpandInflight) return mixedSocialExpandInflight;
-  const remainingRegions = ALL_DISCOVERY_REGIONS.filter((r) => !fetchedSocialRegions.has(r)).slice(0, 6);
+  const remainingRegions = ALL_DISCOVERY_REGIONS.filter((r) => !fetchedSocialRegions.has(r)).slice(0, 3);
   if (remainingRegions.length === 0) return;
 
   mixedSocialExpandInflight = (async () => {
@@ -2525,7 +2833,7 @@ export async function expandMixedSocialDiscoveryPool(): Promise<void> {
       mixedSocialDiscoveryCache.creators,
       savedAt
     );
-    void prewarmStreamHeadsBatch(built.prewarmUrls.slice(0, 10), 3);
+    void prewarmStreamHeadsBatch(built.prewarmUrls.slice(0, 8), 3);
   })().finally(() => {
     mixedSocialExpandInflight = null;
   });
@@ -2533,29 +2841,72 @@ export async function expandMixedSocialDiscoveryPool(): Promise<void> {
   return mixedSocialExpandInflight;
 }
 
-export async function fetchMixedSocialDiscoveryFeed(): Promise<{
+export async function fetchMixedSocialDiscoveryFeed(preferredCountry?: string): Promise<{
   posts: Post[];
   creators: SocialDiscoveryCreator[];
 }> {
   hydrateSocialDiscoveryFromDiskOnce();
+  const cleanCountry = String(preferredCountry || '').trim().toUpperCase();
+  const hasValidCountry = /^[A-Z]{2}$/.test(cleanCountry);
   const now = Date.now();
   const age = now - mixedSocialDiscoveryCache.fetchedAt;
   const hasFacebook = mixedSocialDiscoveryCache.posts.some((p) => p.source === 'facebook');
 
-  // If snapshot lacks Facebook videos or is too small (< 36), force a clean 3-platform refresh
-  if (mixedSocialDiscoveryCache.posts.length >= 36 && hasFacebook) {
-    if (age > 8 * 60 * 1000 && !mixedSocialDiscoveryInflight) {
-      void refreshMixedSocialDiscoveryPool();
+  let baseResult: { posts: Post[]; creators: SocialDiscoveryCreator[] };
+  // Return warm snapshot immediately (<10ms) without ever stalling HTTP on background refresh
+  if (mixedSocialDiscoveryCache.posts.length >= 6 && hasFacebook) {
+    if ((age > 8 * 60 * 1000 || mixedSocialDiscoveryCache.posts.length < 24) && !mixedSocialDiscoveryInflight) {
+      void refreshMixedSocialDiscoveryPool(hasValidCountry ? cleanCountry : 'BD');
     }
-    return {
+    baseResult = {
       posts: mixedSocialDiscoveryCache.posts,
       creators: mixedSocialDiscoveryCache.creators,
     };
+  } else {
+    baseResult = await refreshMixedSocialDiscoveryPool(hasValidCountry ? cleanCountry : 'BD');
   }
-  return refreshMixedSocialDiscoveryPool();
+
+  if (!hasValidCountry) {
+    return baseResult;
+  }
+
+  const countryBucket = perCountrySocialCache.get(cleanCountry);
+  if (!countryBucket || Date.now() - countryBucket.fetchedAt > 8 * 60 * 1000) {
+    if (baseResult.posts.length >= 6) {
+      // Cache already has posts: refresh country bucket silently in background so Home/Stories stay <15ms
+      refreshCountryCacheInBackground(cleanCountry);
+    } else {
+      await fetchTikWmRegionRows([cleanCountry]).catch(() => []);
+    }
+  }
+
+  const latestCountryBucket = perCountrySocialCache.get(cleanCountry);
+  if (!latestCountryBucket || latestCountryBucket.posts.length === 0) {
+    return baseResult;
+  }
+
+  const seenP = new Set<string>();
+  const mergedPosts: Post[] = [];
+  for (const p of [...latestCountryBucket.posts.slice(0, 24), ...baseResult.posts]) {
+    const k = String(p.externalId || p.id);
+    if (!seenP.has(k)) {
+      seenP.add(k);
+      mergedPosts.push(p);
+    }
+  }
+  const seenC = new Set<string>();
+  const mergedCreators: SocialDiscoveryCreator[] = [];
+  for (const c of [...latestCountryBucket.creators.slice(0, 12), ...baseResult.creators]) {
+    const k = String(c.username || c.id).toLowerCase();
+    if (!seenC.has(k)) {
+      seenC.add(k);
+      mergedCreators.push(c);
+    }
+  }
+  return { posts: mergedPosts, creators: mergedCreators };
 }
 
-async function refreshMixedSocialDiscoveryPool(): Promise<{
+async function refreshMixedSocialDiscoveryPool(preferredCountry = 'BD'): Promise<{
   posts: Post[];
   creators: SocialDiscoveryCreator[];
 }> {
@@ -2563,29 +2914,47 @@ async function refreshMixedSocialDiscoveryPool(): Promise<{
 
   mixedSocialDiscoveryInflight = (async () => {
     fetchedSocialRegions.clear();
-    const primaryRegions = ['IN', 'ID', 'GB', 'MY', 'BD', 'PK'];
+    const cleanPref = /^[A-Z]{2}$/.test(preferredCountry) ? preferredCountry : 'BD';
+    const secondary = cleanPref === 'BD' ? 'IN' : 'BD';
+    const primaryRegions = [cleanPref, secondary];
     const interleavedRaw = await fetchTikWmRegionRows(primaryRegions);
     const built = buildSocialPostsAndCreatorsFromRaw(interleavedRaw);
 
-    const existingHasFb = mixedSocialDiscoveryCache.posts.some((p) => p.source === 'facebook');
-    const shouldReplace =
-      built.posts.length >= 9 ||
-      (!existingHasFb && built.posts.length >= 3) ||
-      built.posts.length > mixedSocialDiscoveryCache.posts.length;
+    if (built.posts.length > 0) {
+      // Merge newly fetched items ahead of existing cache so snapshot never shrinks to <20 posts
+      const mergedPosts: Post[] = [];
+      const seenPostIds = new Set<string>();
+      for (const p of [...built.posts, ...mixedSocialDiscoveryCache.posts]) {
+        const k = String(p.externalId || p.id);
+        if (!k || seenPostIds.has(k)) continue;
+        seenPostIds.add(k);
+        mergedPosts.push(p);
+      }
 
-    if (built.posts.length > 0 && shouldReplace) {
+      const creatorMap = new Map<string, SocialDiscoveryCreator>();
+      for (const c of [...built.creators, ...mixedSocialDiscoveryCache.creators]) {
+        const k = String(c.username || c.id).toLowerCase();
+        if (k && !creatorMap.has(k)) creatorMap.set(k, c);
+      }
+
+      const mergedByAuthor = new Map(mixedSocialDiscoveryCache.byAuthorKey);
+      for (const [k, arr] of built.byAuthorKey.entries()) {
+        const prev = mergedByAuthor.get(k) || [];
+        const seenA = new Set(prev.map((x) => x.id));
+        mergedByAuthor.set(k, [...arr, ...prev.filter((x) => !seenA.has(x.id))]);
+      }
+
       const savedAt = Date.now();
-      const topCreators = built.creators.slice(0, 54);
+      const topCreators = Array.from(creatorMap.values()).slice(0, 60);
+      const finalPosts = mergedPosts.slice(0, 90);
       mixedSocialDiscoveryCache = {
         fetchedAt: savedAt,
-        posts: built.posts,
+        posts: finalPosts,
         creators: topCreators,
-        byAuthorKey: built.byAuthorKey,
+        byAuthorKey: mergedByAuthor,
       };
-      saveSocialDiscoverySnapshotAsync(built.posts, topCreators, savedAt);
-      void prewarmStreamHeadsBatch(built.prewarmUrls.slice(0, 14), 3);
-      // Warm secondary global regions in background so deep infinite scroll stays diverse across TikTok/IG/FB
-      void expandMixedSocialDiscoveryPool();
+      saveSocialDiscoverySnapshotAsync(finalPosts, topCreators, savedAt);
+      void prewarmStreamHeadsBatch(built.prewarmUrls.slice(0, 10), 3);
     }
 
     return {
@@ -2755,7 +3124,13 @@ export async function fetchSocialCreatorProfileAndVideos(params: {
     if (!list) return;
     for (const p of list) {
       const k = p.externalId || p.id;
-      if (k && !seenVidIds.has(k) && p.mediaType === 'video' && p.mediaUrl) {
+      if (
+        k &&
+        !seenVidIds.has(k) &&
+        p.mediaType === 'video' &&
+        p.mediaUrl &&
+        !isServerNonPlayableMediaUrl(p.mediaUrl)
+      ) {
         seenVidIds.add(k);
         matchedPosts.push(p);
       }
@@ -2804,6 +3179,17 @@ export async function fetchSocialCreatorProfileAndVideos(params: {
 
   if (isValidHandle) {
     const encodedHandle = encodeURIComponent(cleanHandle);
+
+    // Fetch real TikWM creator profile + full video library in parallel when handle is valid
+    const tikWmInfoPromise = throttledTikWmFetchJson(
+      `https://www.tikwm.com/api/user/info?unique_id=${encodedHandle}`,
+      { signal: AbortSignal.timeout(4800) }
+    );
+    const tikWmPostsPromise = throttledTikWmFetchJson(
+      `https://www.tikwm.com/api/user/posts?unique_id=${encodedHandle}&count=30`,
+      { signal: AbortSignal.timeout(5500) }
+    );
+
     if (src === 'facebook') {
       try {
         const fbRes = await fetch(`https://www.facebook.com/${encodedHandle}`, {
@@ -2882,47 +3268,79 @@ export async function fetchSocialCreatorProfileAndVideos(params: {
       }
     }
 
-    // Fetch live TikTok profile + video list (and matched social discovery creator fallback for IG handles)
-    if (src === 'tiktok' || (src === 'instagram' && !igMeta)) {
-      const [detailSettled, embedSettled] = await Promise.allSettled([
-        src === 'tiktok'
-          ? fetch(`https://www.tiktok.com/@${encodedHandle}`, {
-              headers: { 'User-Agent': REQUEST_UA, Accept: 'text/html' },
-              signal: AbortSignal.timeout(4500),
-            }).then(async (r) => (r.ok ? r.text() : ''))
-          : Promise.resolve(''),
-        fetch(`https://www.tiktok.com/embed/@${encodedHandle}`, {
-          headers: { 'User-Agent': REQUEST_UA, Accept: 'text/html' },
-          signal: AbortSignal.timeout(5000),
-        }).then(async (r) => (r.ok ? r.text() : '')),
-      ]);
+    // Fetch live TikTok profile + video list + TikWM full user API
+    const [detailSettled, embedSettled, tikWmInfoSettled, tikWmPostsSettled] = await Promise.allSettled([
+      src === 'tiktok'
+        ? fetch(`https://www.tiktok.com/@${encodedHandle}`, {
+            headers: { 'User-Agent': REQUEST_UA, Accept: 'text/html' },
+            signal: AbortSignal.timeout(4500),
+          }).then(async (r) => (r.ok ? r.text() : ''))
+        : Promise.resolve(''),
+      src === 'tiktok' || (src === 'instagram' && !igMeta)
+        ? fetch(`https://www.tiktok.com/embed/@${encodedHandle}`, {
+            headers: { 'User-Agent': REQUEST_UA, Accept: 'text/html' },
+            signal: AbortSignal.timeout(5000),
+          }).then(async (r) => (r.ok ? r.text() : ''))
+        : Promise.resolve(''),
+      tikWmInfoPromise,
+      tikWmPostsPromise,
+    ]);
 
-      if (detailSettled.status === 'fulfilled' && detailSettled.value) {
-        const m = detailSettled.value.match(/<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__"[^>]*>([\s\S]*?)<\/script>/);
-        if (m?.[1]) {
-          try {
-            const parsed = JSON.parse(m[1]);
-            const ud = parsed?.['__DEFAULT_SCOPE__']?.['webapp.user-detail']?.userInfo;
-            if (ud?.user) liveUser = ud.user;
-            if (ud?.stats) liveStats = ud.stats;
-          } catch {
-            // ignore parse errors
-          }
+    if (tikWmInfoSettled.status === 'fulfilled' && tikWmInfoSettled.value?.data?.user) {
+      const twData = tikWmInfoSettled.value.data;
+      if (!liveUser) liveUser = twData.user;
+      if (!liveStats && twData.stats) liveStats = twData.stats;
+    }
+
+    if (tikWmPostsSettled.status === 'fulfilled' && Array.isArray(tikWmPostsSettled.value?.data?.videos)) {
+      const twVideos = tikWmPostsSettled.value.data.videos;
+      for (const tv of twVideos) {
+        if (Array.isArray(tv?.images) && tv.images.length > 0) continue;
+        if (Number(tv?.duration || 0) <= 0) continue;
+        const vid = String(tv?.video_id || tv?.id || '').trim();
+        const directPlay = String(tv?.hdplay || tv?.play || '').trim();
+        if (!vid || !isSafeExternalMediaUrl(directPlay) || isServerNonPlayableMediaUrl(directPlay)) continue;
+        liveEmbedVideos.push({
+          id: vid,
+          desc: tv?.title || '',
+          playAddr: directPlay,
+          originCoverUrl: tv?.origin_cover || tv?.cover || '',
+          coverUrl: tv?.cover || tv?.origin_cover || '',
+          duration: Number(tv?.duration || 22),
+          playCount: Number(tv?.play_count || 0),
+          diggCount: Number(tv?.digg_count || 0),
+          commentCount: Number(tv?.comment_count || 0),
+          shareCount: Number(tv?.share_count || 0),
+          createTime: tv?.create_time,
+        });
+      }
+    }
+
+    if (detailSettled.status === 'fulfilled' && detailSettled.value) {
+      const m = detailSettled.value.match(/<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__"[^>]*>([\s\S]*?)<\/script>/);
+      if (m?.[1]) {
+        try {
+          const parsed = JSON.parse(m[1]);
+          const ud = parsed?.['__DEFAULT_SCOPE__']?.['webapp.user-detail']?.userInfo;
+          if (ud?.user) liveUser = ud.user;
+          if (ud?.stats) liveStats = ud.stats;
+        } catch {
+          // ignore parse errors
         }
       }
+    }
 
-      if (embedSettled.status === 'fulfilled' && embedSettled.value) {
-        const m = embedSettled.value.match(/<script id="__FRONTITY_CONNECT_STATE__"[^>]*>([\s\S]*?)<\/script>/);
-        if (m?.[1]) {
-          try {
-            const parsed = JSON.parse(m[1]);
-            const dataMap = parsed?.source?.data || {};
-            const entry: any = Object.values(dataMap).find((v: any) => v && (v.userInfo || Array.isArray(v.videoList)));
-            if (entry?.userInfo && !liveUser) liveUser = entry.userInfo;
-            if (Array.isArray(entry?.videoList)) liveEmbedVideos = entry.videoList;
-          } catch {
-            // ignore parse errors
-          }
+    if (embedSettled.status === 'fulfilled' && embedSettled.value) {
+      const m = embedSettled.value.match(/<script id="__FRONTITY_CONNECT_STATE__"[^>]*>([\s\S]*?)<\/script>/);
+      if (m?.[1]) {
+        try {
+          const parsed = JSON.parse(m[1]);
+          const dataMap = parsed?.source?.data || {};
+          const entry: any = Object.values(dataMap).find((v: any) => v && (v.userInfo || Array.isArray(v.videoList)));
+          if (entry?.userInfo && !liveUser) liveUser = entry.userInfo;
+          if (Array.isArray(entry?.videoList)) liveEmbedVideos.push(...entry.videoList);
+        } catch {
+          // ignore parse errors
         }
       }
     }
@@ -2998,7 +3416,14 @@ export async function fetchSocialCreatorProfileAndVideos(params: {
   // Merge Instagram timeline video clips when returned from web_profile_info
   if (igMeta?.clips?.length) {
     for (const node of igMeta.clips) {
-      if (!node?.is_video || !node?.video_url || !isSafeExternalMediaUrl(node.video_url)) continue;
+      if (
+        !node?.is_video ||
+        !node?.video_url ||
+        !isSafeExternalMediaUrl(node.video_url) ||
+        isServerNonPlayableMediaUrl(String(node.video_url))
+      ) {
+        continue;
+      }
       const vid = String(node.id || node.shortcode || '').trim();
       if (!vid || addedVideoIds.has(vid)) continue;
       addedVideoIds.add(vid);
@@ -3043,31 +3468,32 @@ export async function fetchSocialCreatorProfileAndVideos(params: {
     ]);
   }
 
-  // 2) Merge live embed videos from creator's account using direct playAddr or resolved stream
+  // 2) Merge live embed videos from creator's account ONLY when direct playable stream URL is verified
   const uncachedEmbedUrls: string[] = [];
   for (const item of liveEmbedVideos) {
     const vid = String(item?.id || '').trim();
     if (!vid || addedVideoIds.has(vid)) continue;
-    addedVideoIds.add(vid);
 
     const webUrl = `https://www.tiktok.com/@${encodeURIComponent(resolvedHandle)}/video/${encodeURIComponent(vid)}`;
     const durSec = Math.max(5, Number(item?.duration || item?.video?.duration || 22));
     const cover = String(item?.originCoverUrl || item?.coverUrl || item?.cover || item?.originCover || '').trim();
     const caption = String(item?.desc || item?.title || `${resolvedName} Video`).trim();
     const directPlayAddr = String(item?.playAddr || item?.video?.playAddr || '').trim();
+    const resolvedCached = resolvedTikTokDirectCache.get(webUrl)?.directUrl || '';
     const directCached =
-      (isSafeExternalMediaUrl(directPlayAddr) ? directPlayAddr : '') ||
-      resolvedTikTokDirectCache.get(webUrl)?.directUrl ||
-      '';
-    const playEndpoint = directCached
-      ? buildStreamProxyUrl(directCached, caption, false)
-      : buildSocialResolveStreamUrl(webUrl);
-
-    if (directCached) {
-      void prewarmStreamHead(directCached);
-    } else if (uncachedEmbedUrls.length < 12) {
-      uncachedEmbedUrls.push(webUrl);
+      (isSafeExternalMediaUrl(directPlayAddr) && !isServerNonPlayableMediaUrl(directPlayAddr)
+        ? directPlayAddr
+        : '') ||
+      (isSafeExternalMediaUrl(resolvedCached) && !isServerNonPlayableMediaUrl(resolvedCached)
+        ? resolvedCached
+        : '');
+    if (!directCached) {
+      if (uncachedEmbedUrls.length < 12) uncachedEmbedUrls.push(webUrl);
+      continue;
     }
+    addedVideoIds.add(vid);
+    const playEndpoint = buildStreamProxyUrl(directCached, caption, false);
+    void prewarmStreamHead(directCached);
 
     videos.push({
       id: `${src}_${vid}`,
@@ -3137,23 +3563,41 @@ export async function fetchSocialCreatorProfileAndVideos(params: {
 export function findSocialPostById(rawId: string): Post | undefined {
   const id = String(rawId || '').trim();
   if (!id) return undefined;
+  const rawDigits = id.replace(/^(tk|ig|fb)_/i, '');
 
-  const fromMixed = mixedSocialDiscoveryCache.posts.find((p) => p.id === id || p.externalId === id);
+  const matchesId = (candidate?: string): boolean => {
+    if (!candidate) return false;
+    return (
+      candidate === id ||
+      candidate === rawDigits ||
+      candidate.replace(/^(tk|ig|fb)_/i, '') === rawDigits
+    );
+  };
+
+  const fromMixed = mixedSocialDiscoveryCache.posts.find(
+    (p) => matchesId(p.id) || matchesId(p.externalId)
+  );
   if (fromMixed) return fromMixed;
 
   for (const list of persistentByAuthorKey.values()) {
-    const match = list.find((p) => p.id === id || p.externalId === id);
+    const match = list.find((p) => matchesId(p.id) || matchesId(p.externalId));
     if (match) return match;
   }
 
   for (const cached of creatorProfileCache.values()) {
-    const vid = cached.data.videos.find((v) => v.id === id);
+    const vid = cached.data.videos.find((v) => matchesId(v.id));
     if (vid) {
       const cr = cached.data.creator;
+      const cleanVidId = vid.id.replace(/^(tk|ig|fb)_/i, '');
+      const inferredOriginalUrl =
+        cr.source === 'tiktok' && cr.username && /^\d{8,}$/.test(cleanVidId)
+          ? `https://www.tiktok.com/@${encodeURIComponent(cr.username)}/video/${encodeURIComponent(cleanVidId)}`
+          : undefined;
       return {
         id: vid.id,
         source: vid.source,
         externalId: vid.id,
+        originalUrl: inferredOriginalUrl,
         author: {
           id: cr.id,
           displayName: cr.displayName,
@@ -3182,6 +3626,102 @@ export function findSocialPostById(rawId: string): Post | undefined {
   return undefined;
 }
 
+function isSocialPageWatchUrl(urlStr: string): boolean {
+  if (!isSafeExternalMediaUrl(urlStr)) return false;
+  if (urlStr.includes('/api/')) return false;
+  try {
+    const parsed = new URL(urlStr);
+    const host = parsed.hostname.toLowerCase();
+    const path = parsed.pathname.toLowerCase();
+    if (path.endsWith('.mp4') || path.endsWith('.m3u8') || host.includes('cdn')) {
+      return false;
+    }
+    return (
+      host.includes('tiktok.com') ||
+      host.includes('instagram.com') ||
+      host.includes('facebook.com') ||
+      host.includes('fb.watch')
+    );
+  } catch {
+    return false;
+  }
+}
+
+export async function fetchSocialVideoComments(params: {
+  postId?: string;
+  videoUrl?: string;
+  source?: string;
+}): Promise<{
+  commentsDisabled: boolean;
+  items: Array<{
+    id: string;
+    authorName: string;
+    authorUsername?: string;
+    authorAvatar?: string;
+    authorChannelUrl?: string;
+    text: string;
+    likesCount: number;
+    createdAt: string;
+    replyCount?: number;
+    source?: string;
+  }>;
+}> {
+  const rawPostId = String(params.postId || '').trim();
+  const rawUrl = String(params.videoUrl || '').trim();
+  const rawSource = String(params.source || 'tiktok').trim().toLowerCase() || 'tiktok';
+
+  let targetUrl = isSocialPageWatchUrl(rawUrl) ? rawUrl : '';
+  if (!targetUrl && rawPostId) {
+    const matched = findSocialPostById(rawPostId);
+    const extId = (matched?.externalId || rawPostId).replace(/^(tk|ig|fb)_/i, '');
+    const uname = matched?.author?.username;
+    if (matched?.originalUrl && isSocialPageWatchUrl(matched.originalUrl)) {
+      targetUrl = matched.originalUrl;
+    } else if (uname && extId && !/^user_\d+$/i.test(uname)) {
+      targetUrl = `https://www.tiktok.com/@${encodeURIComponent(uname)}/video/${encodeURIComponent(extId)}`;
+    } else if (extId && /^\d{8,}$/.test(extId)) {
+      targetUrl = `https://www.tiktok.com/v/${encodeURIComponent(extId)}.html`;
+    }
+  }
+
+  if (!targetUrl) {
+    return { commentsDisabled: false, items: [] };
+  }
+
+  try {
+    const data: any = await throttledTikWmFetchJson(
+      `https://www.tikwm.com/api/comment/list?url=${encodeURIComponent(targetUrl)}&count=30&cursor=0`,
+      { signal: AbortSignal.timeout(5500) }
+    );
+    const rawComments = Array.isArray(data?.data?.comments) ? data.data.comments : [];
+    const items = rawComments
+      .map((c: any) => {
+        const text = String(c?.text || '').trim();
+        if (!text) return null;
+        const userObj = c?.user || {};
+        const handle = String(userObj?.unique_id || '').trim();
+        const displayName = String(userObj?.nickname || handle || 'Creator').trim();
+        const createdSec = Number(c?.create_time || 0);
+        return {
+          id: `soc_cmt_${String(c?.id || `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`)}`,
+          authorName: displayName,
+          authorUsername: handle || undefined,
+          authorAvatar: String(userObj?.avatar || '') || undefined,
+          authorChannelUrl: handle ? `https://www.tiktok.com/@${encodeURIComponent(handle)}` : undefined,
+          text,
+          likesCount: Number(c?.digg_count || 0),
+          createdAt: createdSec > 0 ? new Date(createdSec * 1000).toISOString() : new Date().toISOString(),
+          replyCount: Number(c?.reply_total || 0),
+          source: rawSource,
+        };
+      })
+      .filter(Boolean);
+    return { commentsDisabled: false, items };
+  } catch {
+    return { commentsDisabled: false, items: [] };
+  }
+}
+
 export function searchSocialDiscoveryPool(
   rawQuery: string,
   limit = 16
@@ -3206,6 +3746,7 @@ export function searchSocialDiscoveryPool(
   const seenPostIds = new Set<string>();
   const considerPost = (p: Post) => {
     if (!p?.id || seenPostIds.has(p.id)) return;
+    if (p.mediaType === 'video' && (!p.mediaUrl || isServerNonPlayableMediaUrl(p.mediaUrl))) return;
     const text = `${p.content || ''} ${p.author?.displayName || ''} ${p.author?.username || ''} ${(p.hashtags || []).join(' ')}`;
     const sc = scoreText(text);
     if (sc > 0) {
@@ -3289,34 +3830,34 @@ export async function searchLiveSocialByQuery(
     const userPromise = raceCap(
       fastSearchTikWmJson(
         `https://www.tikwm.com/api/user/search?keywords=${encodeURIComponent(clean)}&count=14`,
-        2600
+        3800
       ),
-      2800,
+      4000,
       null
     );
 
     const challengePromise = raceCap(
       (async () => {
-        await delayMs(1120);
+        await delayMs(900);
         const chJson: any = await fastSearchTikWmJson(
           `https://www.tikwm.com/api/challenge/search?keywords=${encodeURIComponent(tagCand || clean)}&count=4`,
-          1900
+          1600
         );
         const list: any[] = Array.isArray(chJson?.data?.challenge_list) ? chJson.data.challenge_list : [];
         const topCh = list.find((c) => c?.id);
         if (!topCh?.id) return [] as any[];
-        await delayMs(1120);
+        await delayMs(950);
         const postsJson: any = await fastSearchTikWmJson(
           `https://www.tikwm.com/api/challenge/posts?challenge_id=${encodeURIComponent(String(topCh.id))}&count=20`,
-          2200
+          1800
         );
         return Array.isArray(postsJson?.data?.videos) ? postsJson.data.videos : [];
       })(),
-      5600,
+      4200,
       [] as any[]
     );
 
-    // Wait for user/search (~1.5s) first, then immediately launch embed fetches IN PARALLEL with challengePromise!
+    // Wait for user/search (~1.5-3.5s) first, then assign 1:1:1 platforms and fetch embeds per platform in parallel!
     const userJson: any = await userPromise;
     const userList: any[] = Array.isArray(userJson?.data?.user_list) ? userJson.data.user_list : [];
     for (const entry of userList) {
@@ -3334,71 +3875,6 @@ export async function searchLiveSocialByQuery(
         videoCount: Number(st?.videoCount || u?.videoCount || 0),
         verified: Boolean(u?.verified),
       });
-    }
-
-    const topEmbedHandles = matchedRawUsers
-      .map((u) => u.uniqueId)
-      .filter((h) => h && !h.includes(' '))
-      .slice(0, 2);
-
-    const embedRowsPromise: Promise<any[]> =
-      topEmbedHandles.length > 0
-        ? Promise.allSettled(
-            topEmbedHandles.map(async (handle) => {
-              const uMeta = matchedRawUsers.find((u) => u.uniqueId === handle);
-              const r = await fetch(`https://www.tiktok.com/embed/@${encodeURIComponent(handle)}`, {
-                headers: { 'User-Agent': REQUEST_UA, Accept: 'text/html' },
-                signal: AbortSignal.timeout(2200),
-              });
-              if (!r.ok) return [] as any[];
-              const html = await r.text();
-              const m = html.match(/<script id="__FRONTITY_CONNECT_STATE__"[^>]*>([\s\S]*?)<\/script>/);
-              if (!m?.[1]) return [] as any[];
-              const parsed = JSON.parse(m[1]);
-              const dataMap = parsed?.source?.data || {};
-              const entry: any = Object.values(dataMap).find(
-                (v: any) => v && (v.userInfo || Array.isArray(v.videoList))
-              );
-              const vList: any[] = Array.isArray(entry?.videoList) ? entry.videoList : [];
-              return vList.slice(0, 6).map((v: any) => ({
-                video_id: String(v?.id || ''),
-                title: String(v?.desc || v?.title || `${uMeta?.nickname || handle} Video`),
-                play: String(v?.playAddr || v?.video?.playAddr || ''),
-                _resolveUrl: `https://www.tiktok.com/@${encodeURIComponent(handle)}/video/${encodeURIComponent(
-                  String(v?.id || '')
-                )}`,
-                cover: String(v?.originCoverUrl || v?.coverUrl || v?.cover || ''),
-                duration: Number(v?.duration || v?.video?.duration || 24),
-                digg_count: Number(v?.diggCount || v?.stats?.diggCount || 0),
-                comment_count: Number(v?.commentCount || v?.stats?.commentCount || 0),
-                share_count: Number(v?.shareCount || v?.stats?.shareCount || 0),
-                play_count: Number(v?.playCount || v?.stats?.playCount || 0),
-                create_time: v?.createTime,
-                author: {
-                  id: uMeta?.id || handle,
-                  unique_id: handle,
-                  nickname: uMeta?.nickname || handle,
-                  avatar: uMeta?.avatar || '',
-                },
-              }));
-            })
-          ).then((settled) => {
-            const rows: any[] = [];
-            for (const s of settled) {
-              if (s.status === 'fulfilled' && Array.isArray(s.value)) rows.push(...s.value);
-            }
-            return rows;
-          })
-        : Promise.resolve([] as any[]);
-
-    const [challengeRows, embedRows] = await Promise.all([challengePromise, embedRowsPromise]);
-    const feedSearchRows: any[] = [];
-
-    const combinedTopicRows = [...feedSearchRows, ...challengeRows];
-    const maxRaw = Math.max(combinedTopicRows.length, embedRows.length);
-    for (let i = 0; i < maxRaw; i++) {
-      if (i < combinedTopicRows.length) rawVideoRows.push(combinedTopicRows[i]);
-      if (i < embedRows.length) rawVideoRows.push(embedRows[i]);
     }
 
     // Sticky platform map so creators keep consistent platform across search results
@@ -3451,6 +3927,81 @@ export async function searchLiveSocialByQuery(
         videoCount: u.videoCount,
         isVerified: u.verified,
       });
+    }
+
+    // Select up to 2 handles with videos from EACH social platform (TK, IG, FB) to fetch embeds in parallel
+    const pickedHandles: string[] = [];
+    const pickedSet = new Set<string>();
+    for (const plat of socialCycle) {
+      const candidates = searchedCreators
+        .filter((c) => c.source === plat && c.username && !c.username.includes(' '))
+        .sort((a, b) => Number((b.videoCount || 0) > 0) - Number((a.videoCount || 0) > 0));
+      for (const c of candidates.slice(0, 2)) {
+        if (!pickedSet.has(c.username)) {
+          pickedSet.add(c.username);
+          pickedHandles.push(c.username);
+        }
+      }
+    }
+
+    const embedRowsPromise: Promise<any[]> =
+      pickedHandles.length > 0
+        ? Promise.allSettled(
+            pickedHandles.map(async (handle) => {
+              const uMeta = matchedRawUsers.find((u) => u.uniqueId === handle);
+              const r = await fetch(`https://www.tiktok.com/embed/@${encodeURIComponent(handle)}`, {
+                headers: { 'User-Agent': REQUEST_UA, Accept: 'text/html' },
+                signal: AbortSignal.timeout(2400),
+              });
+              if (!r.ok) return [] as any[];
+              const html = await r.text();
+              const m = html.match(/<script id="__FRONTITY_CONNECT_STATE__"[^>]*>([\s\S]*?)<\/script>/);
+              if (!m?.[1]) return [] as any[];
+              const parsed = JSON.parse(m[1]);
+              const dataMap = parsed?.source?.data || {};
+              const entry: any = Object.values(dataMap).find(
+                (v: any) => v && Array.isArray(v.videoList) && v.videoList.length > 0
+              );
+              const vList: any[] = Array.isArray(entry?.videoList) ? entry.videoList : [];
+              return vList.slice(0, 4).map((v: any) => ({
+                video_id: String(v?.id || ''),
+                title: String(v?.desc || v?.title || `${uMeta?.nickname || handle} Video`),
+                play: String(v?.playAddr || v?.video?.playAddr || ''),
+                _resolveUrl: `https://www.tiktok.com/@${encodeURIComponent(handle)}/video/${encodeURIComponent(
+                  String(v?.id || '')
+                )}`,
+                cover: String(v?.originCoverUrl || v?.coverUrl || v?.cover || ''),
+                duration: Number(v?.duration || v?.video?.duration || 24),
+                digg_count: Number(v?.diggCount || v?.stats?.diggCount || 0),
+                comment_count: Number(v?.commentCount || v?.stats?.commentCount || 0),
+                share_count: Number(v?.shareCount || v?.stats?.shareCount || 0),
+                play_count: Number(v?.playCount || v?.stats?.playCount || 0),
+                create_time: v?.createTime,
+                author: {
+                  id: uMeta?.id || handle,
+                  unique_id: handle,
+                  nickname: uMeta?.nickname || handle,
+                  avatar: uMeta?.avatar || '',
+                },
+              }));
+            })
+          ).then((settled) => {
+            const rows: any[] = [];
+            for (const s of settled) {
+              if (s.status === 'fulfilled' && Array.isArray(s.value)) rows.push(...s.value);
+            }
+            return rows;
+          })
+        : Promise.resolve([] as any[]);
+
+    const [challengeRows, embedRows] = await Promise.all([challengePromise, embedRowsPromise]);
+    const feedSearchRows: any[] = [];
+
+    const combinedTopicRows = [...feedSearchRows, ...challengeRows];
+    const maxRaw = Math.max(combinedTopicRows.length, embedRows.length);
+    for (let i = 0; i < maxRaw; i++) {
+      if (i < combinedTopicRows.length) rawVideoRows.push(combinedTopicRows[i]);
+      if (i < embedRows.length) rawVideoRows.push(embedRows[i]);
     }
 
     const built = buildSocialPostsAndCreatorsFromRaw(rawVideoRows, seedPlatforms);

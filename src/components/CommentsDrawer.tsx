@@ -1,22 +1,51 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { X, Send, ThumbsUp, MessageSquare, AlertCircle, Loader2, CornerDownRight, Pencil, Trash2 } from 'lucide-react';
 import { api } from '../api';
-import type { PostComment, YouTubeCommentThread, UserProfile } from '../types';
+import type { PlatformSource, PostComment, YouTubeCommentThread, UserProfile } from '../types';
 import { useBackHandler } from '../hooks/useBackNavigation';
 import { FireRichText } from './fire/FireRichText';
 import { FireEmojiPicker } from './fire/FireEmojiPicker';
 import { FireDraftPreview, FirePickerTrigger } from './fire/FireComposerBar';
 import { FireLikeIcon } from './fire/MotherlandIcons';
 
+interface SocialNativeCommentItem {
+  id: string;
+  authorName: string;
+  authorUsername?: string;
+  authorAvatar?: string;
+  text: string;
+  likesCount: number;
+  createdAt: string;
+  replyCount?: number;
+  source?: string;
+}
+
+function formatSafeCommentDate(raw?: string): string {
+  if (!raw) return '';
+  const ts = Date.parse(raw);
+  if (!Number.isNaN(ts)) {
+    return new Date(ts).toLocaleDateString();
+  }
+  return raw;
+}
+
 interface CommentsDrawerProps {
   isOpen: boolean;
   onClose: () => void;
   postId?: string;
   youtubeVideoId?: string;
+  source?: PlatformSource;
+  externalUrl?: string;
   title?: string;
   currentUser: UserProfile | null;
   onOpenAuth?: () => void;
-  onOpenCreator?: (creator: { id: string; name: string; username?: string; avatar?: string; source?: 'motherland' | 'youtube' }) => void;
+  onOpenCreator?: (creator: {
+    id: string;
+    name: string;
+    username?: string;
+    avatar?: string;
+    source?: PlatformSource;
+  }) => void;
 }
 
 export const CommentsDrawer: React.FC<CommentsDrawerProps> = ({
@@ -24,6 +53,8 @@ export const CommentsDrawer: React.FC<CommentsDrawerProps> = ({
   onClose,
   postId,
   youtubeVideoId,
+  source,
+  externalUrl,
   title,
   currentUser,
   onOpenAuth,
@@ -31,6 +62,7 @@ export const CommentsDrawer: React.FC<CommentsDrawerProps> = ({
 }) => {
   const [motherlandComments, setMotherlandComments] = useState<PostComment[]>([]);
   const [youtubeComments, setYoutubeComments] = useState<YouTubeCommentThread[]>([]);
+  const [socialComments, setSocialComments] = useState<SocialNativeCommentItem[]>([]);
   const [commentsDisabled, setCommentsDisabled] = useState(false);
   const [disabledMessage, setDisabledMessage] = useState('');
   const [noticeMsg, setNoticeMsg] = useState('');
@@ -58,11 +90,17 @@ export const CommentsDrawer: React.FC<CommentsDrawerProps> = ({
 
   const isYouTube = Boolean(youtubeVideoId);
   const canonicalId = youtubeVideoId ? `yt_${youtubeVideoId}` : (postId || '');
+  const isExternalSocialVideo =
+    !isYouTube &&
+    (Boolean(externalUrl) ||
+      /^(tk|ig|fb)_/i.test(canonicalId) ||
+      Boolean(source && source !== 'motherland'));
 
   useBackHandler('comments-drawer', isOpen, onClose, 65);
 
   useEffect(() => {
     if (!isOpen) return;
+    let active = true;
     setNoticeMsg('');
     setCommentsDisabled(false);
     setDisabledMessage('');
@@ -77,12 +115,33 @@ export const CommentsDrawer: React.FC<CommentsDrawerProps> = ({
       loadMotherlandComments(canonicalId);
     }
     if (isYouTube && youtubeVideoId) {
+      setSocialComments([]);
       loadYouTubeComments(youtubeVideoId);
-    } else {
+    } else if (isExternalSocialVideo) {
       setYoutubeComments([]);
       setNextPageToken(null);
+      api
+        .getSocialComments({
+          postId: canonicalId,
+          source: source || undefined,
+          videoUrl: externalUrl || undefined,
+        })
+        .then((res) => {
+          if (active) setSocialComments(res.items || []);
+        })
+        .catch(() => {
+          if (active) setSocialComments([]);
+        });
+    } else {
+      setYoutubeComments([]);
+      setSocialComments([]);
+      setNextPageToken(null);
     }
-  }, [isOpen, canonicalId, isYouTube, youtubeVideoId]);
+
+    return () => {
+      active = false;
+    };
+  }, [isOpen, canonicalId, isYouTube, youtubeVideoId, isExternalSocialVideo, source, externalUrl]);
 
   const loadMotherlandComments = async (id: string) => {
     if (!id) return;
@@ -289,7 +348,7 @@ export const CommentsDrawer: React.FC<CommentsDrawerProps> = ({
 
   const renderMotherlandCommentsList = () => {
     if (motherlandComments.length === 0) {
-      if (isYouTube && !commentsDisabled) return null;
+      if ((isYouTube && !commentsDisabled) || socialComments.length > 0) return null;
       return (
         <div className="py-8 text-center text-xs text-[var(--text-secondary)]">
           Be the first on MOTHERLAND to share your thoughts!
@@ -501,12 +560,14 @@ export const CommentsDrawer: React.FC<CommentsDrawerProps> = ({
           {isExternalNonPost && (
             <div className="px-3 py-2 rounded-xl bg-[var(--bg-surface-alt)] border border-[var(--border-subtle)] text-[11px] text-[var(--text-secondary)]">
               {isYouTube && !commentsDisabled
-                ? 'MOTHERLAND & live YouTube comments appear here. Comments without YouTube OAuth stay exclusively on MOTHERLAND.'
-                : 'Comments posted here are exclusive to MOTHERLAND users and stay inside MOTHERLAND.'}
+                ? 'Live YouTube comments & MOTHERLAND community discussion.'
+                : socialComments.length > 0
+                  ? 'Original creator comments & MOTHERLAND community discussion.'
+                  : 'Comments posted here appear across MOTHERLAND for all viewers.'}
             </div>
           )}
 
-          {isLoading && motherlandComments.length === 0 && youtubeComments.length === 0 ? (
+          {isLoading && motherlandComments.length === 0 && youtubeComments.length === 0 && socialComments.length === 0 ? (
             <div className="py-12 flex flex-col items-center justify-center text-[var(--text-secondary)] gap-2">
               <Loader2 className="w-6 h-6 animate-spin text-[var(--accent-primary)]" />
               <span className="text-xs">Loading comments...</span>
@@ -562,7 +623,7 @@ export const CommentsDrawer: React.FC<CommentsDrawerProps> = ({
                             <div className="flex items-center gap-2">
                               <span className="text-xs font-bold text-[var(--text-primary)]">{cmt.authorDisplayName}</span>
                               <span className="text-[10px] text-[var(--text-muted)]">
-                                {new Date(cmt.publishedAt).toLocaleDateString()}
+                                {formatSafeCommentDate(cmt.publishedAt)}
                               </span>
                             </div>
                             <div
@@ -623,7 +684,61 @@ export const CommentsDrawer: React.FC<CommentsDrawerProps> = ({
               )}
             </>
           ) : (
-            <div className="space-y-3">{renderMotherlandCommentsList()}</div>
+            <div className="space-y-4">
+              {socialComments.length > 0 && (
+                <div className="space-y-3">
+                  <div className="text-[11px] font-bold uppercase tracking-wider text-[var(--text-secondary)]">
+                    Creator Platform Comments ({socialComments.length})
+                  </div>
+                  {socialComments.map((sc) => (
+                    <div key={sc.id} className="flex gap-3">
+                      {sc.authorAvatar ? (
+                        <img
+                          src={sc.authorAvatar}
+                          alt={sc.authorName}
+                          referrerPolicy="no-referrer"
+                          className="w-8 h-8 rounded-full object-cover flex-shrink-0 border border-[var(--border-subtle)]"
+                        />
+                      ) : (
+                        <div className="w-8 h-8 rounded-full bg-[var(--bg-surface-alt)] border border-[var(--border-subtle)] flex items-center justify-center text-xs font-bold text-[var(--text-primary)] flex-shrink-0">
+                          {(sc.authorName || 'U').slice(0, 1).toUpperCase()}
+                        </div>
+                      )}
+                      <div className="flex-1 min-w-0">
+                        <div className="flex items-center gap-2">
+                          <span className="text-xs font-bold text-[var(--text-primary)] truncate">
+                            {sc.authorName}
+                          </span>
+                          {sc.createdAt && (
+                            <span className="text-[10px] text-[var(--text-muted)] shrink-0">
+                              {formatSafeCommentDate(sc.createdAt)}
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-xs text-[var(--text-secondary)] mt-1 leading-relaxed break-words">
+                          {sc.text}
+                        </p>
+                        {sc.likesCount > 0 && (
+                          <div className="flex items-center gap-1 mt-1.5 text-[11px] text-[var(--text-muted)] tabular-nums">
+                            <ThumbsUp className="w-3 h-3" />
+                            <span>{sc.likesCount.toLocaleString()}</span>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              <div className="space-y-3">
+                {socialComments.length > 0 && motherlandComments.length > 0 && (
+                  <div className="pt-2 border-t border-[var(--border-subtle)] text-[11px] font-bold uppercase tracking-wider text-[var(--accent-primary)]">
+                    MOTHERLAND Comments ({motherlandComments.length})
+                  </div>
+                )}
+                {renderMotherlandCommentsList()}
+              </div>
+            </div>
           )}
         </div>
 

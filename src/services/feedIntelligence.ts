@@ -20,6 +20,7 @@ import type {
   UserRecommendationProfile,
 } from '../types';
 import { getSessionSeed, normalizeSuppressId } from './watchSuppression';
+import { getStoredUserCountry, normalizeCountryCode } from './countryCatalog';
 
 const FEED_INTEL_STORAGE_PREFIX = 'motherland_feed_intel_v1';
 
@@ -458,42 +459,49 @@ function seededShuffleList<T>(arr: T[], seedStr: string): T[] {
  * If the viewer builds strong English/international preference, English regions elevate organically
  * while keeping South Asia strong.
  */
-export function getPreferredRegionOrder(seedStr: string, category = 'all'): string[] {
+export function getPreferredRegionOrder(
+  seedStr: string,
+  category = 'all',
+  preferredCountry?: string
+): string[] {
   const profile = getLocalFeedIntelProfile();
   const bnScore = profile.languageScores?.bn || 0;
   const hiScore = profile.languageScores?.hi || 0;
   const enScore = profile.languageScores?.en || 0;
+  const activeCountry = normalizeCountryCode(preferredCountry || getStoredUserCountry());
 
   if (category === 'bangla') {
-    return ['BD', 'IN', 'NP', 'GB', 'US', 'AE', 'SG', 'MY'];
+    return Array.from(new Set([activeCountry, 'BD', 'IN', 'NP', 'PK', 'GB', 'US', 'AE', 'SG', 'MY']));
   }
 
-  const southAsia = seededShuffleList([...PRIORITY_SOUTH_ASIA_REGIONS], `${seedStr}_sa`);
+  const coreAndSelected = Array.from(new Set([activeCountry, ...PRIORITY_SOUTH_ASIA_REGIONS]));
+  const remainingHub = coreAndSelected.slice(1);
+  const southAsia = [coreAndSelected[0], ...seededShuffleList(remainingHub, `${seedStr}_sa`)];
   const topGlobal = seededShuffleList([...TOP_GLOBAL_CREATOR_REGIONS], `${seedStr}_gl`);
 
-  // If viewer strongly leans English (> 2x Bangla+Hindi), mix US/GB ahead slightly more often
+  // If viewer strongly leans English (> 2x Bangla+Hindi), mix US/GB ahead slightly more often while keeping activeCountry first
   const southAsiaAffinity = bnScore + hiScore + 14;
   if (enScore > southAsiaAffinity * 1.35) {
-    // 1 Global -> 1 South Asia alternating
-    const mixed: string[] = [];
+    const mixed: string[] = [activeCountry];
     const maxLen = Math.max(southAsia.length, topGlobal.length);
     for (let i = 0; i < maxLen; i++) {
-      if (i < topGlobal.length) mixed.push(topGlobal[i]);
-      if (i < southAsia.length) mixed.push(southAsia[i]);
+      if (i < topGlobal.length && !mixed.includes(topGlobal[i])) mixed.push(topGlobal[i]);
+      if (i < southAsia.length && !mixed.includes(southAsia[i])) mixed.push(southAsia[i]);
     }
     return mixed;
   }
 
-  // Default: Bangladesh + India (Kolkata/Hindi) + Nepal strongly interleaved with Global nations
+  // Default: Selected Country + Bangladesh + India + Pakistan + Nepal prioritized with Top Global nations
   const result: string[] = [];
   let si = 0;
   let gi = 0;
   while (si < southAsia.length || gi < topGlobal.length) {
     if (si < southAsia.length) result.push(southAsia[si++]);
     if (si < southAsia.length) result.push(southAsia[si++]);
-    if (gi < topGlobal.length) result.push(topGlobal[gi++]);
+    if (gi < topGlobal.length && !result.includes(topGlobal[gi])) result.push(topGlobal[gi]);
+    gi++;
   }
-  return result;
+  return Array.from(new Set(result));
 }
 
 /**

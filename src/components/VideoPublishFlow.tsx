@@ -25,6 +25,7 @@ import { useBackHandler } from '../hooks/useBackNavigation';
 import type { UserProfile, YouTubeOAuthStatus, YouTubeUploadResult } from '../types';
 import { getStoredGoogleAuth, type GoogleAuthUser } from '../services/youtubeAuthService';
 import { YouTubeAccountModal } from './video/YouTubeAccountModal';
+import { useMotherlandServerReady } from '../services/offlineVideoEngine';
 
 interface VideoPublishFlowProps {
   isOpen: boolean;
@@ -61,6 +62,7 @@ export const VideoPublishFlow: React.FC<VideoPublishFlowProps> = ({
   onYouTubeConnectionChanged,
 }) => {
   const [step, setStep] = useState<'select' | 'motherland' | 'youtube'>(initialDestination);
+  const isMotherlandReady = useMotherlandServerReady();
 
   // MOTHERLAND Upload State
   const [mlVideoFile, setMlVideoFile] = useState<File | null>(null);
@@ -250,6 +252,10 @@ export const VideoPublishFlow: React.FC<VideoPublishFlowProps> = ({
 
   const handleMotherlandSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!isMotherlandReady) {
+      setMlError('মাদারল্যান্ড সোশ্যাল মিডিয়া প্রস্তুত হচ্ছে — কিছুক্ষণ পর আবার চেষ্টা করুন।');
+      return;
+    }
     if (!mlVideoFile) {
       setMlError('Please select a video file from your device.');
       return;
@@ -678,6 +684,12 @@ export const VideoPublishFlow: React.FC<VideoPublishFlowProps> = ({
                     />
                   </div>
 
+                  {!isMotherlandReady && (
+                    <div className="p-3 rounded-xl bg-[var(--bg-surface-alt)] border border-[var(--border-subtle)] text-xs text-[var(--text-secondary)]">
+                      মাদারল্যান্ড সোশ্যাল মিডিয়া প্রস্তুত হচ্ছে — কিছুক্ষণ পর আপলোড চালু হবে।
+                    </div>
+                  )}
+
                   {mlError && (
                     <div className="p-3 rounded-xl bg-[var(--danger-soft)] border border-[var(--danger)]/35 text-xs text-[var(--danger)] flex items-start gap-2">
                       <AlertCircle className="w-4 h-4 flex-shrink-0 mt-0.5" />
@@ -710,7 +722,7 @@ export const VideoPublishFlow: React.FC<VideoPublishFlowProps> = ({
                     </button>
                     <button
                       type="submit"
-                      disabled={mlUploading || !mlVideoFile}
+                      disabled={mlUploading || !mlVideoFile || !isMotherlandReady}
                       className="min-h-[44px] px-5 py-2.5 rounded-xl bg-[var(--accent-primary)] hover:bg-[var(--accent-primary-hover)] disabled:opacity-40 text-[var(--accent-primary-contrast)] font-bold text-xs flex items-center gap-2 shadow-md"
                     >
                       {mlUploading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Upload className="w-4 h-4" />}

@@ -77,12 +77,17 @@ import {
   VideoDubbingSubtitleBar,
 } from './video/VideoVoiceMenuSection';
 import { warmVideoStreamFast } from '../utils/instantVideoPreloader';
+import { markBrokenVideo } from '../services/brokenVideoGuard';
 
 interface PostCardProps {
   post: Post;
   currentUser: UserProfile | null;
   onReact: (postId: string, reaction: ReactionType) => void;
-  onOpenComments: (postId: string, youtubeVideoId?: string) => void;
+  onOpenComments: (
+    postId: string,
+    youtubeVideoId?: string,
+    meta?: { source?: PlatformSource; externalUrl?: string }
+  ) => void;
   onToggleSave: (postId: string) => void;
   onSharePost?: (postId: string) => Promise<void> | void;
   onDeletePost?: (postId: string) => void;
@@ -394,6 +399,18 @@ export const PostCard: React.FC<PostCardProps> = ({
     const onMessage = (event: MessageEvent) => {
       const parsed = parseYTInfoMessage(event, inlineYtIframeRef.current);
       if (!parsed) return;
+      if (typeof parsed.errorCode === 'number') {
+        inlineYtPlayingRef.current = false;
+        markInlineVideoInactive(post.id);
+        markBrokenVideo({
+          id: post.id,
+          youtubeId: ytId,
+          externalId: post.externalId,
+          source: post.source,
+          reason: `yt_error_${parsed.errorCode}`,
+        });
+        return;
+      }
       if (typeof parsed.currentTime === 'number') {
         setPlaybackTime(parsed.currentTime);
       }
@@ -1166,9 +1183,52 @@ export const PostCard: React.FC<PostCardProps> = ({
               controls
               onError={() => {
                 if (post.mediaUrl && !fallbackVideoUrl) {
-                  void resolveOfflineMediaUrl(post.mediaUrl, true).then((u) => {
-                    const current = fallbackVideoUrl || resolvedVideoUrl || post.mediaUrl;
-                    if (u && u !== current) setFallbackVideoUrl(u);
+                  void resolveOfflineMediaUrl(post.mediaUrl, true)
+                    .then((u) => {
+                      const current = fallbackVideoUrl || resolvedVideoUrl || post.mediaUrl;
+                      if (u && u !== current) {
+                        setFallbackVideoUrl(u);
+                      } else {
+                        markInlineVideoInactive(post.id);
+                        markBrokenVideo({
+                          id: post.id,
+                          externalId: post.externalId,
+                          mediaUrl: post.mediaUrl,
+                          source: post.source,
+                          reason: 'post_video_error',
+                        });
+                      }
+                    })
+                    .catch(() => {
+                      markInlineVideoInactive(post.id);
+                      markBrokenVideo({
+                        id: post.id,
+                        externalId: post.externalId,
+                        mediaUrl: post.mediaUrl,
+                        source: post.source,
+                        reason: 'post_video_error',
+                      });
+                    });
+                } else {
+                  markInlineVideoInactive(post.id);
+                  markBrokenVideo({
+                    id: post.id,
+                    externalId: post.externalId,
+                    mediaUrl: post.mediaUrl,
+                    source: post.source,
+                    reason: 'post_video_error',
+                  });
+                }
+              }}
+              onLoadedMetadata={(e) => {
+                if (e.currentTarget.videoWidth === 0 && e.currentTarget.videoHeight === 0) {
+                  markInlineVideoInactive(post.id);
+                  markBrokenVideo({
+                    id: post.id,
+                    externalId: post.externalId,
+                    mediaUrl: post.mediaUrl,
+                    source: post.source,
+                    reason: 'post_audio_only_video',
                   });
                 }
               }}
@@ -1307,7 +1367,12 @@ export const PostCard: React.FC<PostCardProps> = ({
             <button
               type="button"
               className="hover:underline"
-              onClick={() => onOpenComments(post.id, post.source === 'youtube' ? post.externalId : undefined)}
+              onClick={() =>
+                onOpenComments(post.id, post.source === 'youtube' ? post.externalId : undefined, {
+                  source: post.source,
+                  externalUrl: post.originalUrl || post.mediaUrl,
+                })
+              }
             >
               {post.stats.comments.toLocaleString()} comments
             </button>
@@ -1382,7 +1447,12 @@ export const PostCard: React.FC<PostCardProps> = ({
           {/* Comment / Talk */}
           <button
             type="button"
-            onClick={() => onOpenComments(post.id, post.source === 'youtube' ? post.externalId : undefined)}
+            onClick={() =>
+              onOpenComments(post.id, post.source === 'youtube' ? post.externalId : undefined, {
+                source: post.source,
+                externalUrl: post.originalUrl || post.mediaUrl,
+              })
+            }
             className="ml-flame-box min-h-[38px] w-full flex items-center justify-center gap-1 px-1.5 sm:px-2.5 py-1.5 rounded-xl text-[11px] sm:text-xs font-semibold min-w-0"
           >
             <TalkIcon size={16} className="shrink-0" />

@@ -29,6 +29,9 @@ import {
 import {
   useOfflineConnectivity,
   useOfflineVaultState,
+  useMotherlandServerReady,
+  isAppOnline,
+  isMotherlandServerAvailable,
   getOfflinePosts,
   getOfflineShorts,
   getOfflineLongVideos,
@@ -107,10 +110,17 @@ import { pauseAllFeedAutoplay, setAutoplaySuspended } from './utils/feedAutoplay
 import { HomeShortsCarousel } from './components/HomeShortsCarousel';
 import { HomeLiveCarousel } from './components/HomeLiveCarousel';
 import { useFirebase } from './contexts/FirebaseContext';
+import {
+  BROKEN_VIDEO_DETECTED_EVENT,
+  BrokenVideoDetail,
+  filterPlayableVideos,
+  matchesBrokenVideoDetail,
+} from './services/brokenVideoGuard';
 
 const LEGACY_FEED_CACHE_KEY = 'motherland_instant_cache_v1';
 const BOOT_SNAPSHOT_KEY = 'motherland_boot_snapshot_v2';
 const LAST_USER_HINT_KEY = 'motherland_last_user_hint';
+const HOME_PAGE_SIZE = 18;
 
 interface BootSnapshotData {
   savedAt: number;
@@ -145,7 +155,38 @@ function readBootSnapshot(): BootSnapshotData | null {
     if (parsed.userId && cachedUser?.id && parsed.userId !== cachedUser.id) {
       return null;
     }
-    return parsed;
+    // Keep MOTHERLAND social items hidden until background sync confirms MOTHERLAND backend readiness
+    if (isAppOnline() && !isMotherlandServerAvailable()) {
+      return {
+        ...parsed,
+        posts: Array.isArray(parsed.posts)
+          ? filterPlayableVideos(parsed.posts.filter((p) => p?.source && p.source !== 'motherland'))
+          : [],
+        stories: Array.isArray(parsed.stories)
+          ? filterPlayableVideos(parsed.stories.filter((s) => (s as any)?.source && (s as any).source !== 'motherland'))
+          : [],
+        shorts: Array.isArray(parsed.shorts)
+          ? filterPlayableVideos(parsed.shorts.filter((s) => s?.source && s.source !== 'motherland'))
+          : [],
+        longVideos: Array.isArray(parsed.longVideos)
+          ? filterPlayableVideos(parsed.longVideos.filter((v) => v?.source && v.source !== 'motherland'))
+          : [],
+        liveStreams: Array.isArray(parsed.liveStreams)
+          ? filterPlayableVideos(parsed.liveStreams.filter((v) => v?.source !== 'motherland'))
+          : [],
+        socialCreators: Array.isArray(parsed.socialCreators)
+          ? parsed.socialCreators.filter((c) => c?.source && c.source !== 'motherland')
+          : [],
+      };
+    }
+    return {
+      ...parsed,
+      posts: Array.isArray(parsed.posts) ? filterPlayableVideos(parsed.posts) : [],
+      stories: Array.isArray(parsed.stories) ? filterPlayableVideos(parsed.stories) : [],
+      shorts: Array.isArray(parsed.shorts) ? filterPlayableVideos(parsed.shorts) : [],
+      longVideos: Array.isArray(parsed.longVideos) ? filterPlayableVideos(parsed.longVideos) : [],
+      liveStreams: Array.isArray(parsed.liveStreams) ? filterPlayableVideos(parsed.liveStreams) : [],
+    };
   } catch {
     return null;
   }
@@ -240,24 +281,55 @@ function writeBootSnapshot(snap: BootSnapshotData): void {
       liveStreams: compactLive,
       socialCreators: compactCreators,
     };
-    localStorage.setItem(BOOT_SNAPSHOT_KEY, JSON.stringify(compact));
+    try {
+      localStorage.removeItem(LEGACY_FEED_CACHE_KEY);
+    } catch {
+      // ignore
+    }
+    const serialized = JSON.stringify(compact);
+    if (serialized.length > 420_000) {
+      throw new Error('Boot snapshot exceeds compact budget');
+    }
+    localStorage.setItem(BOOT_SNAPSHOT_KEY, serialized);
   } catch {
     // Fallback smaller compact slice if device localStorage quota is tight
     try {
       const tiny: BootSnapshotData = {
         savedAt: Date.now(),
         userId: snap.userId || null,
-        posts: (snap.posts || []).slice(0, 28).map((p) => ({
+        posts: (snap.posts || []).slice(0, 18).map((p) => ({
           ...p,
-          content: compactText(p.content, 160),
+          content: compactText(p.content, 120),
           mediaUrl: compactUrlForBoot(p.mediaUrl) || undefined,
           thumbnailUrl: compactUrlForBoot(p.thumbnailUrl) || undefined,
+          author: {
+            ...p.author,
+            avatar: compactUrlForBoot(p.author?.avatar),
+          },
           images: undefined,
           comments: undefined,
         })),
-        stories: (snap.stories || []).slice(0, 15),
-        shorts: (snap.shorts || []).slice(0, 28),
-        longVideos: (snap.longVideos || []).slice(0, 20),
+        stories: (snap.stories || []).slice(0, 12).map((st) => ({
+          ...st,
+          mediaUrl: compactUrlForBoot(st.mediaUrl),
+          userAvatar: compactUrlForBoot(st.userAvatar),
+        })),
+        shorts: (snap.shorts || []).slice(0, 18).map((s) => ({
+          ...s,
+          title: compactText(s.title, 100),
+          caption: '',
+          thumbnailUrl: compactUrlForBoot(s.thumbnailUrl),
+          videoUrl: compactUrlForBoot(s.videoUrl),
+          creator: { ...s.creator, avatar: compactUrlForBoot(s.creator?.avatar) },
+        })),
+        longVideos: (snap.longVideos || []).slice(0, 14).map((v) => ({
+          ...v,
+          title: compactText(v.title, 100),
+          description: '',
+          thumbnailUrl: compactUrlForBoot(v.thumbnailUrl),
+          videoUrl: undefined,
+          channel: { ...v.channel, avatar: compactUrlForBoot(v.channel?.avatar) },
+        })),
         liveStreams: [],
         socialCreators: [],
       };
@@ -313,6 +385,7 @@ export default function App() {
   const [currentUser, setCurrentUser] = useState<UserProfile | null>(() => api.getCachedUser());
   const [authToken, setAuthToken] = useState<string>(() => api.getToken() || '');
   const { isOnline, isOfflineModeActive } = useOfflineConnectivity();
+  const isMotherlandReady = useMotherlandServerReady();
   const offlineVault = useOfflineVaultState();
   const wasOfflineRef = useRef<boolean>(!isOnline);
   const [posts, setPosts] = useState<Post[]>(() =>
@@ -416,6 +489,7 @@ export default function App() {
   const longVideosAbortRef = useRef<AbortController | null>(null);
   const longVideosReqSeqRef = useRef<number>(0);
   const isLoadingMorePostsRef = useRef<boolean>(false);
+  const homeEmptyScrollRetryRef = useRef<number>(0);
   const isLoadingMoreShortsRef = useRef<boolean>(false);
   const sessionExpiredPromptedRef = useRef(false);
   const savedScrollRef = useRef<number>(0);
@@ -489,6 +563,8 @@ export default function App() {
     isOpen: boolean;
     postId?: string;
     youtubeVideoId?: string;
+    source?: PlatformSource;
+    externalUrl?: string;
     title?: string;
   }>({ isOpen: false });
 
@@ -727,11 +803,12 @@ export default function App() {
       })
       .catch(() => {});
 
-    // Pre-hydrate IndexedDB offline vault on startup if Frame-0 boot snapshot is sparse/empty
+    // Pre-hydrate IndexedDB offline vault on startup only when offline
     if (
-      postsRef.current.length === 0 ||
-      shortsRef.current.length === 0 ||
-      longVideosRef.current.length === 0
+      !isAppOnline() &&
+      (postsRef.current.length === 0 ||
+        shortsRef.current.length === 0 ||
+        longVideosRef.current.length === 0)
     ) {
       void Promise.all([
         getOfflinePosts(),
@@ -758,7 +835,7 @@ export default function App() {
     void bootstrapApp();
     void resolveAndOpenDeepLink();
 
-    // Invisible silent background re-hydration when a sleeping free-tier host wakes up after 1-2 mins
+    // Silent background re-hydration once MOTHERLAND Social Media backend becomes ready
     const onServerAwake = () => {
       if (
         !shortsPlayerState.isOpen &&
@@ -770,6 +847,9 @@ export default function App() {
         void refreshCurrentUserCounts();
         void refreshNotifications();
         void refreshUnreadMessages();
+        if (feedFilterRef.current === 'motherland' || feedFilterRef.current === 'saved') {
+          void loadPosts(feedFilterRef.current, true, { preserveExisting: true, silent: true });
+        }
       }
     };
     window.addEventListener(SERVER_AWAKE_EVENT, onServerAwake);
@@ -861,7 +941,7 @@ export default function App() {
     videoPublishState.isOpen,
   ]);
 
-  // Live permanent watched suppression pruning across feeds while protecting any currently playing video
+  // Live permanent watched suppression + broken-video quarantine pruning across all feeds & caches
   useEffect(() => {
     const onSuppressed = () => {
       setPosts((prev) => {
@@ -887,8 +967,46 @@ export default function App() {
         )
       );
     };
+    const onBroken = (event: Event) => {
+      const detail = (event as CustomEvent<BrokenVideoDetail>).detail;
+      if (!detail) return;
+      (['all', 'for_you', 'motherland', 'saved'] as const).forEach((tab) => {
+        const cached = homeFeedCacheRef.current[tab];
+        if (cached?.posts?.length) {
+          homeFeedCacheRef.current[tab] = {
+            ...cached,
+            posts: cached.posts.filter((p) => !matchesBrokenVideoDetail(p, detail)),
+          };
+        }
+      });
+      setPosts((prev) => prev.filter((p) => !matchesBrokenVideoDetail(p, detail)));
+      setStories((prev) => prev.filter((s) => !matchesBrokenVideoDetail(s, detail)));
+      setShorts((prev) => prev.filter((s) => !matchesBrokenVideoDetail(s, detail)));
+      setLiveStreams((prev) => prev.filter((v) => !matchesBrokenVideoDetail(v, detail)));
+      setLongVideos((prev) => prev.filter((v) => !matchesBrokenVideoDetail(v, detail)));
+      setShortsPlayerState((st) => {
+        if (!st.isOpen || st.list.length === 0) return st;
+        const filteredList = st.list.filter((item) => !matchesBrokenVideoDetail(item, detail));
+        if (filteredList.length === st.list.length) return st;
+        return {
+          ...st,
+          list: filteredList,
+          initialIndex: Math.min(st.initialIndex, Math.max(0, filteredList.length - 1)),
+        };
+      });
+      if (activeWatchVideo && matchesBrokenVideoDetail(activeWatchVideo, detail)) {
+        const nextPlayable = longVideosRef.current.find(
+          (v) => !matchesBrokenVideoDetail(v, detail) && v.id !== activeWatchVideo.id
+        );
+        setActiveWatchVideo(nextPlayable || null);
+      }
+    };
     window.addEventListener(WATCH_SUPPRESSED_EVENT, onSuppressed);
-    return () => window.removeEventListener(WATCH_SUPPRESSED_EVENT, onSuppressed);
+    window.addEventListener(BROKEN_VIDEO_DETECTED_EVENT, onBroken);
+    return () => {
+      window.removeEventListener(WATCH_SUPPRESSED_EVENT, onSuppressed);
+      window.removeEventListener(BROKEN_VIDEO_DETECTED_EVENT, onBroken);
+    };
   }, [shortsPlayerState.isOpen, activeWatchVideo]);
 
   const refreshPeopleDiscovery = useCallback(async (userOverride?: UserProfile | null) => {
@@ -910,18 +1028,20 @@ export default function App() {
       let suggestedList: UserProfile[] = [];
       let pendingList: FriendRequest[] = [];
 
-      if (activeUser || api.getToken()) {
-        const fr = await api.getFriendsData().catch(() => null);
-        if (fr) {
-          suggestedList = fr.suggested || [];
-          pendingList = fr.pendingRequests || [];
+      if (isMotherlandServerAvailable()) {
+        if (activeUser || api.getToken()) {
+          const fr = await api.getFriendsData().catch(() => null);
+          if (fr) {
+            suggestedList = fr.suggested || [];
+            pendingList = fr.pendingRequests || [];
+          } else {
+            const res = await api.searchUsers('').catch(() => ({ users: [] as UserProfile[] }));
+            suggestedList = (res.users || []).filter((u) => u.id !== activeUser?.id);
+          }
         } else {
           const res = await api.searchUsers('').catch(() => ({ users: [] as UserProfile[] }));
-          suggestedList = (res.users || []).filter((u) => u.id !== activeUser?.id);
+          suggestedList = res.users || [];
         }
-      } else {
-        const res = await api.searchUsers('').catch(() => ({ users: [] as UserProfile[] }));
-        suggestedList = res.users || [];
       }
 
       setPeopleDiscovery({
@@ -972,7 +1092,7 @@ export default function App() {
   }, []);
 
   const dedupeHomePosts = (rawList: Post[]): Post[] => {
-    const filtered = filterUnsuppressed(rawList || [], true);
+    const filtered = filterPlayableVideos(filterUnsuppressed(rawList || [], true));
     const seen = new Set<string>();
     const deduped: Post[] = [];
     for (const p of filtered) {
@@ -1101,7 +1221,7 @@ export default function App() {
   ) => {
     const preserveExisting = options?.preserveExisting !== false;
     if (Array.isArray(rawShorts)) {
-      const fresh = filterUnsuppressed(rawShorts).filter(isEligibleShortVideo);
+      const fresh = filterPlayableVideos(filterUnsuppressed(rawShorts)).filter(isEligibleShortVideo);
       if (fresh.length > 0) {
         setShorts(fresh);
         setShortsPage(1);
@@ -1166,7 +1286,7 @@ export default function App() {
     try {
       const res = await api.getYouTubeLive('', '');
       if (Array.isArray(res.items) && res.items.length > 0) {
-        setLiveStreams(res.items);
+        setLiveStreams(filterPlayableVideos(res.items));
       }
     } catch {
       // Keep existing live streams if temporary error
@@ -1200,7 +1320,7 @@ export default function App() {
     shortsAbortRef.current = shortsController;
     longVideosAbortRef.current = longController;
 
-    if (!isSilent && postsRef.current.length === 0) {
+    if (postsRef.current.length === 0) {
       setIsLoadingHomePosts(true);
     }
     if (!isSilent && shortsRef.current.length === 0) {
@@ -1212,33 +1332,148 @@ export default function App() {
       if (postsRef.current.length === 0) {
         setHomeFeedError('');
       }
+      // Start silent background check without delaying app startup (YouTube, Live TV, TikTok, IG, FB run immediately)
+      startSilentServerWakeup();
+
+      const serverReady = isMotherlandServerAvailable();
       const hasOptimisticSession = Boolean(currentUserRef.current || api.getToken());
+      const postsPromise = api
+        .getPosts(activeFilterAtStart, 'all', 1, HOME_PAGE_SIZE, '', postsController.signal)
+        .then(async (pData) => {
+          if (postsSeq !== homePostsReqSeqRef.current || postsController.signal.aborted) return pData;
+          const nextPosts = dedupeHomePosts(pData.posts || []);
+          const apiErr = (pData as any).errorMessage ? String((pData as any).errorMessage) : '';
+          if (nextPosts.length === 0 && postsRef.current.length === 0 && !isAppOnline()) {
+            const offFallback = await getOfflinePosts().catch(() => []);
+            if (offFallback.length > 0 && postsSeq === homePostsReqSeqRef.current) {
+              commitHomeFeedResult(activeFilterAtStart, offFallback, true, '', {
+                allowEmpty: false,
+                preserveExisting: true,
+              });
+            }
+          } else {
+            commitHomeFeedResult(
+              activeFilterAtStart,
+              nextPosts,
+              pData.hasMore !== false,
+              (pData as any).nextYtCursor || '',
+              {
+                allowEmpty: !apiErr && !(pData as any).quotaExceeded,
+                preserveExisting,
+                errorMsg: '',
+              }
+            );
+          }
+          return pData;
+        })
+        .catch(async (err: any) => {
+          if (
+            err?.name !== 'AbortError' &&
+            postsSeq === homePostsReqSeqRef.current &&
+            postsRef.current.length === 0 &&
+            !isAppOnline()
+          ) {
+            const offFallback = await getOfflinePosts().catch(() => []);
+            if (offFallback.length > 0) {
+              commitHomeFeedResult(activeFilterAtStart, offFallback, true, '', {
+                allowEmpty: false,
+                preserveExisting: true,
+              });
+            }
+          }
+          throw err;
+        })
+        .finally(() => {
+          if (postsSeq === homePostsReqSeqRef.current) {
+            setIsLoadingHomePosts(false);
+            setIsFetchingInitialPosts(false);
+          }
+        });
+
+      const shortsPromise = api
+        .getShorts(false, 1, 12, '', shortsController.signal)
+        .then((sData) => {
+          if (shortsSeq === shortsReqSeqRef.current && !shortsController.signal.aborted) {
+            commitShortsResult(
+              sData.shorts || [],
+              sData.nextPageToken || null,
+              sData.hasMore !== false,
+              { preserveExisting, errorMsg: sData.exhaustedReason || '' }
+            );
+          }
+          return sData;
+        })
+        .catch((err: any) => {
+          if (err?.name !== 'AbortError' && shortsSeq === shortsReqSeqRef.current && shortsRef.current.length === 0) {
+            setHomeShortsError(err?.message || 'Unable to load Small Videos');
+          }
+          throw err;
+        })
+        .finally(() => {
+          if (shortsSeq === shortsReqSeqRef.current) {
+            setIsLoadingHomeShorts(false);
+          }
+        });
+
+      const storiesPromise = api.getStories(postsController.signal).then((stData) => {
+        if (Array.isArray(stData?.stories) && (stData.stories.length > 0 || !preserveExisting)) {
+          setStories(filterPlayableVideos(stData.stories));
+        }
+        return stData;
+      });
+
+      const longPromise = api.getLongVideos(false, longController.signal).then((lData) => {
+        if (longSeq === longVideosReqSeqRef.current && !longController.signal.aborted) {
+          const nextLongVideos = filterPlayableVideos(filterUnsuppressed(lData.videos || []));
+          if (nextLongVideos.length > 0 || !preserveExisting || longVideosRef.current.length === 0) {
+            setLongVideos(nextLongVideos);
+          }
+        }
+        return lData;
+      });
+
+      const livePromise = api.getYouTubeLive('', '').then((lvData) => {
+        if (Array.isArray(lvData?.items) && lvData.items.length > 0) {
+          setLiveStreams(filterPlayableVideos(lvData.items));
+        }
+        return lvData;
+      });
+
       const [
         userSettled,
         ytRes,
         adaptRes,
         notifRes,
-        storiesRes,
-        shortsRes,
-        longRes,
-        liveRes,
+        ,
+        ,
+        ,
+        ,
         convRes,
-        postsRes,
       ] = await Promise.allSettled([
-        api.getCurrentUser().catch(() => ({
-          user: api.getCachedUser(),
-          sessionExpired: false,
-          transientError: true,
-        })),
+        serverReady
+          ? api.getCurrentUser().catch(() => ({
+              user: api.getCachedUser(),
+              sessionExpired: false,
+              transientError: true,
+            }))
+          : Promise.resolve({
+              user: api.getCachedUser(),
+              sessionExpired: false,
+              transientError: true,
+            }),
         api.getYouTubeStatus(),
-        api.getPlatformAdapters(),
-        hasOptimisticSession ? api.getNotifications() : Promise.resolve({ notifications: [] }),
-        api.getStories(postsController.signal),
-        api.getShorts(false, 1, 12, '', shortsController.signal),
-        api.getLongVideos(false, longController.signal),
-        api.getYouTubeLive('', ''),
-        hasOptimisticSession ? api.getConversations() : Promise.resolve({ totalUnread: 0 }),
-        api.getPosts(activeFilterAtStart, 'all', 1, 10, '', postsController.signal),
+        serverReady ? api.getPlatformAdapters() : Promise.resolve({ adapters: [] }),
+        serverReady && hasOptimisticSession
+          ? api.getNotifications()
+          : Promise.resolve({ notifications: [] }),
+        storiesPromise,
+        shortsPromise,
+        longPromise,
+        livePromise,
+        serverReady && hasOptimisticSession
+          ? api.getConversations()
+          : Promise.resolve({ totalUnread: 0 }),
+        postsPromise,
       ]);
 
       const userData =
@@ -1271,7 +1506,7 @@ export default function App() {
             JSON.stringify({
               displayName: resolvedUser.displayName,
               username: resolvedUser.username,
-              avatar: resolvedUser.avatar,
+              avatar: compactUrlForBoot(resolvedUser.avatar),
             })
           );
         } catch {
@@ -1319,83 +1554,6 @@ export default function App() {
       setNotifications(resolvedNotifs);
       setUnreadMessagesCount(resolvedUnread);
 
-      if (storiesRes.status === 'fulfilled' && Array.isArray(storiesRes.value?.stories)) {
-        if (storiesRes.value.stories.length > 0 || !preserveExisting) {
-          setStories(storiesRes.value.stories);
-        }
-      }
-
-      if (shortsSeq === shortsReqSeqRef.current && !shortsController.signal.aborted) {
-        if (shortsRes.status === 'fulfilled') {
-          commitShortsResult(
-            shortsRes.value.shorts || [],
-            shortsRes.value.nextPageToken || null,
-            shortsRes.value.hasMore !== false,
-            { preserveExisting, errorMsg: shortsRes.value.exhaustedReason || '' }
-          );
-        } else {
-          const reason = (shortsRes.reason as any);
-          if (reason?.name !== 'AbortError' && shortsRef.current.length === 0) {
-            setHomeShortsError(reason?.message || 'Unable to load Small Videos');
-          }
-        }
-      }
-
-      if (longSeq === longVideosReqSeqRef.current && !longController.signal.aborted) {
-        if (longRes.status === 'fulfilled') {
-          const nextLongVideos = filterUnsuppressed(longRes.value.videos || []);
-          if (nextLongVideos.length > 0 || !preserveExisting || longVideosRef.current.length === 0) {
-            setLongVideos(nextLongVideos);
-          }
-        }
-      }
-
-      if (liveRes.status === 'fulfilled' && Array.isArray(liveRes.value?.items) && liveRes.value.items.length > 0) {
-        setLiveStreams(liveRes.value.items);
-      }
-
-      if (postsSeq === homePostsReqSeqRef.current && !postsController.signal.aborted) {
-        if (postsRes.status === 'fulfilled') {
-          const pData = postsRes.value;
-          const nextPosts = dedupeHomePosts(pData.posts || []);
-          const apiErr = (pData as any).errorMessage ? String((pData as any).errorMessage) : '';
-          if (nextPosts.length === 0 && postsRef.current.length === 0) {
-            const offFallback = await getOfflinePosts().catch(() => []);
-            if (offFallback.length > 0) {
-              commitHomeFeedResult(activeFilterAtStart, offFallback, true, '', {
-                allowEmpty: false,
-                preserveExisting: true,
-              });
-            }
-          } else {
-            commitHomeFeedResult(
-              activeFilterAtStart,
-              nextPosts,
-              pData.hasMore !== false,
-              (pData as any).nextYtCursor || '',
-              {
-                allowEmpty: !apiErr && !(pData as any).quotaExceeded,
-                preserveExisting,
-                errorMsg: '',
-              }
-            );
-          }
-        } else {
-          const reason = postsRes.reason as any;
-          if (reason?.name !== 'AbortError') {
-            if (postsRef.current.length === 0) {
-              const offFallback = await getOfflinePosts().catch(() => []);
-              if (offFallback.length > 0) {
-                commitHomeFeedResult(activeFilterAtStart, offFallback, true, '', {
-                  allowEmpty: false,
-                  preserveExisting: true,
-                });
-              }
-            }
-          }
-        }
-      }
-
       lastAutoRefreshRef.current = Date.now();
       void refreshPeopleDiscovery(resolvedUser);
     } catch (err) {
@@ -1418,6 +1576,7 @@ export default function App() {
     options?: { preserveExisting?: boolean; silent?: boolean }
   ) => {
     const reqSeq = ++homePostsReqSeqRef.current;
+    homeEmptyScrollRetryRef.current = 0;
     homePostsAbortRef.current?.abort();
     homeMorePostsAbortRef.current?.abort();
     isLoadingMorePostsRef.current = false;
@@ -1450,7 +1609,7 @@ export default function App() {
         if (!hasVisibleForTarget) {
           setHomeFeedError('');
         }
-        const data = await api.getPosts(type, 'all', 1, 10, '', controller.signal);
+        const data = await api.getPosts(type, 'all', 1, HOME_PAGE_SIZE, '', controller.signal);
         if (controller.signal.aborted || reqSeq !== homePostsReqSeqRef.current) return;
 
         const deduped = dedupeHomePosts(data.posts || []);
@@ -1514,8 +1673,11 @@ export default function App() {
     void loadPosts(nextFilter, true, { preserveExisting: true });
   };
 
-  const loadMorePosts = async () => {
+  const loadMorePosts = async (isManualTrigger = false) => {
     if (isLoadingMorePostsRef.current || isLoadingMorePosts || !hasMorePosts) return;
+    if (isManualTrigger) {
+      homeEmptyScrollRetryRef.current = 0;
+    }
     const activeType = feedFilterRef.current;
     const capturedResetSeq = homePostsReqSeqRef.current;
     homeMorePostsAbortRef.current?.abort();
@@ -1526,51 +1688,96 @@ export default function App() {
     setIsLoadingMorePosts(true);
     setHomeFeedError('');
     try {
-      const nextPage = homeFeedPageRef.current + 1;
-      const data = await api.getPosts(activeType, 'all', nextPage, 10, homeYtCursorRef.current, controller.signal);
-      if (
-        controller.signal.aborted ||
-        capturedResetSeq !== homePostsReqSeqRef.current ||
-        feedFilterRef.current !== activeType
-      ) {
-        return;
-      }
+      let targetPage = homeFeedPageRef.current + 1;
+      let addedAny = false;
+      let nextHasMore = true;
 
-      const nextYtCursor = data.nextYtCursor || '';
-      homeYtCursorRef.current = nextYtCursor;
-      const nextHasMore = data.hasMore !== false;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const data = await api.getPosts(
+          activeType,
+          'all',
+          targetPage,
+          HOME_PAGE_SIZE,
+          homeYtCursorRef.current,
+          controller.signal
+        );
+        if (
+          controller.signal.aborted ||
+          capturedResetSeq !== homePostsReqSeqRef.current ||
+          feedFilterRef.current !== activeType
+        ) {
+          return;
+        }
 
-      if (data.posts && data.posts.length > 0) {
-        const filtered = filterUnsuppressed(data.posts, true);
-        recordShownFeedIds('home', filtered.map((p) => p.externalId || p.id));
-        setPosts((prev) => {
-          const seen = new Set<string>();
-          prev.forEach((p) => {
-            seen.add(p.id);
-            if (p.externalId) seen.add(p.externalId);
+        const nextYtCursor = data.nextYtCursor || '';
+        homeYtCursorRef.current = nextYtCursor;
+        nextHasMore = data.hasMore !== false;
+
+        if (data.posts && data.posts.length > 0) {
+          const filtered = filterPlayableVideos(filterUnsuppressed(data.posts, true));
+          const existingKeys = new Set<string>();
+          postsRef.current.forEach((p) => {
+            existingKeys.add(p.id);
+            if (p.externalId) existingKeys.add(p.externalId);
           });
-          const nextItems: Post[] = [];
+          const uniqueIncoming: Post[] = [];
           for (const p of filtered) {
             const extKey = p.externalId || p.id;
-            if (!seen.has(p.id) && !seen.has(extKey)) {
-              seen.add(p.id);
-              seen.add(extKey);
-              nextItems.push(p);
+            if (!existingKeys.has(p.id) && !existingKeys.has(extKey)) {
+              existingKeys.add(p.id);
+              existingKeys.add(extKey);
+              uniqueIncoming.push(p);
             }
           }
-          const merged = [...prev, ...nextItems];
-          homeFeedCacheRef.current[activeType] = {
-            posts: merged,
-            page: nextPage,
-            hasMore: nextHasMore,
-            ytCursor: nextYtCursor,
-            loadedOnce: true,
-          };
-          return merged;
-        });
-        setHomeFeedPage(nextPage);
+
+          if (uniqueIncoming.length > 0) {
+            addedAny = true;
+            homeEmptyScrollRetryRef.current = 0;
+            recordShownFeedIds('home', uniqueIncoming.map((p) => p.externalId || p.id));
+            setPosts((prev) => {
+              const seen = new Set<string>();
+              prev.forEach((p) => {
+                seen.add(p.id);
+                if (p.externalId) seen.add(p.externalId);
+              });
+              const appendList = uniqueIncoming.filter((p) => {
+                const extKey = p.externalId || p.id;
+                if (seen.has(p.id) || seen.has(extKey)) return false;
+                seen.add(p.id);
+                seen.add(extKey);
+                return true;
+              });
+              const merged = [...prev, ...appendList];
+              homeFeedCacheRef.current[activeType] = {
+                posts: merged,
+                page: targetPage,
+                hasMore: nextHasMore,
+                ytCursor: nextYtCursor,
+                loadedOnce: true,
+              };
+              return merged;
+            });
+            setHomeFeedPage(targetPage);
+            break;
+          }
+        }
+
+        if (!nextHasMore || activeType === 'motherland' || activeType === 'saved') {
+          break;
+        }
+        rotateSessionSeed();
+        targetPage += 1;
       }
-      setHasMorePosts(nextHasMore);
+
+      if (!addedAny) {
+        homeEmptyScrollRetryRef.current += 1;
+      }
+
+      if (!addedAny && !nextHasMore) {
+        setHasMorePosts(false);
+      } else {
+        setHasMorePosts(nextHasMore);
+      }
     } catch (err: any) {
       if (err?.name !== 'AbortError' && capturedResetSeq === homePostsReqSeqRef.current) {
         console.error('Load more posts error:', err);
@@ -1597,7 +1804,7 @@ export default function App() {
       const res = await api.getShorts(false, nextPage, 12, shortsNextPageToken || '', controller.signal);
       if (controller.signal.aborted || capturedSeq !== shortsReqSeqRef.current) return;
 
-      const fetched = filterUnsuppressed(res.shorts || []).filter(isEligibleShortVideo);
+      const fetched = filterPlayableVideos(filterUnsuppressed(res.shorts || [])).filter(isEligibleShortVideo);
 
       if (fetched.length > 0) {
         recordShownFeedIds('shorts', fetched.map((s) => s.youtubeId || s.id));
@@ -1662,7 +1869,7 @@ export default function App() {
       api
         .getStories()
         .then((s) => {
-          if (Array.isArray(s.stories) && s.stories.length > 0) setStories(s.stories);
+          if (Array.isArray(s.stories) && s.stories.length > 0) setStories(filterPlayableVideos(s.stories));
         })
         .catch(() => {});
     }
@@ -1682,7 +1889,7 @@ export default function App() {
       api
         .getStories()
         .then((s) => {
-          if (Array.isArray(s.stories) && s.stories.length > 0) setStories(s.stories);
+          if (Array.isArray(s.stories) && s.stories.length > 0) setStories(filterPlayableVideos(s.stories));
         })
         .catch(() => {});
       void refreshHomeShorts({ forceLoading: false, preserveExisting: true });
@@ -1762,16 +1969,21 @@ export default function App() {
 
     const observer = new IntersectionObserver(
       (entries) => {
-        if (entries[0].isIntersecting && !isLoadingMorePosts && hasMorePosts) {
-          loadMorePosts();
+        if (
+          entries[0].isIntersecting &&
+          !isLoadingMorePosts &&
+          hasMorePosts &&
+          homeEmptyScrollRetryRef.current < 2
+        ) {
+          void loadMorePosts(false);
         }
       },
-      { threshold: 0.1, rootMargin: '400px' }
+      { threshold: 0.05, rootMargin: '1400px' }
     );
 
     observer.observe(sentinel);
     return () => observer.disconnect();
-  }, [activeNav, isLoadingMorePosts, hasMorePosts, homeFeedPage, feedFilter]);
+  }, [activeNav, isLoadingMorePosts, hasMorePosts, homeFeedPage, feedFilter, posts.length]);
 
   const refreshAll = async () => {
     setIsRefreshing(true);
@@ -1794,6 +2006,20 @@ export default function App() {
   };
 
   const closeShortsPlayer = () => {
+    const closingList = shortsPlayerState.list || [];
+    const wasLiveSession = closingList.some((s) => Boolean(s.isLive));
+    if (closingList.length > 0) {
+      recordShownFeedIds(
+        wasLiveSession ? 'live' : 'shorts',
+        closingList.map((s) => s.youtubeId || s.id)
+      );
+      rotateSessionSeed();
+      if (wasLiveSession) {
+        void refreshHomeLive({ forceLoading: false });
+      } else {
+        void refreshHomeShorts({ forceLoading: false, preserveExisting: false });
+      }
+    }
     setShortsPlayerState((prev) => ({ ...prev, isOpen: false }));
     if (typeof window !== 'undefined' && /^\/shorts\//.test(window.location.pathname)) {
       window.history.replaceState(null, '', '/');
@@ -2070,16 +2296,28 @@ export default function App() {
   );
 
   // Render inline horizontal Small Video carousel inside Home feed (Facebook Reels muted swipe preview; tap opens with sound)
-  const renderHomeShortsStrip = (offset = 0) => (
-    <HomeShortsCarousel
-      offset={offset}
-      shorts={shorts}
-      isLoading={isFetchingInitialPosts || isLoadingHomeShorts || isLoadingMoreShorts || isRefreshing}
-      error={homeShortsError}
-      onRetry={() => void refreshHomeShorts({ forceLoading: true, preserveExisting: false })}
-      onOpenShorts={(list, startIdx) => openShortsPlayer(list, startIdx)}
-    />
-  );
+  const renderHomeShortsStrip = (offset = 0) => {
+    const activePostVideoKeys = new Set<string>();
+    posts.forEach((p) => {
+      if (p.id) activePostVideoKeys.add(p.id);
+      if (p.externalId) activePostVideoKeys.add(p.externalId);
+    });
+    const dedupedHomeShorts = shorts.filter(
+      (s) =>
+        !activePostVideoKeys.has(s.id) &&
+        (!s.youtubeId || (!activePostVideoKeys.has(s.youtubeId) && !activePostVideoKeys.has(`yt_${s.youtubeId}`)))
+    );
+    return (
+      <HomeShortsCarousel
+        offset={offset}
+        shorts={dedupedHomeShorts.length > 0 ? dedupedHomeShorts : shorts}
+        isLoading={isFetchingInitialPosts || isLoadingHomeShorts || isLoadingMoreShorts || isRefreshing}
+        error={homeShortsError}
+        onRetry={() => void refreshHomeShorts({ forceLoading: true, preserveExisting: false })}
+        onOpenShorts={(list, startIdx) => openShortsPlayer(list, startIdx)}
+      />
+    );
+  };
 
   // Render inline horizontal 9:16 Live Video carousel inside Home feed (muted preview; tap opens Shorts-style Live player)
   const renderHomeLiveStrip = (offset = 0) => (
@@ -2670,6 +2908,16 @@ export default function App() {
                     }}
                     onStoryViewed={handleStoryViewed}
                     onDeleteStory={handleDeleteStory}
+                    onOpenCreator={(c) =>
+                      setCreatorTarget({
+                        userId: c.id,
+                        displayName: c.name,
+                        username: c.username,
+                        avatar: c.avatar,
+                        source: c.source || 'motherland',
+                        channelId: c.id,
+                      })
+                    }
                   />
                 </div>
 
@@ -2719,7 +2967,11 @@ export default function App() {
                 </div>
 
               {/* Feed Stream with Interspersed Shorts Discovery Carousels */}
-              {(isFetchingInitialPosts || isLoadingHomePosts || isRefreshing) && posts.length === 0 ? (
+              {(isFetchingInitialPosts ||
+                isLoadingHomePosts ||
+                isRefreshing ||
+                (!isMotherlandReady && (feedFilter === 'motherland' || feedFilter === 'saved'))) &&
+              posts.length === 0 ? (
                 <div className="space-y-4">
                   {[0, 1].map((idx) => (
                     <div key={idx} className="ml-glass rounded-2xl p-4 space-y-3 animate-pulse">
@@ -2807,11 +3059,13 @@ export default function App() {
                           post={post}
                           currentUser={currentUser}
                           onReact={handleReact}
-                          onOpenComments={(id, ytId) =>
+                          onOpenComments={(id, ytId, meta) =>
                             setCommentsDrawerState({
                               isOpen: true,
                               postId: id,
                               youtubeVideoId: ytId,
+                              source: meta?.source || post.source,
+                              externalUrl: meta?.externalUrl || post.originalUrl || post.mediaUrl,
                               title: post.content.substring(0, 40),
                             })
                           }
@@ -2854,7 +3108,7 @@ export default function App() {
                         </p>
                         <button
                           type="button"
-                          onClick={() => (posts.length === 0 ? loadPosts(feedFilter, true, { preserveExisting: false }) : loadMorePosts())}
+                          onClick={() => (posts.length === 0 ? loadPosts(feedFilter, true, { preserveExisting: false }) : loadMorePosts(true))}
                           className="min-h-[38px] px-4 py-1.5 rounded-xl bg-[var(--accent-primary)] text-[var(--accent-primary-contrast)] text-xs font-bold inline-flex items-center gap-1.5"
                         >
                           <RefreshCw className="w-3.5 h-3.5" />
@@ -2864,7 +3118,7 @@ export default function App() {
                     ) : hasMorePosts ? (
                       <button
                         type="button"
-                        onClick={loadMorePosts}
+                        onClick={() => void loadMorePosts(true)}
                         className="min-h-[42px] px-5 py-2 rounded-xl ml-glass hover:bg-[var(--bg-surface-alt)] text-xs text-[var(--text-primary)] font-semibold transition-colors inline-flex items-center gap-2"
                       >
                         <RefreshCw className="w-3.5 h-3.5" />
@@ -3037,8 +3291,15 @@ export default function App() {
             onMinimizeWatch={() => setIsWatchMinimized(true)}
             onStageAnchorChange={setWatchAnchorElement}
             onUpNextChange={setUpNextWatchVideo}
-            onOpenComments={({ postId, youtubeVideoId, title }) =>
-              setCommentsDrawerState({ isOpen: true, postId, youtubeVideoId, title })
+            onOpenComments={({ postId, youtubeVideoId, title, source, externalUrl }) =>
+              setCommentsDrawerState({
+                isOpen: true,
+                postId,
+                youtubeVideoId,
+                source,
+                externalUrl,
+                title,
+              })
             }
             onOpenPlatformHub={() => setIsPlatformHubOpen(true)}
             onOpenShortsPlayer={(list, idx) => openShortsPlayer(list, idx)}
@@ -3134,8 +3395,14 @@ export default function App() {
             userLongVideos={longVideos}
             onProfileUpdated={(updated) => setCurrentUser(updated)}
             onOpenPlatformHub={() => setIsPlatformHubOpen(true)}
-            onOpenComments={(id, ytId) =>
-              setCommentsDrawerState({ isOpen: true, postId: id, youtubeVideoId: ytId })
+            onOpenComments={(id, ytId, meta) =>
+              setCommentsDrawerState({
+                isOpen: true,
+                postId: id,
+                youtubeVideoId: ytId,
+                source: meta?.source,
+                externalUrl: meta?.externalUrl,
+              })
             }
             onReact={handleReact}
             onToggleSave={handleToggleSave}
@@ -3241,6 +3508,12 @@ export default function App() {
             window.history.replaceState(null, '', '/');
           }
         }}
+        onPlaybackError={(failedVideo) => {
+          const next = longVideosRef.current.find(
+            (v) => v.id !== failedVideo.id && (!failedVideo.youtubeId || v.youtubeId !== failedVideo.youtubeId)
+          );
+          setActiveWatchVideo(next || null);
+        }}
       />
 
       {/* 2. Bottom Navigation */}
@@ -3249,7 +3522,7 @@ export default function App() {
           activeTab={shortsPlayerState.isOpen ? 'shorts' : activeNav}
           onTabChange={(tab) => {
             if (tab === 'shorts') {
-              const latestUnsuppressed = filterUnsuppressed(shortsRef.current).filter(isEligibleShortVideo);
+              const latestUnsuppressed = filterPlayableVideos(filterUnsuppressed(shortsRef.current)).filter(isEligibleShortVideo);
               if (!isOnline) {
                 void getOfflineShorts().then((offList) => {
                   const chosen = offList.length > 0 ? offList : latestUnsuppressed;
@@ -3267,7 +3540,7 @@ export default function App() {
                 .getShorts(false, 1, 12, '', controller.signal)
                 .then((res) => {
                   if (controller.signal.aborted || reqSeq !== shortsReqSeqRef.current) return;
-                  const fresh = filterUnsuppressed(res.shorts || []).filter(isEligibleShortVideo);
+                  const fresh = filterPlayableVideos(filterUnsuppressed(res.shorts || [])).filter(isEligibleShortVideo);
                   if (fresh.length > 0) {
                     setShorts(fresh);
                     setShortsPage(1);
@@ -3387,8 +3660,15 @@ export default function App() {
             isLoadingMore={isLiveShortsSession ? false : isLoadingMoreShorts}
             hasMoreShorts={isLiveShortsSession ? false : shortsHasMore}
             exhaustedNotice={isLiveShortsSession ? '' : shortsExhaustedNotice}
-            onOpenComments={({ postId, youtubeVideoId, title }) =>
-              setCommentsDrawerState({ isOpen: true, postId, youtubeVideoId, title })
+            onOpenComments={({ postId, youtubeVideoId, title, source, externalUrl }) =>
+              setCommentsDrawerState({
+                isOpen: true,
+                postId,
+                youtubeVideoId,
+                source,
+                externalUrl,
+                title,
+              })
             }
             onOpenCreator={(target) => setCreatorTarget(target)}
             onSupportChanged={() => {
@@ -3405,6 +3685,8 @@ export default function App() {
         onClose={() => setCommentsDrawerState({ isOpen: false })}
         postId={commentsDrawerState.postId}
         youtubeVideoId={commentsDrawerState.youtubeVideoId}
+        source={commentsDrawerState.source}
+        externalUrl={commentsDrawerState.externalUrl}
         title={commentsDrawerState.title}
         currentUser={currentUser}
         onOpenAuth={() => setIsAuthOpen(true)}

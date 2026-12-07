@@ -28,8 +28,14 @@ import {
   CheckCircle2,
   Volume2,
   VolumeX,
+  ChevronDown,
 } from 'lucide-react';
 import { api } from '../api';
+import {
+  COUNTRY_OPTIONS,
+  normalizeCountryCode,
+  setStoredUserCountry,
+} from '../services/countryCatalog';
 import {
   isGlobalSoundMuted,
   setGlobalSoundMuted,
@@ -58,7 +64,11 @@ interface ProfileViewProps {
   userLongVideos: LongVideo[];
   onProfileUpdated: (updatedUser: UserProfile) => void;
   onOpenPlatformHub: () => void;
-  onOpenComments: (postId: string, youtubeVideoId?: string) => void;
+  onOpenComments: (
+    postId: string,
+    youtubeVideoId?: string,
+    meta?: { source?: PlatformSource; externalUrl?: string }
+  ) => void;
   onReact: (postId: string, reaction: any) => void;
   onToggleSave: (postId: string) => void;
   onSharePost?: (postId: string) => Promise<void> | void;
@@ -159,6 +169,9 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   const [editEducation, setEditEducation] = useState(currentUser?.education || '');
   const [editAvatar, setEditAvatar] = useState(currentUser?.avatar || '');
   const [editCover, setEditCover] = useState(currentUser?.coverImage || '');
+  const [editCountry, setEditCountry] = useState<string>(() =>
+    normalizeCountryCode(currentUser?.country || 'BD')
+  );
   const [editVisibility, setEditVisibility] = useState<'public' | 'friends' | 'private'>(
     currentUser?.privacy?.profileVisibility || 'public'
   );
@@ -182,8 +195,9 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     setEditEducation(currentUser.education || '');
     setEditAvatar(currentUser.avatar);
     setEditCover(currentUser.coverImage);
+    setEditCountry(normalizeCountryCode(currentUser.country || 'BD'));
     setEditVisibility(currentUser.privacy.profileVisibility);
-  }, [currentUser?.id]);
+  }, [currentUser?.id, currentUser?.country]);
 
   // Load paginated own profile posts + live network counts
   useEffect(() => {
@@ -341,12 +355,14 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
         education: editEducation,
         avatar: editAvatar,
         coverImage: editCover,
+        country: editCountry,
         privacy: {
           ...currentUser.privacy,
           profileVisibility: editVisibility,
         },
       });
       if (res.success && res.user) {
+        setStoredUserCountry(res.user.country || editCountry);
         onProfileUpdated(res.user);
         setIsEditing(false);
       }
@@ -1689,16 +1705,38 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
               </div>
 
               <div>
+                <label className="text-[var(--text-secondary)] block mb-1 font-semibold">Country</label>
+                <div className="relative">
+                  <select
+                    aria-label="Country"
+                    value={editCountry}
+                    onChange={(e) => setEditCountry(e.target.value)}
+                    className="w-full appearance-none bg-[var(--bg-surface-alt)] border border-[var(--border-subtle)] rounded-xl px-3 py-2 pr-9 text-[var(--text-primary)] focus:outline-none focus:border-[var(--accent-primary)]"
+                  >
+                    {COUNTRY_OPTIONS.map((c) => (
+                      <option key={c.code} value={c.code}>
+                        {c.flag} {c.name}
+                      </option>
+                    ))}
+                  </select>
+                  <ChevronDown className="w-4 h-4 text-[var(--text-muted)] absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                </div>
+              </div>
+
+              <div>
                 <label className="text-[var(--text-secondary)] block mb-1 font-semibold">Profile Privacy</label>
-                <select
-                  value={editVisibility}
-                  onChange={(e: any) => setEditVisibility(e.target.value)}
-                  className="w-full bg-[var(--bg-surface-alt)] border border-[var(--border-subtle)] rounded-xl px-3 py-2 text-[var(--text-primary)] focus:outline-none focus:border-[var(--accent-primary)]"
-                >
-                  <option value="public">Public (Visible to everyone)</option>
-                  <option value="friends">Friends Only</option>
-                  <option value="private">Private (Only you)</option>
-                </select>
+                <div className="relative">
+                  <select
+                    value={editVisibility}
+                    onChange={(e: any) => setEditVisibility(e.target.value)}
+                    className="w-full appearance-none bg-[var(--bg-surface-alt)] border border-[var(--border-subtle)] rounded-xl px-3 py-2 pr-9 text-[var(--text-primary)] focus:outline-none focus:border-[var(--accent-primary)]"
+                  >
+                    <option value="public">Public (Visible to everyone)</option>
+                    <option value="friends">Friends Only</option>
+                    <option value="private">Private (Only you)</option>
+                  </select>
+                  <ChevronDown className="w-4 h-4 text-[var(--text-muted)] absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                </div>
               </div>
 
               {editError && (

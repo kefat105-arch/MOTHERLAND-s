@@ -21,6 +21,7 @@ import type { DraftPost, UserProfile } from '../types';
 import { useBackHandler } from '../hooks/useBackNavigation';
 import { FireEmojiPicker } from './fire/FireEmojiPicker';
 import { FireDraftPreview, FirePickerTrigger } from './fire/FireComposerBar';
+import { useMotherlandServerReady } from '../services/offlineVideoEngine';
 
 export type CreateEntryMode = 'menu' | 'post' | 'story' | 'short';
 
@@ -68,6 +69,7 @@ export const CreateModal: React.FC<CreateModalProps> = ({
   const [activeDraftId, setActiveDraftId] = useState<string | undefined>(undefined);
   const [draftSavedNotice, setDraftSavedNotice] = useState('');
   const [firePickerOpen, setFirePickerOpen] = useState(false);
+  const isMotherlandReady = useMotherlandServerReady();
 
   const photoInputRef = useRef<HTMLInputElement | null>(null);
   const storyInputRef = useRef<HTMLInputElement | null>(null);
@@ -195,6 +197,10 @@ export const CreateModal: React.FC<CreateModalProps> = ({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!isMotherlandReady) {
+      setErrorMsg('মাদারল্যান্ড সোশ্যাল মিডিয়া প্রস্তুত হচ্ছে — কয়েক সেকেন্ড পর আবার চেষ্টা করুন।');
+      return;
+    }
     setErrorMsg('');
     setIsSubmitting(true);
 
@@ -694,6 +700,12 @@ export const CreateModal: React.FC<CreateModalProps> = ({
                 />
               )}
 
+              {!isMotherlandReady && (
+                <p className="text-xs text-[var(--text-secondary)] font-medium">
+                  মাদারল্যান্ড সোশ্যাল মিডিয়া প্রস্তুত হচ্ছে — কিছুক্ষণ পর পোস্ট করতে পারবেন।
+                </p>
+              )}
+
               {errorMsg && (
                 <p className="text-xs text-[var(--danger)] font-medium">{errorMsg}</p>
               )}
@@ -751,7 +763,7 @@ export const CreateModal: React.FC<CreateModalProps> = ({
                   </button>
                   <button
                     type="submit"
-                    disabled={isSubmitting}
+                    disabled={isSubmitting || !isMotherlandReady}
                     className="min-h-[42px] px-5 py-2 rounded-xl bg-[var(--accent-primary)] hover:bg-[var(--accent-primary-hover)] disabled:opacity-40 text-[var(--accent-primary-contrast)] font-bold text-xs flex items-center gap-2"
                   >
                     {isSubmitting ? <Loader2 className="w-4 h-4 animate-spin" /> : <Sparkles className="w-4 h-4" />}

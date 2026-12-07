@@ -62,6 +62,7 @@ export interface UserProfile {
   location?: string;
   work?: string;
   education?: string;
+  country?: string;
   joinedDate: string;
   createdAt?: string;
   isVerified?: boolean;
@@ -208,6 +209,8 @@ export interface Story {
   viewersCount: number;
   isViewed?: boolean;
   isOwn?: boolean;
+  originalUrl?: string;
+  profileUrl?: string;
 }
 
 export interface ShortVideo {
@@ -546,6 +549,7 @@ export interface RegisterPayload {
   website?: string;
   avatar?: string;
   coverImage?: string;
+  country?: string;
 }
 
 export interface LoginPayload {

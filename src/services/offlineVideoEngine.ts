@@ -78,10 +78,11 @@ let activeSyncGeneration = 0;
 let inMemoryProgress: { done: number; total: number } | null = null;
 let inMemoryStatus = '';
 let inferredNetworkDown = false;
-let motherlandServerDown = false;
+let motherlandServerDown = true;
 let silentWakeupRunning = false;
 let silentWakeupTimer: number | null = null;
 let silentWakeupAttempt = 0;
+let quickProbePromise: Promise<boolean> | null = null;
 const objectUrlCache = new Map<string, string>();
 const inFlightObjectUrlLookups = new Map<string, Promise<string>>();
 
@@ -114,9 +115,72 @@ export function isMotherlandServerAvailable(): boolean {
   return isAppOnline() && !motherlandServerDown;
 }
 
+export async function probeMotherlandServerQuick(timeoutMs = 2000): Promise<boolean> {
+  if (typeof window === 'undefined' || !isAppOnline()) {
+    return false;
+  }
+  if (!motherlandServerDown) {
+    return true;
+  }
+  if (quickProbePromise) {
+    return quickProbePromise;
+  }
+
+  quickProbePromise = (async () => {
+    try {
+      const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      const timer = controller ? window.setTimeout(() => controller.abort(), timeoutMs) : null;
+      const res = await fetch('/api/health', {
+        cache: 'no-store',
+        signal: controller?.signal,
+      });
+      if (timer !== null) window.clearTimeout(timer);
+      if (res.ok) {
+        markMotherlandServerOnline();
+        return true;
+      }
+    } catch {
+      // Background wakeup continues silently
+    }
+    startSilentServerWakeup();
+    return false;
+  })().finally(() => {
+    quickProbePromise = null;
+  });
+
+  return quickProbePromise;
+}
+
+export function ensureSilentServerWakeupProbe(_fastThresholdMs = 950): Promise<boolean> {
+  startSilentServerWakeup();
+  return Promise.resolve(isMotherlandServerAvailable());
+}
+
+export function useMotherlandServerReady(): boolean {
+  const [ready, setReady] = useState<boolean>(() => isMotherlandServerAvailable());
+
+  useEffect(() => {
+    setReady(isMotherlandServerAvailable());
+    const sync = () => setReady(isMotherlandServerAvailable());
+    window.addEventListener(SERVER_AWAKE_EVENT, sync);
+    window.addEventListener(CONNECTIVITY_EVENT, sync);
+    window.addEventListener('online', sync);
+    window.addEventListener('offline', sync);
+    return () => {
+      window.removeEventListener(SERVER_AWAKE_EVENT, sync);
+      window.removeEventListener(CONNECTIVITY_EVENT, sync);
+      window.removeEventListener('online', sync);
+      window.removeEventListener('offline', sync);
+    };
+  }, []);
+
+  return ready;
+}
+
 export function startSilentServerWakeup(): void {
   if (typeof window === 'undefined') return;
   if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+  if (!motherlandServerDown) return;
   if (silentWakeupRunning) return;
 
   silentWakeupRunning = true;
@@ -128,18 +192,18 @@ export function startSilentServerWakeup(): void {
       silentWakeupTimer = null;
       return;
     }
-    if (silentWakeupAttempt >= 32) {
-      // Stop after ~3 minutes of background wakeup tries; visibility/focus will resume if needed
+    if (silentWakeupAttempt >= 50) {
+      // Stop after ~4.5 minutes of background pings; visibility/focus resumes automatically
       silentWakeupRunning = false;
       silentWakeupTimer = null;
       return;
     }
     const delay =
       silentWakeupAttempt < 4
-        ? 2500
-        : silentWakeupAttempt < 10
-        ? 4500
-        : 7500;
+        ? 2200
+        : silentWakeupAttempt < 14
+        ? 4000
+        : 6000;
     silentWakeupTimer = window.setTimeout(() => {
       void probeServer();
     }, delay);
@@ -151,10 +215,15 @@ export function startSilentServerWakeup(): void {
       silentWakeupTimer = null;
       return;
     }
+    if (!motherlandServerDown) {
+      silentWakeupRunning = false;
+      silentWakeupTimer = null;
+      return;
+    }
     silentWakeupAttempt += 1;
     try {
       const controller = new AbortController();
-      const timer = window.setTimeout(() => controller.abort(), 5500);
+      const timer = window.setTimeout(() => controller.abort(), 5000);
       const res = await fetch('/api/health', {
         cache: 'no-store',
         signal: controller.signal,
@@ -165,12 +234,12 @@ export function startSilentServerWakeup(): void {
         return;
       }
     } catch {
-      // Server is still cold-booting silently in background; retry invisibly
+      // Continues invisibly until backend is ready
     }
     scheduleNext();
   };
 
-  // Start immediate background health ping without blocking caller
+  // Start immediate non-blocking background health ping
   void probeServer();
 }
 
@@ -215,16 +284,14 @@ export function markConnectivityOffline() {
 }
 
 export function markConnectivityOnline() {
-  const wasDown = motherlandServerDown;
-  motherlandServerDown = false;
   if (inferredNetworkDown) {
     inferredNetworkDown = false;
     if (typeof window !== 'undefined') {
       window.dispatchEvent(new CustomEvent(CONNECTIVITY_EVENT));
     }
   }
-  if (wasDown && typeof window !== 'undefined') {
-    window.dispatchEvent(new CustomEvent(SERVER_AWAKE_EVENT));
+  if (motherlandServerDown) {
+    startSilentServerWakeup();
   }
 }
 

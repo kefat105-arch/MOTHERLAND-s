@@ -122,6 +122,7 @@ export interface UserAccount {
   dateOfBirth?: string;
   gender?: string;
   address?: string;
+  country?: string;
   joinedDate: string;
   isVerified?: boolean;
   role: 'owner' | 'admin' | 'user';
@@ -899,6 +900,7 @@ export class MotherlandDatabase {
       location: user.location,
       work: user.work,
       education: user.education,
+      country: user.country || 'BD',
       joinedDate: user.joinedDate,
       isVerified: user.isVerified || user.role === 'owner',
       friendsCount,
@@ -2148,8 +2150,8 @@ export class MotherlandDatabase {
     return this.data.blocks.filter((b) => b.userId === userId).map((b) => b.blockedUserId);
   }
 
-  // Real Registered Users Suggestion (Strictly real DB users, empty [] if none exist)
-  public getSuggestedFriends(userId: string, onlineIds?: Set<string>): UserProfile[] {
+  // Real Registered Users Suggestion (Strictly real DB users, empty [] if none exist; rotates per seed)
+  public getSuggestedFriends(userId: string, onlineIds?: Set<string>, seed?: string): UserProfile[] {
     const friendIds = new Set(this.getFriendIds(userId));
     const pendingUserIds = new Set(
       this.data.friendRequests
@@ -2165,7 +2167,19 @@ export class MotherlandDatabase {
         !pendingUserIds.has(u.id)
     );
 
-    return candidates.slice(0, 16).map((u) => this.toPublicProfile(u, userId, onlineIds));
+    const rotSeed = seed || String(Math.floor(Date.now() / 1000));
+    const scoreUser = (id: string): number => {
+      const str = `${rotSeed}:${id}`;
+      let h = 2166136261;
+      for (let i = 0; i < str.length; i++) {
+        h ^= str.charCodeAt(i);
+        h = Math.imul(h, 16777619);
+      }
+      return h >>> 0;
+    };
+
+    const rotated = [...candidates].sort((a, b) => scoreUser(a.id) - scoreUser(b.id));
+    return rotated.slice(0, 16).map((u) => this.toPublicProfile(u, userId, onlineIds));
   }
 
   // Notifications

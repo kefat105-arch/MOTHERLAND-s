@@ -1,0 +1,279 @@
+/**
+ * Standalone Browser-Direct Multi-Platform Social Service (TikTok / Instagram / Facebook)
+ * Runs completely independently of the MOTHERLAND backend server so Reels, Videos,
+ * Stories, and Multi-Platform Search appear immediately at 0ms while any backend
+ * wakes up silently in the background.
+ */
+
+import type { PlatformSource, Post, SearchAccountResult, Story } from '../types';
+import { directMetaSocialService } from './directMetaSocialService';
+import { directTikTokService } from './directTikTokService';
+import { isAppOnline, isMotherlandServerAvailable } from './offlineVideoEngine';
+import {
+  filterPlayableVideos,
+  isNonPlayableMediaUrl,
+  isVideoPlayableCandidate,
+} from './brokenVideoGuard';
+
+export interface StandaloneSocialCreator {
+  id: string;
+  displayName: string;
+  username: string;
+  avatar: string;
+  source: PlatformSource;
+  bio?: string;
+  followersCount?: number;
+}
+
+export function unwrapDirectMediaUrl(rawUrl?: string): string {
+  if (!rawUrl || typeof rawUrl !== 'string') return '';
+  if (rawUrl.startsWith('/api/helper-bd/stream?')) {
+    if (isMotherlandServerAvailable()) return rawUrl;
+    try {
+      const qs = rawUrl.split('?')[1] || '';
+      const target = new URLSearchParams(qs).get('url');
+      if (target && /^https?:\/\//i.test(target)) {
+        return target;
+      }
+    } catch {
+      // fall through
+    }
+  }
+  return rawUrl;
+}
+
+function normalizePostForBrowser(p: Post): Post {
+  const unwrappedMedia = unwrapDirectMediaUrl(p.mediaUrl);
+  const unwrappedThumb = unwrapDirectMediaUrl(p.thumbnailUrl);
+  return {
+    ...p,
+    mediaUrl: unwrappedMedia || p.mediaUrl,
+    thumbnailUrl: unwrappedThumb || p.thumbnailUrl,
+  };
+}
+
+function interleaveSocialBuckets(
+  tkList: Post[],
+  igList: Post[],
+  fbList: Post[],
+  limit: number
+): Post[] {
+  const merged: Post[] = [];
+  const seen = new Set<string>();
+  const pushUnique = (post: Post | undefined) => {
+    if (!post || seen.has(post.id)) return;
+    seen.add(post.id);
+    merged.push(post);
+  };
+
+  const maxLen = Math.max(tkList.length, igList.length, fbList.length);
+  for (let i = 0; i < maxLen && merged.length < limit; i++) {
+    if (i < tkList.length && merged.length < limit) pushUnique(tkList[i]);
+    if (i < igList.length && merged.length < limit) pushUnique(igList[i]);
+    if (i < fbList.length && merged.length < limit) pushUnique(fbList[i]);
+  }
+  return merged;
+}
+
+export const standaloneSocialFeedService = {
+  async getMixedFeed(
+    page = 1,
+    pageSize = 15,
+    signal?: AbortSignal,
+    options?: {
+      excludeIds?: Set<string>;
+      minDurationSec?: number;
+      maxDurationSec?: number;
+    }
+  ): Promise<{
+    posts: Post[];
+    creators: StandaloneSocialCreator[];
+    hasMore: boolean;
+  }> {
+    if (!isAppOnline()) {
+      return { posts: [], creators: [], hasMore: false };
+    }
+
+    const [tkRes, metaRes] = await Promise.all([
+      directTikTokService
+        .getDirectTikTokMixedFeed({
+          page,
+          pageSize: Math.max(8, Math.ceil(pageSize * 0.75)),
+          signal,
+          excludeIds: options?.excludeIds,
+          minDurationSec: options?.minDurationSec,
+          maxDurationSec: options?.maxDurationSec,
+        })
+        .catch(() => ({ posts: [] as Post[], creators: [], hasMore: false })),
+      directMetaSocialService
+        .getCachedMixedFeed({
+          page,
+          pageSize: Math.max(10, Math.ceil(pageSize * 0.85)),
+          excludeIds: options?.excludeIds,
+          minDurationSec: options?.minDurationSec,
+          maxDurationSec: options?.maxDurationSec,
+        })
+        .catch(() => ({ posts: [] as Post[], creators: [], hasMore: false })),
+    ]);
+
+    const tkList = filterPlayableVideos((tkRes.posts || []).map(normalizePostForBrowser));
+    const igList = filterPlayableVideos(
+      (metaRes.posts || []).filter((p) => p.source === 'instagram').map(normalizePostForBrowser)
+    );
+    const fbList = filterPlayableVideos(
+      (metaRes.posts || []).filter((p) => p.source === 'facebook').map(normalizePostForBrowser)
+    );
+
+    const posts = filterPlayableVideos(interleaveSocialBuckets(tkList, igList, fbList, pageSize));
+
+    const creatorMap = new Map<string, StandaloneSocialCreator>();
+    for (const c of [...(tkRes.creators || []), ...(metaRes.creators || [])]) {
+      const k = `${c.source}:${(c.username || c.id).toLowerCase()}`;
+      if (!creatorMap.has(k)) creatorMap.set(k, c);
+    }
+    for (const p of posts) {
+      const handle = p.author?.username || p.author?.id;
+      if (!handle) continue;
+      const k = `${p.source}:${handle.toLowerCase()}`;
+      if (!creatorMap.has(k)) {
+        creatorMap.set(k, {
+          id: p.author.id,
+          displayName: p.author.displayName,
+          username: p.author.username,
+          avatar: p.author.avatar,
+          source: p.source,
+        });
+      }
+    }
+
+    return {
+      posts,
+      creators: Array.from(creatorMap.values()).slice(0, 18),
+      hasMore: Boolean(tkRes.hasMore || metaRes.hasMore || posts.length > 0),
+    };
+  },
+
+  async getStandaloneStories(limit = 15, signal?: AbortSignal): Promise<Story[]> {
+    const feed = await this.getMixedFeed(1, limit, signal);
+    const now = Date.now();
+    const expiresAt = new Date(now + 24 * 60 * 60 * 1000).toISOString();
+    const seenAuthors = new Set<string>();
+    const stories: Story[] = [];
+
+    for (const p of feed.posts) {
+      if (!isVideoPlayableCandidate(p)) continue;
+      const cleanMedia = unwrapDirectMediaUrl(p.mediaUrl) || unwrapDirectMediaUrl(p.thumbnailUrl);
+      if (!cleanMedia) continue;
+      if (p.mediaType === 'video' && isNonPlayableMediaUrl(cleanMedia)) continue;
+      const authorKey = `${p.source}:${(p.author?.username || p.author?.displayName || p.id).toLowerCase()}`;
+      if (seenAuthors.has(authorKey)) continue;
+      seenAuthors.add(authorKey);
+
+      stories.push({
+        id: `story_${p.id}`,
+        userId: p.author?.id || `${p.source}_creator`,
+        userDisplayName: p.author?.displayName || p.source,
+        userUsername: p.author?.username || p.source,
+        userAvatar: p.author?.avatar || p.thumbnailUrl || '',
+        source: p.source,
+        originalUrl: p.originalUrl,
+        mediaUrl: cleanMedia,
+        mediaType: p.mediaType === 'video' ? 'video' : 'image',
+        caption: p.content,
+        createdAt: p.createdAt || new Date(now).toISOString(),
+        expiresAt,
+        viewersCount: Math.max(120, Math.round((p.stats?.views || 4000) / 80)),
+        isViewed: false,
+        isOwn: false,
+      });
+
+      if (stories.length >= limit) break;
+    }
+
+    return stories;
+  },
+
+  async searchDirect(
+    query: string,
+    signal?: AbortSignal
+  ): Promise<{
+    posts: Post[];
+    accounts: SearchAccountResult[];
+  }> {
+    const clean = query.trim();
+    if (!clean) return { posts: [], accounts: [] };
+
+    const [tkCached, metaCached] = await Promise.all([
+      directTikTokService.searchCached(clean).catch(() => ({ posts: [] as Post[], creators: [] })),
+      directMetaSocialService.searchCached(clean).catch(() => ({ posts: [] as Post[], creators: [] })),
+    ]);
+
+    let tkPosts = filterPlayableVideos((tkCached.posts || []).map(normalizePostForBrowser));
+    let igPosts = filterPlayableVideos(
+      (metaCached.posts || []).filter((p) => p.source === 'instagram').map(normalizePostForBrowser)
+    );
+    let fbPosts = filterPlayableVideos(
+      (metaCached.posts || []).filter((p) => p.source === 'facebook').map(normalizePostForBrowser)
+    );
+
+    // If local pools don't have cached matches yet, supplement from live browser-direct discovery
+    if (tkPosts.length === 0 && igPosts.length === 0 && fbPosts.length === 0) {
+      const liveFeed = await this.getMixedFeed(1, 15, signal).catch(() => ({
+        posts: [] as Post[],
+        creators: [] as StandaloneSocialCreator[],
+      }));
+      const qLower = clean.toLowerCase();
+      const directMatches = liveFeed.posts.filter(
+        (p) =>
+          p.content.toLowerCase().includes(qLower) ||
+          p.author.displayName.toLowerCase().includes(qLower) ||
+          p.author.username.toLowerCase().includes(qLower)
+      );
+      const pool = directMatches.length > 0 ? directMatches : liveFeed.posts;
+      tkPosts = pool.filter((p) => p.source === 'tiktok');
+      igPosts = pool.filter((p) => p.source === 'instagram');
+      fbPosts = pool.filter((p) => p.source === 'facebook');
+    }
+
+    const posts = filterPlayableVideos(interleaveSocialBuckets(tkPosts, igPosts, fbPosts, 15));
+    const accountMap = new Map<string, SearchAccountResult>();
+    const pushCreator = (c: {
+      id: string;
+      source: PlatformSource;
+      displayName: string;
+      username: string;
+      avatar: string;
+      followersCount?: number;
+    }) => {
+      const key = `${c.source}:${(c.username || c.id).toLowerCase()}`;
+      if (accountMap.has(key)) return;
+      accountMap.set(key, {
+        id: c.id,
+        source: c.source,
+        displayName: c.displayName,
+        username: c.username,
+        avatar: c.avatar,
+        followerCount: c.followersCount,
+      });
+    };
+
+    for (const c of tkCached.creators || []) pushCreator(c);
+    for (const c of metaCached.creators || []) pushCreator(c);
+    for (const p of posts) {
+      if (p.author?.displayName) {
+        pushCreator({
+          id: p.author.id,
+          source: p.source,
+          displayName: p.author.displayName,
+          username: p.author.username,
+          avatar: p.author.avatar,
+        });
+      }
+    }
+
+    return {
+      posts,
+      accounts: Array.from(accountMap.values()),
+    };
+  },
+};

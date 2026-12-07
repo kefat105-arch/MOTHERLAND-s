@@ -60,7 +60,12 @@ import {
   getRecentlyShownIds,
   getSessionSeed,
   recordShownFeedIds,
+  type FeedShownBucket,
 } from './services/watchSuppression';
+import {
+  getStoredUserCountry,
+  setStoredUserCountry,
+} from './services/countryCatalog';
 import {
   isFollowedCreatorForFeed,
   recordFeedSignal,
@@ -70,6 +75,7 @@ import { detectContentLanguage } from './shared/videoCategories';
 import {
   isAppOnline,
   isMotherlandServerAvailable,
+  probeMotherlandServerQuick,
   markConnectivityOffline,
   markMotherlandServerOffline,
   markMotherlandServerOnline,
@@ -103,7 +109,6 @@ import {
   getLocalPostComments,
   getLocalPosts,
   getLocalSavedCollection,
-  getLocalStories,
   getLocalWatchHistory,
   isBackendUnavailableError,
   isBackendUnavailableStatus,
@@ -113,8 +118,6 @@ import {
   recordLocalWatchProgress,
   saveLocalCustomGameItem,
   saveLocalDraft,
-  saveLocalPost,
-  saveLocalStory,
   SERVERLESS_GAMES_CATALOG,
   toggleLocalLiveFavorite,
   toggleLocalLiveLike,
@@ -123,10 +126,23 @@ import {
   toggleLocalSaveVideo,
 } from './services/serverlessFallbackStore';
 import {
-  cacheLiveTvCatalog,
   getServerlessLiveCatalog,
   resolveServerlessYoutubeLive,
 } from './services/serverlessLiveTvService';
+import {
+  mirrorTikTokData,
+  directTikTokService,
+} from './services/directTikTokService';
+import {
+  directMetaSocialService,
+  mirrorMetaSocialData,
+} from './services/directMetaSocialService';
+import { standaloneSocialFeedService } from './services/standaloneSocialFeedService';
+import {
+  compactStorageImage,
+  safeStorageSetItem,
+} from './utils/safeStorage';
+import { filterPlayableVideos } from './services/brokenVideoGuard';
 
 const API_BASE = '/api';
 const TOKEN_KEY = 'motherland_auth_token';
@@ -134,6 +150,7 @@ const REFRESH_TOKEN_KEY = 'motherland_refresh_token';
 const CACHED_USER_KEY = 'motherland_cached_user_profile';
 const SAVED_ACCOUNTS_KEY = 'motherland_saved_accounts';
 const GOOGLE_AUTH_STORAGE_KEY = 'motherland_google_youtube_auth_v3';
+let lastSocialEndpointFailAt = 0;
 
 export interface SavedAccountItem {
   id: string;
@@ -156,12 +173,12 @@ export function getStoredAuthToken(): string {
 export function setStoredAuthToken(token: string): void {
   try {
     if (token) {
-      localStorage.setItem(TOKEN_KEY, token);
+      safeStorageSetItem(TOKEN_KEY, token);
     } else {
       localStorage.removeItem(TOKEN_KEY);
     }
-  } catch (err) {
-    console.error('Storage error:', err);
+  } catch {
+    // ignore storage errors
   }
 }
 
@@ -176,12 +193,12 @@ export function getStoredRefreshToken(): string {
 export function setStoredRefreshToken(refreshToken: string): void {
   try {
     if (refreshToken) {
-      localStorage.setItem(REFRESH_TOKEN_KEY, refreshToken);
+      safeStorageSetItem(REFRESH_TOKEN_KEY, refreshToken);
     } else {
       localStorage.removeItem(REFRESH_TOKEN_KEY);
     }
-  } catch (err) {
-    console.error('Storage error:', err);
+  } catch {
+    // ignore storage errors
   }
 }
 
@@ -199,7 +216,12 @@ export function getCachedUserProfile(): UserProfile | null {
 export function setCachedUserProfile(user: UserProfile | null): void {
   try {
     if (user && user.id) {
-      localStorage.setItem(CACHED_USER_KEY, JSON.stringify(user));
+      const compactUser: UserProfile = {
+        ...user,
+        avatar: compactStorageImage(user.avatar),
+        coverImage: compactStorageImage(user.coverImage),
+      };
+      safeStorageSetItem(CACHED_USER_KEY, JSON.stringify(compactUser));
     } else {
       localStorage.removeItem(CACHED_USER_KEY);
     }
@@ -225,29 +247,61 @@ export function getSavedAccounts(): SavedAccountItem[] {
 
 export function saveAccount(user: UserProfile, token: string, refreshToken?: string): void {
   try {
-    const existing = getSavedAccounts().find((a) => a.id === user.id);
-    const accounts = getSavedAccounts().filter((a) => a.id !== user.id);
-    accounts.unshift({
-      id: user.id,
-      username: user.username,
-      displayName: user.displayName,
-      avatar: user.avatar,
-      role: user.role,
-      token,
-      refreshToken: refreshToken || existing?.refreshToken || getStoredRefreshToken() || undefined,
-    });
-    localStorage.setItem(SAVED_ACCOUNTS_KEY, JSON.stringify(accounts.slice(0, 5)));
-  } catch (err) {
-    console.error('Storage error:', err);
+    const prev = getSavedAccounts();
+    const existing = prev.find((a) => a.id === user.id);
+    const sanitizedPrev = prev
+      .filter((a) => a.id !== user.id)
+      .map((a) => ({
+        ...a,
+        avatar: compactStorageImage(a.avatar),
+      }));
+    const accounts: SavedAccountItem[] = [
+      {
+        id: user.id,
+        username: user.username,
+        displayName: user.displayName,
+        avatar: compactStorageImage(user.avatar),
+        role: user.role,
+        token,
+        refreshToken: refreshToken || existing?.refreshToken || getStoredRefreshToken() || undefined,
+      },
+      ...sanitizedPrev,
+    ];
+
+    for (const maxCount of [5, 3, 2, 1]) {
+      const slice = accounts.slice(0, maxCount);
+      if (safeStorageSetItem(SAVED_ACCOUNTS_KEY, JSON.stringify(slice))) {
+        return;
+      }
+    }
+
+    // Last-resort minimal entry without avatars/extra metadata
+    safeStorageSetItem(
+      SAVED_ACCOUNTS_KEY,
+      JSON.stringify([
+        {
+          id: accounts[0].id,
+          username: accounts[0].username,
+          displayName: accounts[0].displayName,
+          avatar: '',
+          role: accounts[0].role,
+          token: accounts[0].token,
+        },
+      ])
+    );
+  } catch {
+    // ignore storage quota errors gracefully
   }
 }
 
 export function removeSavedAccount(userId: string): void {
   try {
-    const accounts = getSavedAccounts().filter((a) => a.id !== userId);
-    localStorage.setItem(SAVED_ACCOUNTS_KEY, JSON.stringify(accounts));
-  } catch (err) {
-    console.error('Storage error:', err);
+    const accounts = getSavedAccounts()
+      .filter((a) => a.id !== userId)
+      .map((a) => ({ ...a, avatar: compactStorageImage(a.avatar) }));
+    safeStorageSetItem(SAVED_ACCOUNTS_KEY, JSON.stringify(accounts));
+  } catch {
+    // ignore storage errors
   }
 }
 
@@ -358,23 +412,33 @@ function buildAuthHeaders(url: string, options: RequestInit, tokenOverride?: str
   if (googleToken && !headers.has('x-google-access-token')) {
     headers.set('x-google-access-token', googleToken);
   }
+  if (!headers.has('x-user-country')) {
+    headers.set('x-user-country', getStoredUserCountry());
+  }
   if (
     url.includes('/posts') ||
     url.includes('/videos/') ||
-    url.includes('/youtube/feed')
+    url.includes('/youtube/feed') ||
+    url.includes('/youtube/live') ||
+    url.includes('/social/mixed') ||
+    url.includes('/stories') ||
+    url.includes('/friends')
   ) {
     const suppressedHeader = getSuppressedIdsHeaderValue();
     if (suppressedHeader) {
       headers.set('x-suppressed-ids', suppressedHeader);
     }
-    const scope = url.includes('/shorts') || url.includes('type=shorts')
-      ? 'shorts'
-      : url.includes('/videos/') || url.includes('/youtube/feed')
-        ? 'video'
-        : 'home';
-    const recentExcluded = getRecentlyShownIds(scope);
+    const scope: FeedShownBucket =
+      url.includes('/shorts') || url.includes('type=shorts')
+        ? 'shorts'
+        : url.includes('/youtube/live')
+          ? 'live'
+          : url.includes('/videos/') || url.includes('/youtube/feed')
+            ? 'video'
+            : 'home';
+    const recentExcluded = getRecentlyShownIds(scope, true);
     if (recentExcluded.length > 0 && !headers.has('x-exclude-ids')) {
-      headers.set('x-exclude-ids', recentExcluded.slice(0, 120).join(','));
+      headers.set('x-exclude-ids', recentExcluded.slice(0, 140).join(','));
     }
     if (!headers.has('x-feed-seed')) {
       headers.set('x-feed-seed', getSessionSeed());
@@ -400,6 +464,7 @@ async function authFetch(
   const effectiveTimeout = timeoutMs !== undefined ? timeoutMs : defaultTimeout;
   let timeoutController: AbortController | null = null;
   let timeoutId: number | null = null;
+  let didTimeout = false;
   let combinedSignal = fetchOptions.signal;
 
   if (effectiveTimeout > 0 && typeof AbortController !== 'undefined') {
@@ -413,7 +478,10 @@ async function authFetch(
       }
     }
     if (typeof window !== 'undefined') {
-      timeoutId = window.setTimeout(() => timeoutController?.abort(), effectiveTimeout);
+      timeoutId = window.setTimeout(() => {
+        didTimeout = true;
+        timeoutController?.abort();
+      }, effectiveTimeout);
     }
     combinedSignal = timeoutController.signal;
   }
@@ -430,7 +498,10 @@ async function authFetch(
     if (typeof navigator !== 'undefined' && navigator.onLine === false) {
       markConnectivityOffline();
     } else if (!fetchOptions.signal?.aborted) {
-      markMotherlandServerOffline();
+      const isCoreHealthEndpoint = url.includes('/health') || url.includes('/auth/me');
+      if (!didTimeout || isCoreHealthEndpoint) {
+        markMotherlandServerOffline();
+      }
     }
     throw err;
   } finally {
@@ -508,12 +579,14 @@ export const api = {
 
   async setYouTubeKey(apiKey: string) {
     const result = await directYouTubeService.setApiKey(apiKey);
-    // Optional non-blocking sync with MOTHERLAND backend if online & signed in
-    void authFetch(`${API_BASE}/youtube/set-key`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ apiKey }),
-    }).catch(() => {});
+    // Optional non-blocking sync with MOTHERLAND backend only if already awake & signed in
+    if (isMotherlandServerAvailable() && getStoredAuthToken()) {
+      void authFetch(`${API_BASE}/youtube/set-key`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ apiKey }),
+      }).catch(() => {});
+    }
     return result;
   },
 
@@ -527,28 +600,7 @@ export const api = {
     if (query?.trim()) {
       recordFeedSignal({ signalType: 'search', searchQuery: query.trim() });
     }
-    if (isAppOnline() && isMotherlandServerAvailable()) {
-      try {
-        const qs = new URLSearchParams({
-          q: query,
-          maxResults: String(maxResults),
-        });
-        if (pageToken) qs.set('pageToken', pageToken);
-        if (videoDuration) qs.set('videoDuration', videoDuration);
-        if (options?.continuous) qs.set('continuous', '1');
-        const res = await authFetch(`${API_BASE}/youtube/search?${qs.toString()}`, {
-          signal: options?.signal,
-        });
-        if (res.ok) {
-          const data = await res.json();
-          if (Array.isArray(data?.items)) {
-            return data;
-          }
-        }
-      } catch (err: any) {
-        if (err?.name === 'AbortError') throw err;
-      }
-    }
+    // Always run browser-direct YouTube search so YouTube never waits on MOTHERLAND backend
     return directYouTubeService.searchVideos(query, pageToken, maxResults, videoDuration, options);
   },
 
@@ -578,8 +630,8 @@ export const api = {
     queryLooksLikeName?: boolean;
   }> {
     const clean = query.trim();
+    const zero = { motherland: 0, youtube: 0, tiktok: 0, instagram: 0, facebook: 0 };
     if (!clean) {
-      const zero = { motherland: 0, youtube: 0, tiktok: 0, instagram: 0, facebook: 0 };
       return {
         videos: [],
         shorts: [],
@@ -592,25 +644,49 @@ export const api = {
       };
     }
     recordFeedSignal({ signalType: 'search', searchQuery: clean });
-    try {
-      const res = await authFetch(`${API_BASE}/search/all?q=${encodeURIComponent(clean)}`, {
-        signal,
-        timeoutMs: 8500,
-      });
-      return await parseJsonOrThrow(res);
-    } catch (err: any) {
-      if (err?.name === 'AbortError' && signal?.aborted) throw err;
-      // If backend is still cold-waking or unavailable while browser has internet, fall back to direct YouTube search seamlessly
-      const zero = { motherland: 0, youtube: 0, tiktok: 0, instagram: 0, facebook: 0 };
-      if (isAppOnline()) {
-        try {
-          const ytDirect = await directYouTubeService.searchVideos(clean, '', 12, '', {
-            continuous: false,
-            signal,
-          });
-          const ytVideos: LongVideo[] = (ytDirect?.items || []).map((item: any) => ({
+    if (isMotherlandServerAvailable()) {
+      try {
+        const res = await authFetch(`${API_BASE}/search/all?q=${encodeURIComponent(clean)}`, {
+          signal,
+          timeoutMs: 6500,
+        });
+        const data = await parseJsonOrThrow<any>(res);
+        if (Array.isArray(data?.posts)) {
+          mirrorTikTokData(data.posts);
+          mirrorMetaSocialData(data.posts);
+        }
+        const videos = filterPlayableVideos(Array.isArray(data?.videos) ? data.videos : []);
+        const shorts = filterPlayableVideos(Array.isArray(data?.shorts) ? data.shorts : []);
+        const posts = filterPlayableVideos(Array.isArray(data?.posts) ? data.posts : []);
+        return {
+          ...data,
+          videos,
+          shorts,
+          posts,
+          videoPlatformCounts: {
+            motherland: videos.filter((v: any) => v.source === 'motherland').length,
+            youtube: videos.filter((v: any) => v.source === 'youtube').length,
+            tiktok: videos.filter((v: any) => v.source === 'tiktok').length,
+            instagram: videos.filter((v: any) => v.source === 'instagram').length,
+            facebook: videos.filter((v: any) => v.source === 'facebook').length,
+          },
+        };
+      } catch (err: any) {
+        if (err?.name === 'AbortError' && signal?.aborted) throw err;
+      }
+    }
+
+    // Independent browser-direct search across YouTube + TikTok + Instagram + Facebook (0 MOTHERLAND until server ready)
+    if (isAppOnline()) {
+      try {
+        const [ytDirect, socialDirect] = await Promise.all([
+          directYouTubeService.searchVideos(clean, '', 12, '', { continuous: false, signal }).catch(() => null),
+          standaloneSocialFeedService.searchDirect(clean, signal).catch(() => ({ posts: [] as Post[], accounts: [] as SearchAccountResult[] })),
+        ]);
+        const ytVideos: LongVideo[] = filterPlayableVideos(
+          (ytDirect?.items || []).map((item: any) => ({
             id: item.id,
-            source: 'youtube',
+            source: 'youtube' as const,
             youtubeId: item.youtubeId,
             thumbnailUrl: item.thumbnailUrl,
             title: item.title,
@@ -619,32 +695,82 @@ export const api = {
             channel: item.channel,
             stats: item.stats || { views: 0, likes: 0, comments: 0 },
             publishedAt: item.publishedAt || '',
-          }));
-          return {
-            videos: ytVideos,
-            shorts: [],
-            posts: [],
-            people: [],
-            accounts: [],
-            accountPlatformCounts: { ...zero, youtube: ytVideos.length },
-            videoPlatformCounts: { ...zero, youtube: ytVideos.length },
-            queryLooksLikeName: false,
-          };
-        } catch {
-          // ignore
+          }))
+        );
+        const socialPosts = filterPlayableVideos(socialDirect.posts || []);
+        const toSearchLongVideo = (p: Post): LongVideo => ({
+          id: p.id,
+          source: p.source,
+          videoUrl: p.mediaUrl || '',
+          thumbnailUrl: p.thumbnailUrl || '',
+          title: p.content || `${p.author?.displayName || p.source} Video`,
+          description: p.content || '',
+          duration: p.videoDuration || '0:45',
+          channel: {
+            id: p.author?.id || `${p.source}_creator`,
+            title: p.author?.displayName || p.source,
+            avatar: p.author?.avatar || '',
+            isVerified: p.author?.isVerified,
+          },
+          stats: {
+            views: p.stats?.views || 0,
+            likes: p.stats?.likes || 0,
+            comments: p.stats?.comments || 0,
+          },
+          publishedAt: p.createdAt || '',
+          tags: p.hashtags || [],
+        });
+        const tkVid = socialPosts.filter((p) => p.source === 'tiktok' && p.mediaType === 'video' && p.mediaUrl).map(toSearchLongVideo);
+        const igVid = socialPosts.filter((p) => p.source === 'instagram' && p.mediaType === 'video' && p.mediaUrl).map(toSearchLongVideo);
+        const fbVid = socialPosts.filter((p) => p.source === 'facebook' && p.mediaType === 'video' && p.mediaUrl).map(toSearchLongVideo);
+        const mixedSearchVideos: LongVideo[] = [];
+        const maxSearchRounds = Math.max(ytVideos.length, tkVid.length, igVid.length, fbVid.length, 1);
+        for (let r = 0; r < maxSearchRounds; r++) {
+          const hasSocial = r < tkVid.length || r < igVid.length || r < fbVid.length;
+          if (r < ytVideos.length && (hasSocial || r === 0 || (tkVid.length === 0 && igVid.length === 0 && fbVid.length === 0))) {
+            mixedSearchVideos.push(ytVideos[r]);
+          }
+          if (r < tkVid.length) mixedSearchVideos.push(tkVid[r]);
+          if (r < igVid.length) mixedSearchVideos.push(igVid[r]);
+          if (r < fbVid.length) mixedSearchVideos.push(fbVid[r]);
         }
+        const accounts = socialDirect.accounts || [];
+        return {
+          videos: filterPlayableVideos(mixedSearchVideos),
+          shorts: [],
+          posts: socialPosts,
+          people: [],
+          accounts,
+          accountPlatformCounts: {
+            ...zero,
+            youtube: ytVideos.length,
+            tiktok: accounts.filter((c) => c.source === 'tiktok').length,
+            instagram: accounts.filter((c) => c.source === 'instagram').length,
+            facebook: accounts.filter((c) => c.source === 'facebook').length,
+          },
+          videoPlatformCounts: {
+            ...zero,
+            youtube: ytVideos.length,
+            tiktok: tkVid.length,
+            instagram: igVid.length,
+            facebook: fbVid.length,
+          },
+          queryLooksLikeName: false,
+        };
+      } catch {
+        // ignore
       }
-      return {
-        videos: [],
-        shorts: [],
-        posts: [],
-        people: [],
-        accounts: [],
-        accountPlatformCounts: zero,
-        videoPlatformCounts: zero,
-        queryLooksLikeName: false,
-      };
     }
+    return {
+      videos: [],
+      shorts: [],
+      posts: [],
+      people: [],
+      accounts: [],
+      accountPlatformCounts: zero,
+      videoPlatformCounts: zero,
+      queryLooksLikeName: false,
+    };
   },
 
   async getYouTubeVideos(ids: string) {
@@ -689,23 +815,19 @@ export const api = {
         ...options,
         excludeIds,
       });
-      if (options.type === 'shorts' && Array.isArray(data?.items)) {
-        void mirrorOnlineShorts(data.items);
-      } else if (Array.isArray(data?.items)) {
-        void mirrorOnlineLongVideos(data.items);
+      const safeItems = filterPlayableVideos(Array.isArray(data?.items) ? data.items : []);
+      if (options.type === 'shorts' && safeItems.length > 0) {
+        void mirrorOnlineShorts(safeItems);
+      } else if (safeItems.length > 0) {
+        void mirrorOnlineLongVideos(safeItems);
       }
-      return data;
+      return { ...data, items: safeItems };
     } catch (err) {
       if ((err as any)?.name === 'AbortError') {
         throw err;
       }
-      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-        markConnectivityOffline();
-      }
-      const items =
-        options.type === 'shorts' ? await getOfflineShorts() : await getOfflineLongVideos();
       return {
-        items,
+        items: [],
         nextPageToken: null,
         page: 1,
         hasMore: false,
@@ -722,6 +844,40 @@ export const api = {
     nextPageToken?: string | null;
   }> {
     return directYouTubeService.getComments(videoId, pageToken, order);
+  },
+
+  async getSocialComments(params: {
+    postId?: string;
+    source?: string;
+    videoUrl?: string;
+  }): Promise<{
+    items: Array<{
+      id: string;
+      authorName: string;
+      authorUsername?: string;
+      authorAvatar?: string;
+      text: string;
+      likesCount: number;
+      createdAt: string;
+      replyCount?: number;
+      source?: string;
+    }>;
+  }> {
+    if (!isAppOnline() || !isMotherlandServerAvailable()) return { items: [] };
+    try {
+      const qs = new URLSearchParams();
+      if (params.postId) qs.set('postId', params.postId);
+      if (params.source) qs.set('source', params.source);
+      if (params.videoUrl) qs.set('videoUrl', params.videoUrl);
+      const res = await authFetch(`${API_BASE}/social/comments?${qs.toString()}`, {
+        timeoutMs: 5000,
+      });
+      if (!res.ok) return { items: [] };
+      const data = await res.json();
+      return { items: Array.isArray(data?.items) ? data.items : [] };
+    } catch {
+      return { items: [] };
+    }
   },
 
   async getYouTubeLive(pageToken = '', q = ''): Promise<{
@@ -827,6 +983,14 @@ export const api = {
         callbackUrl: '',
         connected: true,
         status: 'connected',
+      };
+    }
+    if (!isMotherlandServerAvailable()) {
+      return {
+        oauthConfigured: false,
+        callbackUrl: '',
+        connected: false,
+        status: 'not_configured',
       };
     }
     try {
@@ -970,12 +1134,18 @@ export const api = {
     });
   },
 
-  // MOTHERLAND Device Media Upload with Real Progress
+  // MOTHERLAND Device Media Upload with Real Progress (Requires Active MOTHERLAND Social Media)
   async uploadMediaFile(
     file: File,
     onProgress?: (percent: number) => void,
     options?: { visibility?: 'public' | 'private'; conversationId?: string }
   ): Promise<{ url: string; filename: string; size: number; mimeType: string }> {
+    if (!isMotherlandServerAvailable()) {
+      const ready = await probeMotherlandServerQuick(2000);
+      if (!ready) {
+        throw new Error('মাদারল্যান্ড সোশ্যাল মিডিয়া এখনো প্রস্তুত হচ্ছে—একটু পর আবার চেষ্টা করুন।');
+      }
+    }
     return new Promise((resolve, reject) => {
       const xhr = new XMLHttpRequest();
       xhr.open('POST', `${API_BASE}/media/upload`);
@@ -1005,14 +1175,22 @@ export const api = {
           if (xhr.status >= 200 && xhr.status < 300 && data.url) {
             resolve(data);
           } else {
-            reject(new Error(data.error || 'Media upload failed'));
+            if (isBackendUnavailableStatus(xhr.status)) {
+              markMotherlandServerOffline();
+              reject(new Error('মাদারল্যান্ড সোশ্যাল মিডিয়া এখনো প্রস্তুত হচ্ছে—একটু পর আবার চেষ্টা করুন।'));
+            } else {
+              reject(new Error(data.error || 'Media upload failed'));
+            }
           }
         } catch {
           reject(new Error('Invalid upload response'));
         }
       };
 
-      xhr.onerror = () => reject(new Error('Network error while uploading file'));
+      xhr.onerror = () => {
+        markMotherlandServerOffline();
+        reject(new Error('মাদারল্যান্ড সোশ্যাল মিডিয়া এখনো প্রস্তুত হচ্ছে—একটু পর আবার চেষ্টা করুন।'));
+      };
       xhr.send(file);
     });
   },
@@ -1041,6 +1219,7 @@ export const api = {
         setStoredRefreshToken(result.refreshToken);
       }
       if (result.user) {
+        if (result.user.country) setStoredUserCountry(result.user.country);
         setCachedUserProfile(result.user);
         saveAccount(result.user, result.token, result.refreshToken);
       }
@@ -1061,6 +1240,7 @@ export const api = {
         setStoredRefreshToken(result.refreshToken);
       }
       if (result.user) {
+        if (result.user.country) setStoredUserCountry(result.user.country);
         setCachedUserProfile(result.user);
         saveAccount(result.user, result.token, result.refreshToken);
       }
@@ -1081,6 +1261,7 @@ export const api = {
         setStoredRefreshToken(result.refreshToken);
       }
       if (result.user) {
+        if (result.user.country) setStoredUserCountry(result.user.country);
         setCachedUserProfile(result.user);
         saveAccount(result.user, result.token, result.refreshToken);
       }
@@ -1101,6 +1282,7 @@ export const api = {
         setStoredRefreshToken(result.refreshToken);
       }
       if (result.user) {
+        if (result.user.country) setStoredUserCountry(result.user.country);
         setCachedUserProfile(result.user);
         saveAccount(result.user, result.token, result.refreshToken);
       }
@@ -1124,8 +1306,17 @@ export const api = {
     error?: string;
   }> {
     const cachedUser = getCachedUserProfile();
+    if (!isMotherlandServerAvailable()) {
+      return {
+        user: cachedUser,
+        isGuest: !cachedUser,
+        sessionExpired: false,
+        transientError: true,
+        error: '',
+      };
+    }
     try {
-      const res = await authFetch(`${API_BASE}/auth/me`);
+      const res = await authFetch(`${API_BASE}/auth/me`, { timeoutMs: 4500 });
       if (res.status >= 500) {
         return {
           user: cachedUser,
@@ -1139,6 +1330,7 @@ export const api = {
         // authFetch already attempted refresh on 401; verify if refresh token is genuinely revoked
         const refreshAttempt = await refreshAccessSession();
         if (refreshAttempt.ok && refreshAttempt.user) {
+          if (refreshAttempt.user.country) setStoredUserCountry(refreshAttempt.user.country);
           return {
             user: refreshAttempt.user,
             isGuest: false,
@@ -1166,6 +1358,7 @@ export const api = {
       }
       const data = await res.json();
       if (data?.user) {
+        if (data.user.country) setStoredUserCountry(data.user.country);
         setCachedUserProfile(data.user);
         if (getStoredAuthToken()) {
           saveAccount(data.user, getStoredAuthToken(), getStoredRefreshToken());
@@ -1305,7 +1498,12 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(profileData),
     });
-    return parseJsonOrThrow(res);
+    const parsed = await parseJsonOrThrow<{ success: boolean; user: UserProfile }>(res);
+    if (parsed?.user?.country) {
+      setStoredUserCountry(parsed.user.country);
+      setCachedUserProfile(parsed.user);
+    }
+    return parsed;
   },
 
   async updatePreferences(data: {
@@ -1359,6 +1557,7 @@ export const api = {
   },
 
   async searchUsers(query = ''): Promise<{ users: UserProfile[] }> {
+    if (!isMotherlandServerAvailable()) return { users: [] };
     const res = await authFetch(`${API_BASE}/users?q=${encodeURIComponent(query)}`);
     return parseJsonOrThrow(res);
   },
@@ -1383,22 +1582,52 @@ export const api = {
     if (!isAppOnline()) {
       return { posts: [], creators: [], hasMore: false };
     }
+
+    const recentlyFailedSocial = Date.now() - lastSocialEndpointFailAt < 5000;
+    if (isMotherlandServerAvailable() && !recentlyFailedSocial) {
+      try {
+        const params = new URLSearchParams({
+          page: String(page),
+          pageSize: String(pageSize),
+          seed: getSessionSeed(),
+        });
+        const res = await authFetch(`${API_BASE}/social/mixed?${params.toString()}`, {
+          signal,
+          timeoutMs: 4500,
+        });
+        if (res.ok) {
+          markMotherlandServerOnline();
+          lastSocialEndpointFailAt = 0;
+          const data = await res.json();
+          const posts: Post[] = filterPlayableVideos(Array.isArray(data?.posts) ? data.posts : []);
+          const creators = Array.isArray(data?.creators) ? data.creators : [];
+          if (posts.length > 0) {
+            mirrorTikTokData(posts, creators);
+            mirrorMetaSocialData(posts, creators);
+            return {
+              posts,
+              creators,
+              hasMore: Boolean(data?.hasMore),
+            };
+          }
+        } else {
+          lastSocialEndpointFailAt = Date.now();
+        }
+      } catch (err: any) {
+        if (err?.name === 'AbortError' && signal?.aborted) throw err;
+        lastSocialEndpointFailAt = Date.now();
+      }
+    }
+
+    // Immediate browser-direct TikTok + Instagram + Facebook discovery (0ms server wait)
     try {
-      const params = new URLSearchParams({
-        page: String(page),
-        pageSize: String(pageSize),
-        seed: getSessionSeed(),
-      });
-      const res = await authFetch(`${API_BASE}/social/mixed?${params.toString()}`, { signal });
-      if (!res.ok) return { posts: [], creators: [], hasMore: false };
-      const data = await res.json();
+      const directRes = await standaloneSocialFeedService.getMixedFeed(page, pageSize, signal);
       return {
-        posts: Array.isArray(data?.posts) ? data.posts : [],
-        creators: Array.isArray(data?.creators) ? data.creators : [],
-        hasMore: Boolean(data?.hasMore),
+        ...directRes,
+        posts: filterPlayableVideos(directRes.posts || []),
       };
     } catch (err: any) {
-      if (err?.name === 'AbortError') throw err;
+      if (err?.name === 'AbortError' && signal?.aborted) throw err;
       return { posts: [], creators: [], hasMore: false };
     }
   },
@@ -1440,13 +1669,64 @@ export const api = {
       source: 'tiktok' | 'instagram' | 'facebook';
     }>;
   }> {
-    const qs = new URLSearchParams({ source: params.source });
-    if (params.username) qs.set('username', params.username);
-    if (params.userId) qs.set('userId', params.userId);
-    if (params.displayName) qs.set('displayName', params.displayName);
-    if (params.avatar) qs.set('avatar', params.avatar);
-    const res = await authFetch(`${API_BASE}/social/creator?${qs.toString()}`);
-    return parseJsonOrThrow(res);
+    if (isMotherlandServerAvailable()) {
+      try {
+        const qs = new URLSearchParams({ source: params.source });
+        if (params.username) qs.set('username', params.username);
+        if (params.userId) qs.set('userId', params.userId);
+        if (params.displayName) qs.set('displayName', params.displayName);
+        if (params.avatar) qs.set('avatar', params.avatar);
+        const res = await authFetch(`${API_BASE}/social/creator?${qs.toString()}`, { timeoutMs: 5500 });
+        const profile = await parseJsonOrThrow<any>(res);
+        if (profile && Array.isArray(profile.videos)) {
+          profile.videos = filterPlayableVideos(profile.videos);
+        }
+        return profile;
+      } catch {
+        // Fallback to cached social profile below
+      }
+    }
+
+    if (params.source === 'tiktok') {
+      const cached = await directTikTokService.getCachedCreatorProfile(params);
+      if (cached) {
+        cached.videos = filterPlayableVideos(cached.videos);
+        return cached;
+      }
+    } else {
+      const cached = await directMetaSocialService.getCachedCreatorProfile({
+        ...params,
+        source: params.source,
+      });
+      if (cached) {
+        cached.videos = filterPlayableVideos(cached.videos);
+        return cached;
+      }
+    }
+
+    const handle = String(params.username || params.displayName || '').trim().replace(/^@/, '');
+    return {
+      creator: {
+        id: params.userId || `${params.source}_${handle}`,
+        source: params.source,
+        displayName: params.displayName || handle || 'Creator',
+        username: handle,
+        avatar: params.avatar || '',
+        bio: '',
+        isVerified: false,
+        followerCount: 0,
+        followingCount: 0,
+        heartCount: 0,
+        videoCount: 0,
+        profileUrl:
+          params.source === 'instagram'
+            ? `https://www.instagram.com/${encodeURIComponent(handle)}/`
+            : params.source === 'facebook'
+            ? `https://www.facebook.com/${encodeURIComponent(handle)}`
+            : `https://www.tiktok.com/@${encodeURIComponent(handle)}`,
+      },
+      videos: [],
+    };
   },
 
   // Posts & Feed (MOTHERLAND Native + BD/IN/PK Mixed Social + Direct YouTube Parallel Merge)
@@ -1482,6 +1762,9 @@ export const api = {
     }
 
     const fetchMotherlandOnly = async () => {
+      if (!isMotherlandServerAvailable()) {
+        return { posts: [] as Post[], total: 0, hasMore: false };
+      }
       const params = new URLSearchParams({
         feedType: feedType === 'saved' ? 'saved' : 'motherland',
         source: 'motherland',
@@ -1492,27 +1775,33 @@ export const api = {
             : Math.max(2, Math.floor(pageSize / 2))
         ),
       });
-      const res = await authFetch(`${API_BASE}/posts?${params.toString()}`, { signal });
+      const res = await authFetch(`${API_BASE}/posts?${params.toString()}`, {
+        signal,
+        timeoutMs: 4500,
+      });
       if (!res.ok) {
-        throw new Error(`MOTHERLAND server returned ${res.status}`);
+        throw new Error(`Request failed (${res.status})`);
       }
       const data = await res.json();
       markMotherlandServerOnline();
       return data as { posts: Post[]; total: number; hasMore?: boolean };
     };
 
-    // Pure MOTHERLAND / Saved feeds (with local + offline fallback)
+    // Pure MOTHERLAND / Saved feeds (gated cleanly until background readiness completes)
     if (feedType === 'saved') {
+      if (!isMotherlandServerAvailable()) {
+        return { posts: [], total: 0, page: 1, hasMore: false, nextYtCursor: null };
+      }
       try {
         const data = await fetchMotherlandOnly();
-        return { ...data, page, nextYtCursor: null };
+        const safePosts = filterPlayableVideos(data?.posts || []);
+        return { ...data, posts: safePosts, page, nextYtCursor: null };
       } catch (err) {
         if ((err as any)?.name === 'AbortError') throw err;
         markMotherlandServerOffline();
-        const savedPosts = getLocalSavedCollection().posts;
         return {
-          posts: savedPosts,
-          total: savedPosts.length,
+          posts: [],
+          total: 0,
           page: 1,
           hasMore: false,
           nextYtCursor: null,
@@ -1521,11 +1810,16 @@ export const api = {
     }
 
     if (feedType === 'motherland' || source === 'motherland') {
+      if (!isMotherlandServerAvailable()) {
+        return { posts: [], total: 0, page: 1, hasMore: false, nextYtCursor: null };
+      }
       try {
         const data = await fetchMotherlandOnly();
         const localCreated = page === 1 ? getLocalPosts() : [];
-        const mergedMl = [...localCreated, ...(data?.posts || [])].filter(
-          (p, i, arr) => arr.findIndex((x) => x.id === p.id) === i
+        const mergedMl = filterPlayableVideos(
+          [...localCreated, ...(data?.posts || [])].filter(
+            (p, i, arr) => arr.findIndex((x) => x.id === p.id) === i
+          )
         );
         if (mergedMl.length > 0) {
           void mirrorOnlinePosts(mergedMl);
@@ -1534,15 +1828,9 @@ export const api = {
       } catch (err) {
         if ((err as any)?.name === 'AbortError') throw err;
         markMotherlandServerOffline();
-        if (typeof navigator !== 'undefined' && navigator.onLine === false) markConnectivityOffline();
-        const localCreated = getLocalPosts();
-        const cached = (await getOfflinePosts()).filter((p) => p.source === 'motherland');
-        const combined = [...localCreated, ...cached].filter(
-          (p, i, arr) => arr.findIndex((x) => x.id === p.id) === i
-        );
         return {
-          posts: combined,
-          total: combined.length,
+          posts: [],
+          total: 0,
           page: 1,
           hasMore: false,
           nextYtCursor: null,
@@ -1550,26 +1838,74 @@ export const api = {
       }
     }
 
-    // Mixed feeds ('all' | 'for_you'): Run MOTHERLAND Native, Multi-Platform Social (TikTok/IG/FB), and Direct YouTube in parallel!
-    const ytTarget = Math.max(4, Math.ceil(pageSize * 0.4));
-    const socialTarget = Math.max(9, Math.ceil(pageSize * 0.9));
+    // Mixed feeds ('all' | 'for_you'): Run Multi-Platform Social & Direct YouTube immediately; weave MOTHERLAND native only once awake!
+    const ytTarget = Math.max(8, Math.ceil(pageSize * 0.5));
+    const socialTarget = Math.max(15, pageSize);
     const excludeSet = new Set<string>(getRecentlyShownIds('home'));
+    const withSoftLimit = <T,>(promise: Promise<T>, ms: number, fallback: T): Promise<T> =>
+      new Promise<T>((resolve, reject) => {
+        let settled = false;
+        const timer =
+          typeof window !== 'undefined'
+            ? window.setTimeout(() => {
+                if (!settled) {
+                  settled = true;
+                  resolve(fallback);
+                }
+              }, ms)
+            : null;
+        promise.then(
+          (val) => {
+            if (timer !== null && typeof window !== 'undefined') window.clearTimeout(timer);
+            if (!settled) {
+              settled = true;
+              resolve(val);
+            }
+          },
+          (err) => {
+            if (timer !== null && typeof window !== 'undefined') window.clearTimeout(timer);
+            if (err?.name === 'AbortError' && signal?.aborted) {
+              if (!settled) {
+                settled = true;
+                reject(err);
+              }
+              return;
+            }
+            if (!settled) {
+              settled = true;
+              resolve(fallback);
+            }
+          }
+        );
+      });
+
     const [mlSettled, socialSettled, ytSettled] = await Promise.allSettled([
-      fetchMotherlandOnly(),
-      this.getSocialMixedFeed(page, socialTarget, signal),
-      directYouTubeService.getDirectHomePosts({
-        page,
-        pageSize: ytTarget,
-        ytCursor,
-        signal,
-        excludeIds: excludeSet,
-      }),
+      isMotherlandServerAvailable()
+        ? fetchMotherlandOnly()
+        : Promise.resolve({ posts: [] as Post[], total: 0, hasMore: false }),
+      withSoftLimit(
+        this.getSocialMixedFeed(page, socialTarget, signal),
+        5500,
+        { posts: [], creators: [], hasMore: true }
+      ),
+      withSoftLimit(
+        directYouTubeService.getDirectHomePosts({
+          page,
+          pageSize: ytTarget,
+          ytCursor,
+          signal,
+          excludeIds: excludeSet,
+        }),
+        5500,
+        { posts: [], nextYtCursor: null, quotaExceeded: false }
+      ),
     ]);
 
     if (
-      (mlSettled.status === 'rejected' && mlSettled.reason?.name === 'AbortError') ||
-      (socialSettled.status === 'rejected' && socialSettled.reason?.name === 'AbortError') ||
-      (ytSettled.status === 'rejected' && ytSettled.reason?.name === 'AbortError')
+      signal?.aborted ||
+      (mlSettled.status === 'rejected' && mlSettled.reason?.name === 'AbortError' && signal?.aborted) ||
+      (socialSettled.status === 'rejected' && socialSettled.reason?.name === 'AbortError' && signal?.aborted) ||
+      (ytSettled.status === 'rejected' && ytSettled.reason?.name === 'AbortError' && signal?.aborted)
     ) {
       throw new DOMException('Aborted', 'AbortError');
     }
@@ -1578,24 +1914,19 @@ export const api = {
     let mlTotal = 0;
     let mlHasMore = false;
     if (mlSettled.status === 'fulfilled') {
-      mlPosts = Array.isArray(mlSettled.value?.posts) ? mlSettled.value.posts : [];
+      mlPosts = filterPlayableVideos(Array.isArray(mlSettled.value?.posts) ? mlSettled.value.posts : []);
       mlTotal = Number(mlSettled.value?.total || mlPosts.length);
       mlHasMore = Boolean(mlSettled.value?.hasMore);
-    } else {
+    } else if (isBackendUnavailableError(mlSettled.reason)) {
       markMotherlandServerOffline();
-      const localCreated = getLocalPosts();
-      const offlineNative = (await getOfflinePosts()).filter((p) => p.source === 'motherland');
-      if (page === 1) {
-        mlPosts = [...localCreated, ...offlineNative]
-          .filter((p, i, arr) => arr.findIndex((x) => x.id === p.id) === i)
-          .slice(0, 4);
-      }
     }
 
     let socialPosts: Post[] = [];
     let socialHasMore = false;
     if (socialSettled.status === 'fulfilled') {
-      socialPosts = Array.isArray(socialSettled.value?.posts) ? socialSettled.value.posts : [];
+      socialPosts = filterPlayableVideos(
+        Array.isArray(socialSettled.value?.posts) ? socialSettled.value.posts : []
+      );
       socialHasMore = Boolean(socialSettled.value?.hasMore);
     }
 
@@ -1603,7 +1934,7 @@ export const api = {
     let nextYtCursor: string | null = null;
     let quotaExceeded = false;
     if (ytSettled.status === 'fulfilled') {
-      ytPosts = ytSettled.value.posts || [];
+      ytPosts = filterPlayableVideos(ytSettled.value.posts || []);
       nextYtCursor = ytSettled.value.nextYtCursor;
       quotaExceeded = Boolean(ytSettled.value.quotaExceeded);
     }
@@ -1675,30 +2006,10 @@ export const api = {
       if (ti < tkPosts.length && merged.length < pageSize) pushIfNew(tkPosts[ti++]);
       if (ii < igPosts.length && merged.length < pageSize) pushIfNew(igPosts[ii++]);
       if (fi < fbPosts.length && merged.length < pageSize) pushIfNew(fbPosts[fi++]);
-      if (mi < mlPosts.length && merged.length < pageSize) pushIfNew(mlPosts[mi++]);
-    }
-
-    // Space followed-creator posts gently across regular intervals ("মাঝে মাঝে")
-    const isFollowedPost = (p: Post) =>
-      isFollowedCreatorForFeed(p.author?.id, p.author?.displayName, p.author?.username);
-    const followedInMerged = merged.filter(isFollowedPost);
-    if (followedInMerged.length > 0 && merged.length > 3) {
-      const others = merged.filter((p) => !isFollowedPost(p));
-      const spaced: Post[] = [];
-      let fiIdx = 0;
-      let oiIdx = 0;
-      let slot = 0;
-      while (fiIdx < followedInMerged.length || oiIdx < others.length) {
-        if ((slot === 1 || slot % 4 === 1) && fiIdx < followedInMerged.length) {
-          spaced.push(followedInMerged[fiIdx++]);
-        } else if (oiIdx < others.length) {
-          spaced.push(others[oiIdx++]);
-        } else if (fiIdx < followedInMerged.length) {
-          spaced.push(followedInMerged[fiIdx++]);
-        }
-        slot += 1;
+      // Interleave native MOTHERLAND posts intermittently only after MOTHERLAND Social Media is active
+      if ((r % 2 === 1 || (maxRounds === 1 && r === 0)) && mi < mlPosts.length && merged.length < pageSize) {
+        pushIfNew(mlPosts[mi++]);
       }
-      merged.splice(0, merged.length, ...spaced);
     }
 
     if (merged.length > 0) {
@@ -1730,7 +2041,7 @@ export const api = {
       posts: merged,
       total: mlTotal + socialPosts.length + ytPosts.length,
       page,
-      hasMore: mlHasMore || socialHasMore || Boolean(nextYtCursor),
+      hasMore: mlHasMore || socialHasMore || Boolean(nextYtCursor) || merged.length > 0,
       nextYtCursor,
       quotaExceeded,
     };
@@ -1747,47 +2058,22 @@ export const api = {
     audience?: 'public' | 'friends' | 'only_me';
     platforms?: string[];
   }): Promise<{ post: Post; publishResults: any[] }> {
-    const buildLocalPost = (): Post => {
-      const user = getCachedUserProfile();
-      return saveLocalPost({
-        id: `post_local_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-        source: 'motherland',
-        author: {
-          id: user?.id || 'local',
-          displayName: user?.displayName || 'You',
-          username: user?.username || 'you',
-          avatar: user?.avatar || '',
-          isVerified: Boolean(user?.isVerified),
-        },
-        content: data.content,
-        mediaType: data.mediaType || 'none',
-        mediaUrl: data.mediaUrl,
-        images: data.images,
-        thumbnailUrl: data.thumbnailUrl,
-        mediaAspectRatio: data.mediaAspectRatio,
-        hashtags: data.hashtags || [],
-        audience: data.audience || 'public',
-        stats: { likes: 0, comments: 0, shares: 0, views: 1 },
-        createdAt: new Date().toISOString(),
-        userInteractions: { isLiked: false, isSaved: false },
-      });
-    };
-    try {
-      const res = await authFetch(`${API_BASE}/posts`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(data),
-      });
-      if (isBackendUnavailableStatus(res.status)) {
-        return { post: buildLocalPost(), publishResults: [{ platform: 'local', status: 'saved_offline' }] };
+    if (!isMotherlandServerAvailable()) {
+      const ready = await probeMotherlandServerQuick(2000);
+      if (!ready) {
+        throw new Error('মাদারল্যান্ড সোশ্যাল মিডিয়া এখনো প্রস্তুত হচ্ছে—একটু পর আবার পোস্ট করুন।');
       }
-      return parseJsonOrThrow(res);
-    } catch (err) {
-      if (isBackendUnavailableError(err)) {
-        return { post: buildLocalPost(), publishResults: [{ platform: 'local', status: 'saved_offline' }] };
-      }
-      throw err;
     }
+    const res = await authFetch(`${API_BASE}/posts`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(data),
+    });
+    if (isBackendUnavailableStatus(res.status)) {
+      markMotherlandServerOffline();
+      throw new Error('মাদারল্যান্ড সোশ্যাল মিডিয়া এখনো প্রস্তুত হচ্ছে—একটু পর আবার পোস্ট করুন।');
+    }
+    return parseJsonOrThrow(res);
   },
 
   async sharePost(
@@ -1988,76 +2274,59 @@ export const api = {
     return parseJsonOrThrow(res);
   },
 
-  // Stories
+  // Stories (Multi-Platform Instant + MOTHERLAND Stories when awake)
   async getStories(signal?: AbortSignal): Promise<{ stories: Story[] }> {
-    const localStories = getLocalStories();
     if (!isAppOnline()) {
-      const offline = await getOfflineStories();
-      return {
-        stories: [...localStories, ...offline].filter(
-          (s, i, arr) => arr.findIndex((x) => x.id === s.id) === i
-        ),
-      };
+      const offline = filterPlayableVideos(await getOfflineStories());
+      return { stories: offline };
+    }
+    if (!isMotherlandServerAvailable()) {
+      try {
+        const stories = filterPlayableVideos(await standaloneSocialFeedService.getStandaloneStories(16, signal));
+        return { stories };
+      } catch (err: any) {
+        if (err?.name === 'AbortError' && signal?.aborted) throw err;
+        return { stories: [] };
+      }
     }
     try {
-      const res = await authFetch(`${API_BASE}/stories`, { signal });
+      const res = await authFetch(`${API_BASE}/stories`, { signal, timeoutMs: 5500 });
       const data = await parseJsonOrThrow<{ stories: Story[] }>(res);
       markMotherlandServerOnline();
-      const combined = [...localStories, ...(data?.stories || [])].filter(
-        (s, i, arr) => arr.findIndex((x) => x.id === s.id) === i
-      );
+      const combined = filterPlayableVideos(Array.isArray(data?.stories) ? data.stories : []);
       if (combined.length > 0) {
         void mirrorOnlineStories(combined);
       }
       return { stories: combined };
     } catch (err) {
-      if ((err as any)?.name === 'AbortError') throw err;
-      markMotherlandServerOffline();
-      if (typeof navigator !== 'undefined' && navigator.onLine === false) markConnectivityOffline();
-      const offline = await getOfflineStories();
-      return {
-        stories: [...localStories, ...offline].filter(
-          (s, i, arr) => arr.findIndex((x) => x.id === s.id) === i
-        ),
-      };
+      if ((err as any)?.name === 'AbortError' && signal?.aborted) throw err;
+      if (isBackendUnavailableError(err)) {
+        markMotherlandServerOffline();
+      }
+      const stories = filterPlayableVideos(
+        await standaloneSocialFeedService.getStandaloneStories(16, signal).catch(() => [])
+      );
+      return { stories };
     }
   },
 
   async createStory(data: { mediaUrl: string; mediaType?: 'image' | 'video'; caption?: string }) {
-    const makeLocal = (): { story: Story } => {
-      const user = getCachedUserProfile();
-      const now = new Date();
-      return {
-        story: saveLocalStory({
-          id: `story_local_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-          userId: user?.id || 'local',
-          userDisplayName: user?.displayName || 'You',
-          userUsername: user?.username || 'you',
-          userAvatar: user?.avatar || '',
-          source: 'motherland',
-          mediaUrl: data.mediaUrl,
-          mediaType: data.mediaType || 'image',
-          caption: data.caption,
-          createdAt: now.toISOString(),
-          expiresAt: new Date(now.getTime() + 24 * 60 * 60 * 1000).toISOString(),
-          viewersCount: 0,
-          isViewed: false,
-          isOwn: true,
-        }),
-      };
-    };
-    try {
-      const res = await authFetch(`${API_BASE}/stories`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(data),
-      });
-      if (isBackendUnavailableStatus(res.status)) return makeLocal();
-      return parseJsonOrThrow(res);
-    } catch (err) {
-      if (isBackendUnavailableError(err)) return makeLocal();
-      throw err;
+    if (!isMotherlandServerAvailable()) {
+      const ready = await probeMotherlandServerQuick(2000);
+      if (!ready) {
+        throw new Error('মাদারল্যান্ড সোশ্যাল মিডিয়া এখনো প্রস্তুত হচ্ছে—একটু পর আবার স্টোরি দিন।');
+      }
     }
+    const res = await authFetch(`${API_BASE}/stories`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(data),
+    });
+    if (isBackendUnavailableStatus(res.status)) {
+      markMotherlandServerOffline();
+      throw new Error('মাদারল্যান্ড সোশ্যাল মিডিয়া এখনো প্রস্তুত হচ্ছে—একটু পর আবার স্টোরি দিন।');
+    }
+    return parseJsonOrThrow(res);
   },
 
   async markStoryViewed(storyId: string) {
@@ -2101,13 +2370,19 @@ export const api = {
     }
 
     const fetchNativeShorts = async () => {
+      if (!isMotherlandServerAvailable()) {
+        return { shorts: [], hasMore: false };
+      }
       const params = new URLSearchParams({
         nativeOnly: '1',
         page: String(page),
         pageSize: String(Math.max(4, Math.floor(pageSize / 2))),
       });
       if (includeWatched) params.set('includeWatched', '1');
-      const res = await authFetch(`${API_BASE}/videos/shorts?${params.toString()}`, { signal });
+      const res = await authFetch(`${API_BASE}/videos/shorts?${params.toString()}`, {
+        signal,
+        timeoutMs: 4500,
+      });
       if (!res.ok) throw new Error(`Shorts backend ${res.status}`);
       markMotherlandServerOnline();
       return (await res.json()) as { shorts: ShortVideo[]; hasMore?: boolean };
@@ -2123,7 +2398,7 @@ export const api = {
         signal,
         excludeIds,
       }),
-      this.getSocialMixedFeed(page, Math.max(10, Math.ceil(pageSize * 0.85)), signal),
+      this.getSocialMixedFeed(page, Math.max(15, pageSize), signal),
     ]);
 
     if (
@@ -2136,12 +2411,9 @@ export const api = {
 
     let nativeShorts: ShortVideo[] = [];
     if (mlSettled.status === 'fulfilled') {
-      nativeShorts = Array.isArray(mlSettled.value?.shorts) ? mlSettled.value.shorts : [];
-    } else {
+      nativeShorts = filterPlayableVideos(Array.isArray(mlSettled.value?.shorts) ? mlSettled.value.shorts : []);
+    } else if (isBackendUnavailableError(mlSettled.reason)) {
       markMotherlandServerOffline();
-      if (page === 1) {
-        nativeShorts = (await getOfflineShorts()).filter((s) => s.source !== 'youtube').slice(0, 4);
-      }
     }
 
     let ytShorts: ShortVideo[] = [];
@@ -2149,7 +2421,7 @@ export const api = {
     let ytHasMore = false;
     let quotaExceeded = false;
     if (ytSettled.status === 'fulfilled') {
-      ytShorts = ytSettled.value.shorts || [];
+      ytShorts = filterPlayableVideos(ytSettled.value.shorts || []);
       nextPageToken = ytSettled.value.nextPageToken;
       ytHasMore = Boolean(ytSettled.value.hasMore);
       quotaExceeded = Boolean(ytSettled.value.quotaExceeded);
@@ -2221,7 +2493,7 @@ export const api = {
     }
     nativeShorts = prioritizeFollowedShorts(nativeShorts);
 
-    // Strict YouTube -> TikTok -> Instagram -> Facebook alternation (+ native MOTHERLAND Shorts)
+    // Strict YouTube -> TikTok -> Instagram -> Facebook alternation (+ native MOTHERLAND Shorts when active)
     const combined: ShortVideo[] = [];
     const seen = new Set<string>();
     const pushShort = (s: ShortVideo | undefined) => {
@@ -2243,7 +2515,9 @@ export const api = {
       if (ti < tkShorts.length) pushShort(tkShorts[ti++]);
       if (ii < igShorts.length) pushShort(igShorts[ii++]);
       if (fi < fbShorts.length) pushShort(fbShorts[fi++]);
-      if (ni < nativeShorts.length) pushShort(nativeShorts[ni++]);
+      if ((r % 2 === 1 || (maxShortRounds === 1 && r === 0)) && ni < nativeShorts.length) {
+        pushShort(nativeShorts[ni++]);
+      }
     }
     if (tkShorts.length === 0 && igShorts.length === 0 && fbShorts.length === 0) {
       while (yi < ytShorts.length) pushShort(ytShorts[yi++]);
@@ -2280,11 +2554,21 @@ export const api = {
     durationSeconds: number;
     aspectRatio?: string;
   }) {
+    if (!isMotherlandServerAvailable()) {
+      const ready = await probeMotherlandServerQuick(2000);
+      if (!ready) {
+        throw new Error('মাদারল্যান্ড সোশ্যাল মিডিয়া এখনো প্রস্তুত হচ্ছে—একটু পর আবার শর্টস আপলোড করুন।');
+      }
+    }
     const res = await authFetch(`${API_BASE}/videos/shorts`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(data),
     });
+    if (isBackendUnavailableStatus(res.status)) {
+      markMotherlandServerOffline();
+      throw new Error('মাদারল্যান্ড সোশ্যাল মিডিয়া এখনো প্রস্তুত হচ্ছে—একটু পর আবার শর্টস আপলোড করুন।');
+    }
     return parseJsonOrThrow(res);
   },
 
@@ -2294,94 +2578,143 @@ export const api = {
     }
     const qs = includeWatched ? '?includeWatched=1' : '';
     const recentVideoSet = includeWatched ? new Set<string>() : new Set<string>(getRecentlyShownIds('video'));
-    try {
-      const res = await authFetch(`${API_BASE}/videos/long${qs}`, { signal });
-      const data = await parseJsonOrThrow<{ videos: LongVideo[] }>(res);
-      markMotherlandServerOnline();
-      if (Array.isArray(data?.videos) && data.videos.length > 0) {
-        if (!includeWatched && recentVideoSet.size > 0) {
-          const unseen = data.videos.filter(
-            (v) => !recentVideoSet.has(v.youtubeId || v.id) && !recentVideoSet.has(v.id)
-          );
-          const seenBefore = data.videos.filter(
-            (v) => recentVideoSet.has(v.youtubeId || v.id) || recentVideoSet.has(v.id)
-          );
-          data.videos = [...unseen, ...seenBefore];
-        }
-        if (!includeWatched) {
-          recordShownFeedIds(
-            'video',
-            data.videos.map((v) => v.youtubeId || v.id)
-          );
-        }
-        void mirrorOnlineLongVideos(data.videos);
-      }
-      return data;
-    } catch (err) {
-      if ((err as any)?.name === 'AbortError') throw err;
-      markMotherlandServerOffline();
-      if (typeof navigator !== 'undefined' && navigator.onLine === false) markConnectivityOffline();
 
-      const rawOffline = await getOfflineLongVideos();
-      const offlineVideos =
-        recentVideoSet.size > 0
-          ? [
-              ...rawOffline.filter((v) => !recentVideoSet.has(v.youtubeId || v.id) && !recentVideoSet.has(v.id)),
-              ...rawOffline.filter((v) => recentVideoSet.has(v.youtubeId || v.id) || recentVideoSet.has(v.id)),
-            ]
-          : rawOffline;
+    const fetchNativeLong = async (): Promise<LongVideo[]> => {
+      if (!isMotherlandServerAvailable()) return [];
       try {
-        const excludeIds = new Set<string>(getRecentlyShownIds('video'));
-        const feedRes = await directYouTubeService.getFeed({
-          type: 'long',
-          category: 'all',
-          pageSize: 20,
-          signal,
-          excludeIds,
-        });
-        const directVideos = (feedRes.items || []) as LongVideo[];
-        const combined: LongVideo[] = [];
-        const seenIds = new Set<string>();
-        let di = 0;
-        let oi = 0;
-        while (di < directVideos.length || oi < offlineVideos.length) {
-          for (let k = 0; k < 2 && di < directVideos.length; k++) {
-            const item = directVideos[di++];
-            const key = item.youtubeId || item.id;
-            if (key && !seenIds.has(key)) {
-              seenIds.add(key);
-              combined.push(item);
-            }
-          }
-          if (oi < offlineVideos.length) {
-            const item = offlineVideos[oi++];
-            const key = item.youtubeId || item.id;
-            if (key && !seenIds.has(key)) {
-              seenIds.add(key);
-              combined.push(item);
-            }
-          }
-        }
-        if (combined.length > 0) {
-          void mirrorOnlineLongVideos(combined.slice(0, 20));
-          recordShownFeedIds(
-            'video',
-            combined.map((v) => v.youtubeId || v.id)
-          );
-        }
-        return { videos: combined };
-      } catch {
-        return { videos: offlineVideos };
+        const res = await authFetch(`${API_BASE}/videos/long${qs}`, { signal, timeoutMs: 4500 });
+        const data = await parseJsonOrThrow<{ videos: LongVideo[] }>(res);
+        markMotherlandServerOnline();
+        return Array.isArray(data?.videos) ? data.videos : [];
+      } catch (err: any) {
+        if (err?.name === 'AbortError' && signal?.aborted) throw err;
+        if (isBackendUnavailableError(err)) markMotherlandServerOffline();
+        return [];
+      }
+    };
+
+    const postToLongVideo = (p: Post): LongVideo => ({
+      id: p.id,
+      source: p.source,
+      videoUrl: p.mediaUrl || '',
+      thumbnailUrl: p.thumbnailUrl || '',
+      title: p.content || `${p.author?.displayName || p.source} Video`,
+      description: p.content || '',
+      duration: p.videoDuration || '0:45',
+      channel: {
+        id: p.author?.id || `${p.source}_creator`,
+        title: p.author?.displayName || p.source,
+        avatar: p.author?.avatar || '',
+        isVerified: p.author?.isVerified,
+      },
+      stats: {
+        views: p.stats?.views || 0,
+        likes: p.stats?.likes || 0,
+        comments: p.stats?.comments || 0,
+      },
+      publishedAt: p.createdAt || new Date().toISOString(),
+      tags: p.hashtags || [],
+    });
+
+    const [nativeSettled, ytSettled, socialSettled] = await Promise.allSettled([
+      isMotherlandServerAvailable() ? fetchNativeLong() : Promise.resolve([] as LongVideo[]),
+      directYouTubeService.getFeed({
+        type: 'long',
+        category: 'all',
+        pageSize: 10,
+        signal,
+        excludeIds: recentVideoSet,
+      }),
+      this.getSocialMixedFeed(1, 15, signal),
+    ]);
+
+    if (
+      (nativeSettled.status === 'rejected' && nativeSettled.reason?.name === 'AbortError' && signal?.aborted) ||
+      (ytSettled.status === 'rejected' && ytSettled.reason?.name === 'AbortError' && signal?.aborted) ||
+      (socialSettled.status === 'rejected' && socialSettled.reason?.name === 'AbortError' && signal?.aborted)
+    ) {
+      throw new DOMException('Aborted', 'AbortError');
+    }
+
+    let nativeList = filterPlayableVideos(nativeSettled.status === 'fulfilled' ? nativeSettled.value : []);
+    if (!includeWatched && recentVideoSet.size > 0 && nativeList.length > 1) {
+      nativeList = [
+        ...nativeList.filter((v) => !recentVideoSet.has(v.youtubeId || v.id) && !recentVideoSet.has(v.id)),
+        ...nativeList.filter((v) => recentVideoSet.has(v.youtubeId || v.id) || recentVideoSet.has(v.id)),
+      ];
+    }
+
+    const ytList: LongVideo[] = filterPlayableVideos(
+      ytSettled.status === 'fulfilled' ? ((ytSettled.value.items || []) as LongVideo[]) : []
+    );
+    const socialVideoPosts = filterPlayableVideos(
+      socialSettled.status === 'fulfilled'
+        ? (socialSettled.value?.posts || []).filter((p) => p.mediaType === 'video' && Boolean(p.mediaUrl))
+        : []
+    );
+    const tkList = socialVideoPosts.filter((p) => p.source === 'tiktok').map(postToLongVideo);
+    const igList = socialVideoPosts.filter((p) => p.source === 'instagram').map(postToLongVideo);
+    const fbList = socialVideoPosts.filter((p) => p.source === 'facebook').map(postToLongVideo);
+
+    const combined: LongVideo[] = [];
+    const seenIds = new Set<string>();
+    const pushUnique = (v: LongVideo | undefined) => {
+      if (!v) return;
+      const key = v.youtubeId || v.id;
+      if (!key || seenIds.has(key)) return;
+      seenIds.add(key);
+      combined.push(v);
+    };
+
+    const maxRounds = Math.max(ytList.length, tkList.length, igList.length, fbList.length, nativeList.length, 1);
+    let yi = 0;
+    let ti = 0;
+    let ii = 0;
+    let fi = 0;
+    let ni = 0;
+    for (let r = 0; r < maxRounds; r++) {
+      const hasSocial = ti < tkList.length || ii < igList.length || fi < fbList.length;
+      if (yi < ytList.length && (hasSocial || r === 0 || (tkList.length === 0 && igList.length === 0 && fbList.length === 0))) {
+        pushUnique(ytList[yi++]);
+      }
+      if (ti < tkList.length) pushUnique(tkList[ti++]);
+      if (ii < igList.length) pushUnique(igList[ii++]);
+      if (fi < fbList.length) pushUnique(fbList[fi++]);
+      if ((r % 2 === 1 || (maxRounds === 1 && r === 0)) && ni < nativeList.length) {
+        pushUnique(nativeList[ni++]);
       }
     }
+
+    if (combined.length > 0) {
+      if (!includeWatched) {
+        recordShownFeedIds(
+          'video',
+          combined.map((v) => v.youtubeId || v.id)
+        );
+      }
+      void mirrorOnlineLongVideos(combined.slice(0, 20));
+      return { videos: combined };
+    }
+
+    return { videos: [] };
   },
 
   async createLongVideo(data: { videoUrl: string; thumbnailUrl?: string; title: string; description?: string; duration?: string; tags?: string[] }) {
+    if (!isMotherlandServerAvailable()) {
+      const ready = await probeMotherlandServerQuick(2000);
+      if (!ready) {
+        throw new Error('মাদারল্যান্ড সোশ্যাল মিডিয়া এখনো প্রস্তুত হচ্ছে—একটু পর আবার ভিডিও আপলোড করুন।');
+      }
+    }
     const res = await authFetch(`${API_BASE}/videos/long`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(data),
     });
+    if (isBackendUnavailableStatus(res.status)) {
+      markMotherlandServerOffline();
+      throw new Error('মাদারল্যান্ড সোশ্যাল মিডিয়া এখনো প্রস্তুত হচ্ছে—একটু পর আবার ভিডিও আপলোড করুন।');
+    }
     return parseJsonOrThrow(res);
   },
 
@@ -2602,7 +2935,10 @@ export const api = {
     sentRequests: FriendRequest[];
     blockedUsers: UserProfile[];
   }> {
-    const res = await authFetch(`${API_BASE}/friends`);
+    if (!isMotherlandServerAvailable()) {
+      return { friends: [], suggested: [], pendingRequests: [], sentRequests: [], blockedUsers: [] };
+    }
+    const res = await authFetch(`${API_BASE}/friends?seed=${encodeURIComponent(getSessionSeed())}`);
     return parseJsonOrThrow(res);
   },
 
@@ -2665,6 +3001,7 @@ export const api = {
 
   // Notifications
   async getNotifications(category?: string): Promise<{ notifications: NotificationItem[]; unreadCount: number }> {
+    if (!isMotherlandServerAvailable()) return { notifications: [], unreadCount: 0 };
     const params = new URLSearchParams();
     if (category && category !== 'all') params.set('category', category);
     const res = await authFetch(`${API_BASE}/notifications?${params.toString()}`);
@@ -2719,6 +3056,7 @@ export const api = {
   },
 
   async getConversations(): Promise<{ conversations: Conversation[]; totalUnread?: number }> {
+    if (!isMotherlandServerAvailable()) return { conversations: [], totalUnread: 0 };
     const res = await authFetch(`${API_BASE}/messages/conversations`);
     return parseJsonOrThrow(res);
   },
@@ -2934,6 +3272,7 @@ export const api = {
 
   // Platform Adapters
   async getPlatformAdapters(): Promise<{ adapters: PlatformAdapterInfo[] }> {
+    if (!isMotherlandServerAvailable()) return { adapters: [] };
     const res = await authFetch(`${API_BASE}/platforms/status`);
     return res.json();
   },
@@ -3025,7 +3364,7 @@ export const api = {
     return parseJsonOrThrow(res);
   },
 
-  // Motherland live (Live TV Channels across BD, Bangla Music, Cartoon, PK, IN)
+  // Motherland live (Live TV Channels — 100% Serverless Browser-Direct via IPTV-org & YouTube Live)
   async getMotherlandLiveChannels(params?: {
     region?: string;
     category?: string;
@@ -3036,24 +3375,7 @@ export const api = {
     total: number;
     counts?: { all: number; BD: number; BANGLA: number; CARTOON: number; PK: number; IN: number };
   }> {
-    const qs = new URLSearchParams();
-    if (params?.region) qs.set('region', params.region);
-    if (params?.category) qs.set('category', params.category);
-    if (params?.q) qs.set('q', params.q);
-    if (params?.refresh) qs.set('refresh', params.refresh);
-    const suffix = qs.toString() ? `?${qs.toString()}` : '';
-    try {
-      const res = await authFetch(`${API_BASE}/motherland-live/channels${suffix}`);
-      if (!res.ok) throw new Error(`Live TV server returned ${res.status}`);
-      const data = await res.json();
-      if (Array.isArray(data?.channels) && data.channels.length > 0 && !params?.region && !params?.category && !params?.q) {
-        cacheLiveTvCatalog(data.channels);
-      }
-      return data;
-    } catch {
-      markMotherlandServerOffline();
-      return getServerlessLiveCatalog(params);
-    }
+    return getServerlessLiveCatalog(params);
   },
 
   async resolveMotherlandYoutubeLive(channelId: string): Promise<{
@@ -3061,12 +3383,6 @@ export const api = {
     title: string;
     channelAvatar?: string;
   }> {
-    try {
-      const res = await authFetch(`${API_BASE}/motherland-live/youtube-live/${encodeURIComponent(channelId)}`);
-      if (res.ok) return res.json();
-    } catch {
-      // Fallback directly to browser YouTube resolver & verified channel fallback IDs
-    }
     return resolveServerlessYoutubeLive(channelId, (q, cid) =>
       directYouTubeService.searchLiveBroadcastDirect(q, cid)
     );
@@ -3587,6 +3903,7 @@ export const api = {
       { liked: boolean; likes: number; saved: boolean; comments: number }
     >;
   }> {
+    if (!isMotherlandServerAvailable()) return { interactions: {} };
     const cleaned = Array.from(new Set(ids.map((id) => String(id || '').trim()).filter(Boolean))).slice(0, 60);
     if (cleaned.length === 0) return { interactions: {} };
     try {
@@ -3616,7 +3933,7 @@ export const api = {
   },
 
   async getFollowedCreators(): Promise<{ creators: FollowedCreatorRecord[] }> {
-    if (!getStoredAuthToken()) return { creators: [] };
+    if (!getStoredAuthToken() || !isMotherlandServerAvailable()) return { creators: [] };
     try {
       const res = await authFetch(`${API_BASE}/creators/following`);
       if (!res.ok) return { creators: [] };

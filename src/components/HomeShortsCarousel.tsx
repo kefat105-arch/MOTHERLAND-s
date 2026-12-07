@@ -13,6 +13,7 @@ import {
   registerAutoplayCandidate,
 } from '../utils/feedAutoplayCoordinator';
 import { warmVideoStreamFast } from '../utils/instantVideoPreloader';
+import { markBrokenVideo } from '../services/brokenVideoGuard';
 
 interface HomeShortsCarouselProps {
   offset: number;
@@ -98,6 +99,24 @@ const ShortPreviewCard: React.FC<ShortPreviewCardProps> = ({
           playsInline
           loop
           preload="auto"
+          onError={() => {
+            markBrokenVideo({
+              id: short.id,
+              videoUrl: short.videoUrl,
+              source: short.source,
+              reason: 'short_preview_video_error',
+            });
+          }}
+          onLoadedMetadata={(e) => {
+            if (e.currentTarget.videoWidth === 0 && e.currentTarget.videoHeight === 0) {
+              markBrokenVideo({
+                id: short.id,
+                videoUrl: short.videoUrl,
+                source: short.source,
+                reason: 'short_preview_audio_only',
+              });
+            }
+          }}
           onLoadedData={() => setPreviewReady(true)}
           onPlaying={() => setPreviewReady(true)}
           onCanPlay={() => setPreviewReady(true)}

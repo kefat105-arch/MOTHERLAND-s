@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import {
   AlertCircle,
   ArrowRight,
+  ChevronDown,
   Crown,
   Eye,
   EyeOff,
@@ -15,6 +16,11 @@ import {
   X,
 } from 'lucide-react';
 import { api } from '../api';
+import {
+  COUNTRY_OPTIONS,
+  getStoredUserCountry,
+  setStoredUserCountry,
+} from '../services/countryCatalog';
 import { useBackHandler } from '../hooks/useBackNavigation';
 import { MotherlandLogo } from './layout/MotherlandLogo';
 import { useFirebase } from '../contexts/FirebaseContext';
@@ -52,6 +58,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   const [regPassword, setRegPassword] = useState('');
   const [showRegPassword, setShowRegPassword] = useState(false);
   const [regFullName, setRegFullName] = useState('');
+  const [regCountry, setRegCountry] = useState<string>(() => getStoredUserCountry() || 'BD');
 
   // First-Run Founder Setup state (active ONLY when 0 accounts exist)
   const [founderNumber, setFounderNumber] = useState('');
@@ -196,9 +203,11 @@ export const AuthModal: React.FC<AuthModalProps> = ({
         identifier,
         password: regPassword,
         fullName: regFullName.trim() || undefined,
+        country: regCountry,
       };
       const res = await api.register(payload);
       if (res.token && res.user) {
+        setStoredUserCountry(res.user.country || regCountry);
         onAuthSuccess(res.user);
         onClose();
       } else {
@@ -655,6 +664,28 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                   className="w-full bg-[var(--bg-surface-alt)] border border-[var(--border-subtle)] rounded-xl px-4 py-2.5 pl-10 text-sm text-[var(--text-primary)] placeholder-[var(--text-muted)] focus:outline-none focus:border-[var(--accent-primary)] transition-colors"
                 />
                 <User className="w-4 h-4 text-[var(--text-muted)] absolute left-3.5 top-3" />
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-[var(--text-secondary)] mb-1">
+                Country
+              </label>
+              <div className="relative">
+                <select
+                  aria-label="Country"
+                  value={regCountry}
+                  onChange={(e) => setRegCountry(e.target.value)}
+                  className="w-full appearance-none bg-[var(--bg-surface-alt)] border border-[var(--border-subtle)] rounded-xl px-4 py-2.5 pl-10 pr-10 text-sm text-[var(--text-primary)] focus:outline-none focus:border-[var(--accent-primary)] transition-colors"
+                >
+                  {COUNTRY_OPTIONS.map((c) => (
+                    <option key={c.code} value={c.code}>
+                      {c.flag} {c.name}
+                    </option>
+                  ))}
+                </select>
+                <Globe className="w-4 h-4 text-[var(--text-muted)] absolute left-3.5 top-3 pointer-events-none" />
+                <ChevronDown className="w-4 h-4 text-[var(--text-muted)] absolute right-3.5 top-3 pointer-events-none" />
               </div>
             </div>
 

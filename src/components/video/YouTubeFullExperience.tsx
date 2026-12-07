@@ -136,6 +136,13 @@ import {
   VideoVoiceLanguageMenuItem,
   VideoDubbingSubtitleBar,
 } from './VideoVoiceMenuSection';
+import {
+  BROKEN_VIDEO_DETECTED_EVENT,
+  BrokenVideoDetail,
+  filterPlayableVideos,
+  markBrokenVideo,
+  matchesBrokenVideoDetail,
+} from '../../services/brokenVideoGuard';
 
 
 export type YouTubeNavSection =
@@ -296,6 +303,8 @@ export const YouTubeFullExperience: React.FC<YouTubeFullExperienceProps> = ({
   const lastRefreshAtRef = useRef<number>(Date.now());
   const activeVideoRef = useRef<UnifiedVideo | null>(activeVideo);
   activeVideoRef.current = activeVideo;
+  const videosRef = useRef<UnifiedVideo[]>(videos);
+  videosRef.current = videos;
 
   // Discovery Chips (All mixed genres + South Asia BD/Kolkata/India/Nepal + Global categories)
   const discoveryChips: Array<{ label: string; cat?: string; q?: string }> = [
@@ -461,6 +470,19 @@ export const YouTubeFullExperience: React.FC<YouTubeFullExperienceProps> = ({
       const parsed = parseYTInfoMessage(event, ytWatchIframeRef.current);
       if (!parsed) return;
       if (parsed.videoId && parsed.videoId !== expectedId) return;
+      if (typeof parsed.errorCode === 'number') {
+        const failed = activeVideoRef.current;
+        markBrokenVideo({
+          id: failed?.id || `yt_${expectedId}`,
+          youtubeId: expectedId,
+          source: 'youtube',
+          reason: `yt_exp_error_${parsed.errorCode}`,
+        });
+        const remaining = videosRef.current.filter((v) => v.videoId !== expectedId);
+        setVideos(remaining);
+        setActiveVideo(remaining[0] || null);
+        return;
+      }
       if (typeof parsed.currentTime === 'number') setYtCurrentTime(parsed.currentTime);
       if (typeof parsed.muted === 'boolean' && !silenceOriginalRef.current) {
         setYtIsMuted(parsed.muted);
@@ -583,7 +605,7 @@ export const YouTubeFullExperience: React.FC<YouTubeFullExperienceProps> = ({
     return () => window.clearTimeout(timer);
   }, [activeVideo?.videoId, activeNav]);
 
-  // Prune suppressed videos live when watch suppression fires (keep currently playing activeVideo until switched)
+  // Prune suppressed or broken videos live when watch suppression or playback error fires
   useEffect(() => {
     const onSuppressed = () => {
       const currentId = activeVideoRef.current?.videoId;
@@ -594,8 +616,36 @@ export const YouTubeFullExperience: React.FC<YouTubeFullExperienceProps> = ({
         })
       );
     };
+    const onBroken = (event: Event) => {
+      const detail = (event as CustomEvent<BrokenVideoDetail>).detail;
+      if (!detail) return;
+      setVideos((prev) => {
+        const next = prev.filter(
+          (v) =>
+            !matchesBrokenVideoDetail(
+              { id: v.id, youtubeId: v.videoId, source: 'youtube', mediaUrl: v.originalVideoUrl, thumbnailUrl: v.thumbnailUrl },
+              detail
+            )
+        );
+        const cur = activeVideoRef.current;
+        if (
+          cur &&
+          matchesBrokenVideoDetail(
+            { id: cur.id, youtubeId: cur.videoId, source: 'youtube', mediaUrl: cur.originalVideoUrl, thumbnailUrl: cur.thumbnailUrl },
+            detail
+          )
+        ) {
+          setActiveVideo(next[0] || null);
+        }
+        return next;
+      });
+    };
     window.addEventListener(WATCH_SUPPRESSED_EVENT, onSuppressed);
-    return () => window.removeEventListener(WATCH_SUPPRESSED_EVENT, onSuppressed);
+    window.addEventListener(BROKEN_VIDEO_DETECTED_EVENT, onBroken);
+    return () => {
+      window.removeEventListener(WATCH_SUPPRESSED_EVENT, onSuppressed);
+      window.removeEventListener(BROKEN_VIDEO_DETECTED_EVENT, onBroken);
+    };
   }, []);
 
   // Core Feed Loader via MOTHERLAND Backend (supports >200 videos cursor chaining, AbortController & zero auto-select)
@@ -660,8 +710,21 @@ export const YouTubeFullExperience: React.FC<YouTubeFullExperienceProps> = ({
 
         if (controller.signal.aborted) return;
 
+        const playableIds = new Set(
+          filterPlayableVideos(
+            mapped.map((v) => ({
+              id: v.id,
+              source: 'youtube' as const,
+              youtubeId: v.videoId,
+              videoUrl: v.originalVideoUrl,
+              thumbnailUrl: v.thumbnailUrl,
+            }))
+          ).map((v) => v.id)
+        );
         const filteredRaw = filterUnsuppressed(
-          mapped.map((v) => ({ ...v, youtubeId: v.videoId }))
+          mapped
+            .filter((v) => playableIds.has(v.id))
+            .map((v) => ({ ...v, youtubeId: v.videoId }))
         );
 
         const uniqueVideos: UnifiedVideo[] = [];
@@ -760,7 +823,22 @@ export const YouTubeFullExperience: React.FC<YouTubeFullExperienceProps> = ({
       }
 
       const mapped = rawItems.map(mapApiItemToUnifiedVideo);
-      const filtered = filterUnsuppressed(mapped.map((v) => ({ ...v, youtubeId: v.videoId })));
+      const playableIds = new Set(
+        filterPlayableVideos(
+          mapped.map((v) => ({
+            id: v.id,
+            source: 'youtube' as const,
+            youtubeId: v.videoId,
+            videoUrl: v.originalVideoUrl,
+            thumbnailUrl: v.thumbnailUrl,
+          }))
+        ).map((v) => v.id)
+      );
+      const filtered = filterUnsuppressed(
+        mapped
+          .filter((v) => playableIds.has(v.id))
+          .map((v) => ({ ...v, youtubeId: v.videoId }))
+      );
       const newItems: UnifiedVideo[] = [];
       for (const v of filtered) {
         if (v.videoId && !seenIdsRef.current.has(v.id) && !seenIdsRef.current.has(v.videoId)) {
@@ -948,7 +1026,7 @@ export const YouTubeFullExperience: React.FC<YouTubeFullExperienceProps> = ({
       } else if (section === 'saved_videos') {
         api
           .getSavedCollection()
-          .then((res) => setSavedVideosList(res.videos || []))
+          .then((res) => setSavedVideosList(filterPlayableVideos(res.videos || [])))
           .catch(() => {});
       } else if (
         section === 'trending' ||

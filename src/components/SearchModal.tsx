@@ -31,6 +31,12 @@ import {
   getOfflineShorts,
   isAppOnline,
 } from '../services/offlineVideoEngine';
+import {
+  BROKEN_VIDEO_DETECTED_EVENT,
+  BrokenVideoDetail,
+  filterPlayableVideos,
+  matchesBrokenVideoDetail,
+} from '../services/brokenVideoGuard';
 
 interface CachedSearchCreator {
   id: string;
@@ -261,9 +267,9 @@ export const SearchModal: React.FC<SearchModalProps> = ({
       }
 
       return {
-        videos: matchedVideos.slice(0, 24),
-        shorts: matchedShorts.slice(0, 24),
-        posts: matchedPosts.slice(0, 20),
+        videos: filterPlayableVideos(matchedVideos).slice(0, 24),
+        shorts: filterPlayableVideos(matchedShorts).slice(0, 24),
+        posts: filterPlayableVideos(matchedPosts).slice(0, 20),
         accounts: matchedAccounts.slice(0, 16),
       };
     },
@@ -319,8 +325,8 @@ export const SearchModal: React.FC<SearchModalProps> = ({
           return out;
         };
 
-        setVideos(mergeById(res.videos || [], local.videos));
-        setShorts(mergeById(res.shorts || [], local.shorts));
+        setVideos(filterPlayableVideos(mergeById(res.videos || [], local.videos)));
+        setShorts(filterPlayableVideos(mergeById(res.shorts || [], local.shorts)));
         setPeople(res.people || []);
         const serverAccounts =
           res.accounts && res.accounts.length > 0
@@ -337,7 +343,7 @@ export const SearchModal: React.FC<SearchModalProps> = ({
                 followerCount: u.followersCount,
               }));
         setAccounts(mergeById(serverAccounts, local.accounts));
-        setPosts(mergeById(res.posts || [], local.posts));
+        setPosts(filterPlayableVideos(mergeById(res.posts || [], local.posts)));
         setQueryLooksLikeName(Boolean(res.queryLooksLikeName));
       } catch (err: any) {
         if (err?.name !== 'AbortError') {
@@ -389,6 +395,18 @@ export const SearchModal: React.FC<SearchModalProps> = ({
       abortRef.current?.abort();
     }
   }, [isOpen]);
+
+  useEffect(() => {
+    const onBroken = (e: Event) => {
+      const detail = (e as CustomEvent<BrokenVideoDetail>).detail;
+      if (!detail) return;
+      setVideos((prev) => prev.filter((v) => !matchesBrokenVideoDetail(v, detail)));
+      setShorts((prev) => prev.filter((s) => !matchesBrokenVideoDetail(s, detail)));
+      setPosts((prev) => prev.filter((p) => !matchesBrokenVideoDetail(p, detail)));
+    };
+    window.addEventListener(BROKEN_VIDEO_DETECTED_EVENT, onBroken);
+    return () => window.removeEventListener(BROKEN_VIDEO_DETECTED_EVENT, onBroken);
+  }, []);
 
   const filteredVideos = useMemo(
     () =>

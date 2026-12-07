@@ -25,11 +25,23 @@ export function rotateSessionSeed(): string {
 export const SEEN_IMPRESSIONS_BASE_KEY = 'motherland_seen_impressions_v1';
 export const SEEN_IMPRESSIONS_TTL_MS = 72 * 60 * 60 * 1000; // Remember seen items for 72 hours across app restarts
 
+export type FeedShownBucket =
+  | 'home'
+  | 'home_shorts'
+  | 'video'
+  | 'video_shorts'
+  | 'shorts'
+  | 'live'
+  | 'youtube';
+
 // In-memory session-only tracker of recently displayed items (synced with persistent impression registry)
-const sessionShownFeedIds: Record<string, string[]> = {
+const sessionShownFeedIds: Record<FeedShownBucket, string[]> = {
   home: [],
+  home_shorts: [],
   video: [],
+  video_shorts: [],
   shorts: [],
+  live: [],
   youtube: [],
 };
 
@@ -210,7 +222,7 @@ function writePersistentImpressions(map: Record<string, ImpressionEntry>): void 
 }
 
 export function recordShownFeedIds(
-  bucket: 'home' | 'video' | 'shorts' | 'youtube',
+  bucket: FeedShownBucket,
   ids: Array<string | undefined | null>
 ): void {
   const clean = ids
@@ -219,7 +231,7 @@ export function recordShownFeedIds(
   if (clean.length === 0) return;
 
   const existing = sessionShownFeedIds[bucket] || [];
-  const merged = [...clean, ...existing.filter((x) => !clean.includes(x))].slice(0, 500);
+  const merged = [...clean, ...existing.filter((x) => !clean.includes(x))].slice(0, 600);
   sessionShownFeedIds[bucket] = merged;
 
   const persistent = readPersistentImpressions();
@@ -231,18 +243,24 @@ export function recordShownFeedIds(
 }
 
 export function getRecentlyShownIds(
-  bucket: 'home' | 'video' | 'shorts' | 'youtube',
+  bucket: FeedShownBucket,
   includeCrossBucket = true
 ): string[] {
   const mem = sessionShownFeedIds[bucket] || [];
   const persistent = readPersistentImpressions();
   const ordered = new Set<string>(mem);
 
+  if (includeCrossBucket) {
+    for (const [bKey, bList] of Object.entries(sessionShownFeedIds)) {
+      if (bKey === bucket) continue;
+      for (const id of bList) ordered.add(id);
+    }
+  }
+
   const sortedPersistent = Object.entries(persistent)
     .filter(([, entry]) => {
       if (!includeCrossBucket) return entry.b === bucket;
-      if (bucket === 'shorts') return entry.b === 'shorts';
-      return entry.b !== 'shorts';
+      return true;
     })
     .sort((a, b) => b[1].t - a[1].t);
 
@@ -250,10 +268,10 @@ export function getRecentlyShownIds(
     ordered.add(id);
   }
 
-  return Array.from(ordered).slice(0, 800);
+  return Array.from(ordered).slice(0, 900);
 }
 
-export function clearRecentlyShownIds(bucket?: 'home' | 'video' | 'shorts' | 'youtube'): void {
+export function clearRecentlyShownIds(bucket?: FeedShownBucket): void {
   if (bucket) {
     sessionShownFeedIds[bucket] = [];
     const persistent = readPersistentImpressions();
@@ -263,10 +281,9 @@ export function clearRecentlyShownIds(bucket?: 'home' | 'video' | 'shorts' | 'yo
     writePersistentImpressions(persistent);
     return;
   }
-  sessionShownFeedIds.home = [];
-  sessionShownFeedIds.video = [];
-  sessionShownFeedIds.shorts = [];
-  sessionShownFeedIds.youtube = [];
+  (Object.keys(sessionShownFeedIds) as FeedShownBucket[]).forEach((k) => {
+    sessionShownFeedIds[k] = [];
+  });
   if (typeof window !== 'undefined') {
     try {
       localStorage.removeItem(getImpressionsStorageKey());

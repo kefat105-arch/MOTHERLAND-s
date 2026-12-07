@@ -24,6 +24,7 @@ import {
   useVideoVoiceDubbing,
 } from '../services/videoVoiceDubbingService';
 import { VideoDubbingSubtitleBar } from './video/VideoVoiceMenuSection';
+import { markBrokenVideo } from '../services/brokenVideoGuard';
 
 interface PersistentWatchPlayerProps {
   video: LongVideo | null;
@@ -35,6 +36,7 @@ interface PersistentWatchPlayerProps {
   onMinimize: () => void;
   onExpand: () => void;
   onClose: () => void;
+  onPlaybackError?: (video: LongVideo, reason: string) => void;
 }
 
 function formatWatchTime(sec: number): string {
@@ -54,10 +56,13 @@ export const PersistentWatchPlayer: React.FC<PersistentWatchPlayerProps> = ({
   onMinimize,
   onExpand,
   onClose,
+  onPlaybackError,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const nativeVideoRef = useRef<HTMLVideoElement | null>(null);
   const ytIframeRef = useRef<HTMLIFrameElement | null>(null);
+  const onPlaybackErrorRef = useRef(onPlaybackError);
+  onPlaybackErrorRef.current = onPlaybackError;
 
   const [isPlaying, setIsPlaying] = useState(true);
   const [isBuffering, setIsBuffering] = useState(true);
@@ -322,6 +327,18 @@ export const PersistentWatchPlayer: React.FC<PersistentWatchPlayerProps> = ({
       if (!parsed) return;
       // Ignore trailing events from a previous video during rapid switch
       if (parsed.videoId && expectedYtId && parsed.videoId !== expectedYtId) return;
+
+      if (typeof parsed.errorCode === 'number') {
+        const reason = `watch_yt_error_${parsed.errorCode}`;
+        markBrokenVideo({
+          id: video.id,
+          youtubeId: video.youtubeId,
+          source: video.source,
+          reason,
+        });
+        onPlaybackErrorRef.current?.(video, reason);
+        return;
+      }
 
       if (typeof parsed.currentTime === 'number') setCurrentTime(parsed.currentTime);
       if (typeof parsed.duration === 'number' && parsed.duration > 0) setDuration(parsed.duration);
@@ -619,13 +636,29 @@ export const PersistentWatchPlayer: React.FC<PersistentWatchPlayerProps> = ({
             playsInline
             muted={isMuted || hardMuteOriginalVideo}
             onError={() => {
-              if (video.videoUrl && !fallbackBlobUrl) {
-                void resolveOfflineMediaUrl(video.videoUrl, true).then((u) => {
-                  const activeSrc = fallbackBlobUrl || resolvedNativeUrl || video.videoUrl;
-                  if (u && u !== activeSrc) {
-                    setFallbackBlobUrl(u);
-                  }
+              const handleFatalVideoError = () => {
+                markBrokenVideo({
+                  id: video.id,
+                  youtubeId: video.youtubeId,
+                  videoUrl: video.videoUrl,
+                  source: video.source,
+                  reason: 'watch_video_error',
                 });
+                onPlaybackErrorRef.current?.(video, 'watch_video_error');
+              };
+              if (video.videoUrl && !fallbackBlobUrl) {
+                void resolveOfflineMediaUrl(video.videoUrl, true)
+                  .then((u) => {
+                    const activeSrc = fallbackBlobUrl || resolvedNativeUrl || video.videoUrl;
+                    if (u && u !== activeSrc) {
+                      setFallbackBlobUrl(u);
+                    } else {
+                      handleFatalVideoError();
+                    }
+                  })
+                  .catch(handleFatalVideoError);
+              } else {
+                handleFatalVideoError();
               }
             }}
             onClick={() => {
@@ -655,7 +688,20 @@ export const PersistentWatchPlayer: React.FC<PersistentWatchPlayerProps> = ({
               }
             }}
             onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
-            onLoadedMetadata={(e) => setDuration(e.currentTarget.duration)}
+            onLoadedMetadata={(e) => {
+              if (e.currentTarget.videoWidth === 0 && e.currentTarget.videoHeight === 0) {
+                markBrokenVideo({
+                  id: video.id,
+                  youtubeId: video.youtubeId,
+                  videoUrl: video.videoUrl,
+                  source: video.source,
+                  reason: 'watch_audio_only_video',
+                });
+                onPlaybackErrorRef.current?.(video, 'watch_audio_only_video');
+                return;
+              }
+              setDuration(e.currentTarget.duration);
+            }}
             onPlay={() => setIsPlaying(true)}
             onPause={() => {
               setIsPlaying(false);

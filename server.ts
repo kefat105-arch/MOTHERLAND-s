@@ -121,7 +121,10 @@ import {
   fetchMixedSocialDiscoveryFeed,
   expandMixedSocialDiscoveryPool,
   fetchSocialCreatorProfileAndVideos,
+  fetchSocialVideoComments,
   findSocialPostById,
+  isServerNonPlayableMediaUrl,
+  purgeDeadMediaUrlFromSocialCaches,
   type SocialDiscoveryCreator,
 } from './src/server/helperBdEngine.ts';
 
@@ -993,7 +996,18 @@ function decodeFeedCursor(raw: string): FeedCursor | null {
 }
 
 const PRIMARY_SOUTH_ASIA_REGIONS = ['BD', 'IN', 'PK', 'NP'];
-const POPULAR_REGION_CODES = ['BD', 'IN', 'PK', 'BD', 'US', 'IN', 'PK', 'GB', 'BD', 'IN', 'PK', 'ID', 'AE', 'NP', 'MY', 'SG', 'CA', 'AU'];
+const POPULAR_REGION_CODES = ['BD', 'IN', 'PK', 'NP', 'BD', 'US', 'IN', 'PK', 'NP', 'GB', 'ID', 'AE', 'MY', 'SG', 'CA', 'AU'];
+
+function normalizeUserCountry(raw: unknown): string {
+  const clean = String(raw || '').trim().toUpperCase();
+  return /^[A-Z]{2}$/.test(clean) ? clean : 'BD';
+}
+
+function getUserCountryFromReq(req: Request): string {
+  const fromQuery = typeof req.query.country === 'string' ? req.query.country : '';
+  const fromHeader = typeof req.headers['x-user-country'] === 'string' ? req.headers['x-user-country'] : '';
+  return normalizeUserCountry(fromQuery || fromHeader || 'BD');
+}
 
 const SHORTS_DISCOVERY_QUERIES = [
   'Bangladesh travel nature #shorts',
@@ -1281,6 +1295,91 @@ async function enrichPostsWithChannelMeta(posts: Post[]): Promise<Post[]> {
       },
     };
   });
+}
+
+const serverBrokenVideoIds = new Set<string>();
+function rememberServerBrokenId(rawId?: string): void {
+  const clean = String(rawId || '').trim();
+  if (!clean) return;
+  if (serverBrokenVideoIds.size >= 1000) {
+    const oldest = serverBrokenVideoIds.values().next().value;
+    if (oldest) serverBrokenVideoIds.delete(oldest);
+  }
+  serverBrokenVideoIds.add(clean);
+}
+
+function isServerYouTubeRawPlayable(item: any, userCountry = 'BD'): boolean {
+  const vid = String(item?.id || item?.youtubeId || '').trim();
+  if (!/^[a-zA-Z0-9_-]{11}$/.test(vid)) return false;
+  if (serverBrokenVideoIds.has(vid) || serverBrokenVideoIds.has(`yt_${vid}`) || serverBrokenVideoIds.has(`yt_feed_${vid}`)) {
+    return false;
+  }
+
+  const title = String(item?.snippet?.title || '').trim();
+  if (!title || /^(private video|deleted video|unavailable video|unavailable)$/i.test(title)) {
+    return false;
+  }
+
+  const status = item?.status;
+  if (status) {
+    if (status.embeddable === false) return false;
+    if (status.privacyStatus && status.privacyStatus !== 'public') return false;
+    if (status.uploadStatus && status.uploadStatus !== 'processed' && status.uploadStatus !== 'uploaded') {
+      return false;
+    }
+  }
+
+  const restriction = item?.contentDetails?.regionRestriction;
+  if (restriction && typeof restriction === 'object') {
+    const blocked: string[] = Array.isArray(restriction.blocked) ? restriction.blocked : [];
+    const allowed: string[] | null = Array.isArray(restriction.allowed) ? restriction.allowed : null;
+    const country = String(userCountry || 'BD').toUpperCase();
+    if (blocked.includes(country) || blocked.includes('BD')) return false;
+    if (allowed && allowed.length > 0 && !allowed.includes(country) && !allowed.includes('BD')) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function isServerMediaPostPlayable(item: any): boolean {
+  if (!item || typeof item !== 'object') return false;
+  const idStr = String(item.id || '').trim();
+  const extStr = String(item.externalId || '').trim();
+  const ytStr = String(item.youtubeId || '').trim();
+
+  if (
+    (idStr && serverBrokenVideoIds.has(idStr)) ||
+    (extStr && serverBrokenVideoIds.has(extStr)) ||
+    (ytStr && serverBrokenVideoIds.has(ytStr))
+  ) {
+    return false;
+  }
+
+  if (item.source === 'youtube' || Boolean(ytStr)) {
+    const cleanYt = ytStr || extStr || idStr.replace(/^(yt_feed_|yt_|live_)/, '');
+    if (!/^[a-zA-Z0-9_-]{11}$/.test(cleanYt)) return false;
+    if (serverBrokenVideoIds.has(cleanYt)) return false;
+    const text = String(item.title || item.content || '').trim();
+    if (/^(private video|deleted video|unavailable video|unavailable)$/i.test(text)) return false;
+    return true;
+  }
+
+  const srcUrl = String(item.videoUrl || item.mediaUrl || '').trim();
+  const isVideo =
+    item.mediaType === 'video' ||
+    item.videoUrl !== undefined ||
+    item.durationSeconds !== undefined;
+  if (!isVideo) return true;
+  if (!srcUrl) return false;
+  if (serverBrokenVideoIds.has(srcUrl) || isServerNonPlayableMediaUrl(srcUrl)) return false;
+
+  if (srcUrl.startsWith('/uploads/') && !isS3Configured()) {
+    const filename = path.basename(srcUrl.split('?')[0]);
+    const localPath = resolveUploadedMediaPath(UPLOADS_DIR, filename);
+    if (!localPath || !fs.existsSync(localPath)) return false;
+  }
+  return true;
 }
 
 function mapYouTubeVideoDetailsToItem(item: any) {
@@ -1624,10 +1723,13 @@ app.get('/api/youtube/search', async (req: Request, res: Response) => {
     if (directId) {
       try {
         const statsData = await fetchFromYouTubeApi('videos', {
-          part: 'snippet,contentDetails,statistics',
+          part: 'snippet,contentDetails,statistics,status',
           id: directId,
         });
-        const directItems = await enrichVideoItemsWithChannelMeta((statsData.items || []).map(mapYouTubeVideoDetailsToItem));
+        const playableRaw = (statsData.items || []).filter((it: any) =>
+          isServerYouTubeRawPlayable(it, getUserCountryFromReq(req))
+        );
+        const directItems = await enrichVideoItemsWithChannelMeta(playableRaw.map(mapYouTubeVideoDetailsToItem));
         if (directItems.length > 0) {
           return res.json({
             items: directItems,
@@ -1706,17 +1808,20 @@ app.get('/api/youtube/search', async (req: Request, res: Response) => {
         if (videoIds.length > 0) {
           try {
             const statsData = await fetchFromYouTubeApi('videos', {
-              part: 'snippet,contentDetails,statistics',
+              part: 'snippet,contentDetails,statistics,status',
               id: videoIds.slice(0, 25).join(','),
             });
             for (const item of statsData.items || []) {
-              videoStatsMap[item.id] = item;
+              if (isServerYouTubeRawPlayable(item, getUserCountryFromReq(req))) {
+                videoStatsMap[item.id] = item;
+              }
             }
           } catch (statsErr) {
             console.warn('Failed to fetch detailed statistics for videos batch:', statsErr);
           }
         }
 
+        const statsFetchSucceeded = Object.keys(videoStatsMap).length > 0;
         for (const item of searchData.items || []) {
           const vId = item?.id?.videoId;
           if (!vId || seenSearchIds.has(vId) || excludeIds.has(vId)) continue;
@@ -1724,7 +1829,7 @@ app.get('/api/youtube/search', async (req: Request, res: Response) => {
           const details = videoStatsMap[vId];
           if (details) {
             items.push(mapYouTubeVideoDetailsToItem(details));
-          } else {
+          } else if (!statsFetchSucceeded) {
             const channelId = item?.snippet?.channelId || '';
             items.push({
               id: vId,
@@ -1781,11 +1886,13 @@ app.get('/api/youtube/search', async (req: Request, res: Response) => {
         if (webRich.videoIds.length > 0) {
           try {
             const statsData = await fetchFromYouTubeApi('videos', {
-              part: 'snippet,contentDetails,statistics',
+              part: 'snippet,contentDetails,statistics,status',
               id: webRich.videoIds.join(','),
             });
             for (const rawItem of statsData.items || []) {
-              enrichedById.set(rawItem.id, mapYouTubeVideoDetailsToItem(rawItem));
+              if (isServerYouTubeRawPlayable(rawItem, getUserCountryFromReq(req))) {
+                enrichedById.set(rawItem.id, mapYouTubeVideoDetailsToItem(rawItem));
+              }
             }
           } catch {
             // Keep rich web parsed items directly when YouTube Data API key quota is depleted
@@ -1795,13 +1902,14 @@ app.get('/api/youtube/search', async (req: Request, res: Response) => {
         for (const vId of webRich.videoIds) {
           if (seenSearchIds.has(vId) || excludeIds.has(vId)) continue;
           seenSearchIds.add(vId);
-          items.push(enrichedById.get(vId) || webMap.get(vId));
+          const candidate = enrichedById.get(vId) || (enrichedById.size === 0 ? webMap.get(vId) : null);
+          if (candidate && isServerMediaPostPlayable(candidate)) items.push(candidate);
         }
         break;
       }
     }
 
-    items = await enrichVideoItemsWithChannelMeta(items);
+    items = (await enrichVideoItemsWithChannelMeta(items)).filter((it) => isServerMediaPostPlayable(it));
 
     const reqUserId = (req as any).userId as string | undefined;
     if (reqUserId && query.trim()) {
@@ -1894,7 +2002,7 @@ app.get('/api/search/all', ah(async (req: Request, res: Response) => {
     withSearchTimeout(
       searchLiveSocialByQuery(q, 24),
       { posts: [] as Post[], creators: [] as SocialDiscoveryCreator[] },
-      6200
+      7500
     ),
     db.getLongVideos(),
     db.getShortVideos(),
@@ -1903,20 +2011,23 @@ app.get('/api/search/all', ah(async (req: Request, res: Response) => {
     getOnlineUserIds().catch(() => new Set<string>()),
   ]);
 
-  let ytVideos: LongVideo[] = ytWeb.items as LongVideo[];
+  let ytVideos: LongVideo[] = (ytWeb.items as LongVideo[]).filter((v) => isServerMediaPostPlayable(v));
   if (ytWeb.videoIds.length > 0 && ytVideos.length < 8) {
     try {
       const statsData = await withSearchTimeout(
         fetchFromYouTubeApi('videos', {
-          part: 'snippet,contentDetails,statistics',
+          part: 'snippet,contentDetails,statistics,status',
           id: ytWeb.videoIds.join(','),
         }),
         null as any,
         2500
       );
       if (statsData?.items?.length) {
+        const playableYtRaw = statsData.items.filter((raw: any) =>
+          isServerYouTubeRawPlayable(raw, getUserCountryFromReq(req))
+        );
         const enriched = await withSearchTimeout(
-          enrichVideoItemsWithChannelMeta(statsData.items.map(mapYouTubeVideoDetailsToItem)),
+          enrichVideoItemsWithChannelMeta(playableYtRaw.map(mapYouTubeVideoDetailsToItem)),
           [] as any[],
           2500
         );
@@ -1928,6 +2039,7 @@ app.get('/api/search/all', ah(async (req: Request, res: Response) => {
   }
 
   const matchedNativeLong = longVideos
+    .filter((v) => isServerMediaPostPlayable(v))
     .map((v) => ({
       v,
       score: scoreText(`${v.title} ${v.description || ''} ${v.channel?.title || ''}`),
@@ -1937,6 +2049,7 @@ app.get('/api/search/all', ah(async (req: Request, res: Response) => {
     .map((x) => x.v);
 
   const matchedNativeShorts = shortVideos
+    .filter((s) => isServerMediaPostPlayable(s))
     .map((s) => ({
       s,
       score: scoreText(`${s.title} ${s.caption || ''} ${s.creator?.name || ''} ${(s.hashtags || []).join(' ')}`),
@@ -1948,7 +2061,7 @@ app.get('/api/search/all', ah(async (req: Request, res: Response) => {
   const socialShortMatches: ShortVideo[] = [];
   const socialLongMatches: LongVideo[] = [];
   for (const p of liveSocial.posts) {
-    if (p.mediaType === 'video' && p.mediaUrl) {
+    if (p.mediaType === 'video' && p.mediaUrl && isServerMediaPostPlayable(p)) {
       socialShortMatches.push({
         id: p.id,
         source: p.source,
@@ -2003,12 +2116,13 @@ app.get('/api/search/all', ah(async (req: Request, res: Response) => {
   // Also include native MOTHERLAND video posts matching the query inside Videos
   const matchedNativePosts: Post[] = [];
   for (const p of allPosts) {
+    if (!isServerMediaPostPlayable(p)) continue;
     if (!(await db.canViewerSeePost(currentUserId, p))) continue;
     const sc = scoreText(`${p.content || ''} ${p.author?.displayName || ''} ${p.author?.username || ''}`);
     if (sc > 0) {
       const hydrated = await db.hydratePostForUser(p, currentUserId);
       matchedNativePosts.push(hydrated);
-      if (hydrated.mediaType === 'video' && hydrated.mediaUrl) {
+      if (hydrated.mediaType === 'video' && hydrated.mediaUrl && isServerMediaPostPlayable(hydrated)) {
         matchedNativeLong.push({
           id: hydrated.id,
           source: hydrated.source || 'motherland',
@@ -2050,18 +2164,24 @@ app.get('/api/search/all', ah(async (req: Request, res: Response) => {
     mixedVideos.push(v);
   };
   const maxVideoRounds = Math.max(
-    mlVideoBucket.length,
     ytBucket.length,
     tkVideoBucket.length,
     igVideoBucket.length,
-    fbVideoBucket.length
+    fbVideoBucket.length,
+    mlVideoBucket.length
   );
+  let mlVidIdx = 0;
   for (let i = 0; i < maxVideoRounds && mixedVideos.length < 36; i++) {
-    if (i < mlVideoBucket.length) pushVid(mlVideoBucket[i]);
     if (i < ytBucket.length) pushVid(ytBucket[i]);
     if (i < tkVideoBucket.length) pushVid(tkVideoBucket[i]);
     if (i < igVideoBucket.length) pushVid(igVideoBucket[i]);
     if (i < fbVideoBucket.length) pushVid(fbVideoBucket[i]);
+    if ((i % 2 === 1 || i === maxVideoRounds - 1) && mlVidIdx < mlVideoBucket.length) {
+      pushVid(mlVideoBucket[mlVidIdx++]);
+    }
+  }
+  while (mlVidIdx < mlVideoBucket.length && mixedVideos.length < 36) {
+    pushVid(mlVideoBucket[mlVidIdx++]);
   }
 
   // Also include YouTube Shorts inside Shorts alongside TikTok / Instagram / Facebook / MOTHERLAND
@@ -2109,18 +2229,24 @@ app.get('/api/search/all', ah(async (req: Request, res: Response) => {
     mixedShorts.push(s);
   };
   const maxShortRounds = Math.max(
-    matchedNativeShorts.length,
+    ytShortItems.length,
     tkShorts.length,
     igShorts.length,
     fbShorts.length,
-    ytShortItems.length
+    matchedNativeShorts.length
   );
+  let mlShortIdx = 0;
   for (let i = 0; i < maxShortRounds && mixedShorts.length < 30; i++) {
-    if (i < matchedNativeShorts.length) pushShort(matchedNativeShorts[i]);
+    if (i < ytShortItems.length) pushShort(ytShortItems[i]);
     if (i < tkShorts.length) pushShort(tkShorts[i]);
     if (i < igShorts.length) pushShort(igShorts[i]);
     if (i < fbShorts.length) pushShort(fbShorts[i]);
-    if (i < ytShortItems.length) pushShort(ytShortItems[i]);
+    if ((i % 2 === 1 || i === maxShortRounds - 1) && mlShortIdx < matchedNativeShorts.length) {
+      pushShort(matchedNativeShorts[mlShortIdx++]);
+    }
+  }
+  while (mlShortIdx < matchedNativeShorts.length && mixedShorts.length < 30) {
+    pushShort(matchedNativeShorts[mlShortIdx++]);
   }
 
   // Unified Multi-Platform Account Results (MOTHERLAND + YouTube + TikTok + Instagram + Facebook)
@@ -2303,7 +2429,9 @@ app.get('/api/youtube/feed', async (req: Request, res: Response) => {
 
     const regionOrder = category === 'bangla' ? ['BD', 'IN', 'PK', 'GB', 'US', 'SG'] : POPULAR_REGION_CODES;
 
+    const userCountry = getUserCountryFromReq(req);
     const pushEligibleItem = (rawItem: any) => {
+      if (!isServerYouTubeRawPlayable(rawItem, userCountry)) return;
       const mapped = mapYouTubeVideoDetailsToItem(rawItem);
       if (suppressedIds.has(mapped.id) || suppressedIds.has(mapped.youtubeId)) return;
       if (seenVideoIds.has(mapped.id)) return;
@@ -2357,7 +2485,7 @@ app.get('/api/youtube/feed', async (req: Request, res: Response) => {
           const settled = await Promise.allSettled(
             batchPairs.map((pair, idx) =>
               fetchFromYouTubeApi('videos', {
-                part: 'snippet,contentDetails,statistics',
+                part: 'snippet,contentDetails,statistics,status',
                 chart: 'mostPopular',
                 videoCategoryId: pair.cat,
                 maxResults: shouldMixGlobalCategories ? '8' : '15',
@@ -2453,7 +2581,7 @@ app.get('/api/youtube/feed', async (req: Request, res: Response) => {
 
           if (videoIds.length > 0) {
             const statsData = await fetchFromYouTubeApi('videos', {
-              part: 'snippet,contentDetails,statistics',
+              part: 'snippet,contentDetails,statistics,status',
               id: videoIds.join(','),
             });
             for (const rawItem of statsData.items || []) {
@@ -2522,7 +2650,7 @@ app.get('/api/youtube/feed', async (req: Request, res: Response) => {
           const popSettled = await Promise.allSettled(
             batchRegions.map((reg, idx) =>
               fetchFromYouTubeApi('videos', {
-                part: 'snippet,contentDetails,statistics',
+                part: 'snippet,contentDetails,statistics,status',
                 chart: 'mostPopular',
                 maxResults: shouldMixGlobalCategories ? '9' : String(Math.min(25, fetchSize + (type === 'shorts' ? 10 : 0))),
                 regionCode: reg,
@@ -2599,7 +2727,7 @@ app.get('/api/youtube/feed', async (req: Request, res: Response) => {
         if (unseenIds.length > 0) {
           try {
             const statsData = await fetchFromYouTubeApi('videos', {
-              part: 'snippet,contentDetails,statistics',
+              part: 'snippet,contentDetails,statistics,status',
               id: unseenIds.join(','),
             });
             for (const rawItem of statsData.items || []) {
@@ -2710,11 +2838,14 @@ app.get('/api/youtube/videos', async (req: Request, res: Response) => {
 
   try {
     const data = await fetchFromYouTubeApi('videos', {
-      part: 'snippet,contentDetails,statistics',
+      part: 'snippet,contentDetails,statistics,status',
       id: ids,
     });
+    const userCountry = getUserCountryFromReq(req);
 
-    const rawItems = (data.items || []).map((item: any) => {
+    const rawItems = (data.items || [])
+      .filter((item: any) => isServerYouTubeRawPlayable(item, userCountry))
+      .map((item: any) => {
       const channelId = item.snippet?.channelId || '';
       return {
         id: item.id,
@@ -2753,7 +2884,279 @@ app.get('/api/youtube/videos', async (req: Request, res: Response) => {
   }
 });
 
-// YouTube Real Comments & Replies (Part 7: "commentThreads.list" & "comments.list")
+function parseCompactMetricCount(raw: unknown): number {
+  const clean = String(raw || '').trim().replace(/,/g, '').toUpperCase();
+  if (!clean) return 0;
+  const m = clean.match(/([\d.]+)\s*([KMB])?/);
+  if (!m) return parseInt(clean.replace(/[^\d]/g, ''), 10) || 0;
+  const base = parseFloat(m[1]);
+  if (!Number.isFinite(base)) return 0;
+  const mult = m[2] === 'B' ? 1e9 : m[2] === 'M' ? 1e6 : m[2] === 'K' ? 1e3 : 1;
+  return Math.round(base * mult);
+}
+
+function extractBalancedJsonFromHtml(html: string, marker: string | RegExp): any | null {
+  let startOffset = -1;
+  if (typeof marker === 'string') {
+    const idx = html.indexOf(marker);
+    if (idx !== -1) startOffset = idx + marker.length;
+  } else {
+    const match = marker.exec(html);
+    if (match) startOffset = match.index;
+  }
+  if (startOffset === -1) return null;
+  const braceStart = html.indexOf('{', startOffset);
+  if (braceStart === -1) return null;
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  const limit = Math.min(html.length, braceStart + 2_500_000);
+  for (let i = braceStart; i < limit; i++) {
+    const ch = html[i];
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+    } else if (ch === '{') {
+      depth++;
+    } else if (ch === '}') {
+      depth--;
+      if (depth === 0) {
+        try {
+          return JSON.parse(html.slice(braceStart, i + 1));
+        } catch {
+          return null;
+        }
+      }
+    }
+  }
+  return null;
+}
+
+function findNestedObjects(root: any, matchKey: string, out: any[] = [], depth = 0): any[] {
+  if (!root || typeof root !== 'object' || depth > 28) return out;
+  if (Array.isArray(root)) {
+    for (const item of root) findNestedObjects(item, matchKey, out, depth + 1);
+    return out;
+  }
+  if (Object.prototype.hasOwnProperty.call(root, matchKey)) {
+    out.push(root[matchKey]);
+  }
+  for (const val of Object.values(root)) {
+    if (val && typeof val === 'object') findNestedObjects(val, matchKey, out, depth + 1);
+  }
+  return out;
+}
+
+const YT_WEB_HEADERS = {
+  'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+  'Accept-Language': 'en-US,en;q=0.9',
+  Cookie: 'CONSENT=YES+cb.20210328-17-p0.en+FX+634; SOCS=CAI',
+};
+
+async function fetchYouTubeWebComments(
+  videoId: string,
+  pageToken = ''
+): Promise<{ commentsDisabled: boolean; message?: string; items: any[]; nextPageToken: string | null }> {
+  let apiKey = '';
+  let clientVersion = '2.20241120.01.00';
+  let continuation = '';
+
+  if (pageToken.startsWith('ytwc_')) {
+    try {
+      const decoded = JSON.parse(Buffer.from(pageToken.slice(5), 'base64url').toString('utf8'));
+      apiKey = String(decoded.apiKey || '');
+      continuation = String(decoded.continuation || '');
+      if (decoded.clientVersion) clientVersion = String(decoded.clientVersion);
+    } catch {
+      continuation = '';
+    }
+  }
+
+  if (!apiKey || !continuation) {
+    const watchRes = await fetch(`https://www.youtube.com/watch?v=${encodeURIComponent(videoId)}`, {
+      headers: YT_WEB_HEADERS,
+      signal: AbortSignal.timeout(7000),
+    });
+    if (!watchRes.ok) {
+      return { commentsDisabled: false, items: [], nextPageToken: null };
+    }
+    const html = await watchRes.text();
+    apiKey = html.match(/"INNERTUBE_API_KEY"\s*:\s*"([^"]+)"/)?.[1] || '';
+    clientVersion = html.match(/"INNERTUBE_CLIENT_VERSION"\s*:\s*"([^"]+)"/)?.[1] || clientVersion;
+    const initialData =
+      extractBalancedJsonFromHtml(html, 'var ytInitialData =') ||
+      extractBalancedJsonFromHtml(html, 'window["ytInitialData"] =');
+
+    if (!apiKey || !initialData) {
+      return { commentsDisabled: false, items: [], nextPageToken: null };
+    }
+
+    const panels = Array.isArray(initialData?.engagementPanels) ? initialData.engagementPanels : [];
+    const commentsPanel = panels.find(
+      (p: any) => p?.engagementPanelSectionListRenderer?.panelIdentifier === 'engagement-panel-comments-section'
+    );
+    const panelStr = commentsPanel ? JSON.stringify(commentsPanel) : '';
+    if (/Comments are turned off/i.test(panelStr)) {
+      return {
+        commentsDisabled: true,
+        message: 'Comments are disabled on this YouTube video.',
+        items: [],
+        nextPageToken: null,
+      };
+    }
+
+    const continuations = findNestedObjects(commentsPanel || initialData, 'continuationCommand');
+    const firstToken = continuations.find((c: any) => typeof c?.token === 'string' && c.token.length > 16)?.token;
+    if (!firstToken) {
+      return { commentsDisabled: false, items: [], nextPageToken: null };
+    }
+    continuation = firstToken;
+  }
+
+  const nextRes = await fetch(`https://www.youtube.com/youtubei/v1/next?key=${encodeURIComponent(apiKey)}`, {
+    method: 'POST',
+    headers: {
+      ...YT_WEB_HEADERS,
+      'Content-Type': 'application/json',
+      Origin: 'https://www.youtube.com',
+      Referer: `https://www.youtube.com/watch?v=${encodeURIComponent(videoId)}`,
+    },
+    body: JSON.stringify({
+      context: {
+        client: {
+          clientName: 'WEB',
+          clientVersion,
+          hl: 'en',
+          gl: 'US',
+        },
+      },
+      continuation,
+    }),
+    signal: AbortSignal.timeout(7000),
+  });
+
+  if (!nextRes.ok) {
+    return { commentsDisabled: false, items: [], nextPageToken: null };
+  }
+  const nextJson: any = await nextRes.json();
+
+  // Extract entity-model comments (modern Innertube format) + legacy commentThreadRenderer format
+  const entityMap = new Map<string, any>();
+  const mutations = nextJson?.frameworkUpdates?.entityBatchUpdate?.mutations;
+  if (Array.isArray(mutations)) {
+    for (const mut of mutations) {
+      const payload = mut?.payload?.commentEntityPayload;
+      if (payload?.key) entityMap.set(String(payload.key), payload);
+    }
+  }
+
+  const threads = findNestedObjects(nextJson?.onResponseReceivedEndpoints || [], 'commentThreadRenderer');
+  const items: any[] = [];
+  const seenIds = new Set<string>();
+
+  for (const th of threads) {
+    const legacy = th?.comment?.commentRenderer;
+    if (legacy) {
+      const cid = String(legacy.commentId || '');
+      const txt = (legacy.contentText?.runs || []).map((r: any) => r?.text || '').join('').trim();
+      if (!cid || !txt || seenIds.has(cid)) continue;
+      seenIds.add(cid);
+      const thumbs = legacy.authorThumbnail?.thumbnails || [];
+      items.push({
+        id: cid,
+        authorDisplayName: legacy.authorText?.simpleText || 'YouTube User',
+        authorProfileImageUrl: thumbs[thumbs.length - 1]?.url || thumbs[0]?.url || '',
+        authorChannelUrl: legacy.authorEndpoint?.browseEndpoint?.browseId
+          ? `https://www.youtube.com/channel/${legacy.authorEndpoint.browseEndpoint.browseId}`
+          : '',
+        textDisplay: txt,
+        likeCount: parseCompactMetricCount(legacy.voteCount?.simpleText),
+        publishedAt: new Date().toISOString(),
+        totalReplyCount: Number(legacy.replyCount || 0),
+        replies: [],
+      });
+      continue;
+    }
+
+    const vmKey = th?.commentViewModel?.commentViewModel?.commentKey;
+    const entity = vmKey ? entityMap.get(String(vmKey)) : null;
+    if (entity) {
+      const cid = String(entity.properties?.commentId || vmKey);
+      const txt = String(entity.properties?.content?.content || '').trim();
+      if (!cid || !txt || seenIds.has(cid)) continue;
+      seenIds.add(cid);
+      items.push({
+        id: cid,
+        authorDisplayName: entity.author?.displayName || 'YouTube User',
+        authorProfileImageUrl: entity.author?.avatarThumbnailUrl || '',
+        authorChannelUrl: entity.author?.channelPageEndpoint?.browseEndpoint?.browseId
+          ? `https://www.youtube.com/channel/${entity.author.channelPageEndpoint.browseEndpoint.browseId}`
+          : '',
+        textDisplay: txt,
+        likeCount: parseCompactMetricCount(entity.toolbar?.likeCountNotliked || entity.toolbar?.likeCountLiked),
+        publishedAt: new Date().toISOString(),
+        totalReplyCount: parseCompactMetricCount(entity.toolbar?.replyCount),
+        replies: [],
+      });
+    }
+  }
+
+  // Fallback directly from entityMap if commentThreadRenderer layout differed
+  if (items.length === 0 && entityMap.size > 0) {
+    for (const entity of entityMap.values()) {
+      const cid = String(entity.properties?.commentId || entity.key || '');
+      const txt = String(entity.properties?.content?.content || '').trim();
+      if (!cid || !txt || seenIds.has(cid)) continue;
+      seenIds.add(cid);
+      items.push({
+        id: cid,
+        authorDisplayName: entity.author?.displayName || 'YouTube User',
+        authorProfileImageUrl: entity.author?.avatarThumbnailUrl || '',
+        authorChannelUrl: '',
+        textDisplay: txt,
+        likeCount: parseCompactMetricCount(entity.toolbar?.likeCountNotliked || entity.toolbar?.likeCountLiked),
+        publishedAt: new Date().toISOString(),
+        totalReplyCount: parseCompactMetricCount(entity.toolbar?.replyCount),
+        replies: [],
+      });
+    }
+  }
+
+  let nextContToken = '';
+  const endpoints = Array.isArray(nextJson?.onResponseReceivedEndpoints) ? nextJson.onResponseReceivedEndpoints : [];
+  for (const ep of endpoints) {
+    const contItems =
+      ep?.reloadContinuationItemsCommand?.continuationItems ||
+      ep?.appendContinuationItemsCommand?.continuationItems;
+    if (!Array.isArray(contItems)) continue;
+    const lastCont = contItems.find((ci: any) => ci?.continuationItemRenderer?.continuationEndpoint?.continuationCommand?.token);
+    if (lastCont) {
+      nextContToken = String(lastCont.continuationItemRenderer.continuationEndpoint.continuationCommand.token);
+    }
+  }
+
+  const encodedNext =
+    nextContToken && items.length > 0
+      ? 'ytwc_' + Buffer.from(JSON.stringify({ apiKey, continuation: nextContToken, clientVersion })).toString('base64url')
+      : null;
+
+  return {
+    commentsDisabled: false,
+    items,
+    nextPageToken: encodedNext,
+  };
+}
+
+// YouTube Real Comments & Replies (Data API v3 + Innertube Fallback so comments always load)
 app.get('/api/youtube/comments', async (req: Request, res: Response) => {
   const videoId = (req.query.videoId as string) || '';
   const pageToken = (req.query.pageToken as string) || '';
@@ -2761,6 +3164,15 @@ app.get('/api/youtube/comments', async (req: Request, res: Response) => {
 
   if (!videoId) {
     return res.status(400).json({ error: 'Missing videoId parameter' });
+  }
+
+  if (pageToken.startsWith('ytwc_')) {
+    try {
+      const webRes = await fetchYouTubeWebComments(videoId, pageToken);
+      return res.json(webRes);
+    } catch {
+      return res.json({ commentsDisabled: false, items: [], nextPageToken: null });
+    }
   }
 
   try {
@@ -2805,32 +3217,40 @@ app.get('/api/youtube/comments', async (req: Request, res: Response) => {
       totalResults: data.pageInfo?.totalResults,
     });
   } catch (err: any) {
-    if (err.message === 'NO_API_KEY') {
-      return res.status(401).json({
-        error: 'NO_API_KEY',
-        message: 'YouTube API key is required to fetch real comments.',
-        commentsDisabled: false,
-        items: [],
-      });
-    }
-
-    // Check if comments are disabled on the video
     if (err.reason === 'commentsDisabled' || err.message?.toLowerCase().includes('comments are disabled')) {
       return res.json({
         commentsDisabled: true,
         message: 'Comments are disabled on this YouTube video.',
         items: [],
+        nextPageToken: null,
       });
     }
 
-    res.status(err.status || 500).json({
-      error: 'COMMENTS_FETCH_FAILED',
-      message: err.message,
-      commentsDisabled: false,
-      items: [],
-    });
+    // Automatic Innertube Watch-Page Comment Fallback whenever Data API key is missing or quota is exhausted
+    try {
+      const webComments = await fetchYouTubeWebComments(videoId, pageToken);
+      return res.json(webComments);
+    } catch {
+      return res.json({
+        commentsDisabled: false,
+        items: [],
+        nextPageToken: null,
+      });
+    }
   }
 });
+
+// Real Social Video Comments (TikTok / Instagram / Facebook via TikWM)
+app.get('/api/social/comments', ah(async (req: Request, res: Response) => {
+  const postId = String(req.query.postId || '').trim();
+  const videoUrl = String(req.query.videoUrl || '').trim();
+  const source = String(req.query.source || '').trim();
+  if (!postId && !videoUrl) {
+    return res.json({ commentsDisabled: false, items: [] });
+  }
+  const result = await fetchSocialVideoComments({ postId, videoUrl, source });
+  res.json(result);
+}));
 
 // ==========================================
 // YOUTUBE REAL CREATOR CHANNEL PROFILE & SCOPE-VERIFIED OAUTH ACTIONS
@@ -2900,21 +3320,23 @@ app.get('/api/youtube/channel/:channelId', async (req: Request, res: Response) =
 
       if (videoIds.length > 0) {
         const vidData = await fetchFromYouTubeApi('videos', {
-          part: 'snippet,contentDetails,statistics',
+          part: 'snippet,contentDetails,statistics,status',
           id: videoIds.join(','),
         });
-        const mapped = (vidData.items || []).map((v: any) => {
-          const item = mapYouTubeVideoDetailsToItem(v);
-          return {
-            ...item,
-            channel: {
-              ...item.channel,
-              avatar: avatar || item.channel.avatar,
-              subscriberCount: subLabel,
-            },
-            isShort: item.durationSeconds > 0 && item.durationSeconds <= 180,
-          };
-        });
+        const mapped = (vidData.items || [])
+          .filter((v: any) => isServerYouTubeRawPlayable(v, getUserCountryFromReq(req)))
+          .map((v: any) => {
+            const item = mapYouTubeVideoDetailsToItem(v);
+            return {
+              ...item,
+              channel: {
+                ...item.channel,
+                avatar: avatar || item.channel.avatar,
+                subscriberCount: subLabel,
+              },
+              isShort: item.durationSeconds > 0 && item.durationSeconds <= 180,
+            };
+          });
         videos = mapped;
         smallVideos = mapped.filter((m: any) => m.isShort);
       }
@@ -3173,174 +3595,306 @@ app.post('/api/youtube/videos/:videoId/comments', async (req: Request, res: Resp
 });
 
 // ==========================================
-// YOUTUBE LIVE STREAMS (Real Data API v3 + 4-min Quota Shield Cache)
+// YOUTUBE LIVE STREAMS (Real Data API v3 + Web Scraper Fallback + Endless Human-Creator Cursor)
 // ==========================================
-let ytLiveCreatorCache: { items: any[]; nextPageToken: string | null; cachedAt: number } = {
-  items: [],
-  nextPageToken: null,
-  cachedAt: 0,
+const LIVE_NEWS_BOT_PATTERN =
+  /\b(news|tv|television|telecast|bulletin|headlines?|breaking|live tv|24\/7|24x7|lo-fi|lofi|chill beats|study beats|relaxing music|sleep music|ambient|live cam|webcam|cctv|traffic cam|bird cam|aquarium|fireplace|rain sounds|white noise|radio|fm|nonstop|playlist|highlights|reruns?|rebroadcast|dashcam|weather cam|scanner|somoy|jamuna|ekattor|independent tv|channel 24|channel i|atn|desh tv|dbc|gtv|nagorik|maasranga|boishakhi|rtv|ntv|etv|bbc|cnn|al jazeera|reuters|fox news|sky news|msnbc|cnbc|ndtv|aaj tak|abp|zee news|republic|india today|news18|times now|wion|24 ghanta|kolkata tv|ananda|banglavision|mohona|mytv|bijoy|satv|asian tv|deepto|dhaka post|prothom alo|jugantor|kaler kantho|press conference|parliament|stock market|forex|crypto chart)\b|সংবাদ|খবর|নিউজ|টিভি|শিরোনাম|ব্রেকিং|লাইভ টিভি|সমাচার|समाचार|न्यूज़|लाइव टीवी|ताज़ा/i;
+
+const HUMAN_LIVE_TOPICS_BY_REGION: Record<string, string[]> = {
+  BD: ['bangla live adda vlog', 'dhaka live chat stream', 'bangla gaming live stream', 'sylhet chittagong live vlog', 'bangladeshi creator live q&a'],
+  IN: ['hindi live adda chat', 'kolkata bengali live stream', 'indian vlogger live q&a', 'mumbai delhi live hangout', 'indian gaming live chat'],
+  PK: ['urdu live chat vlog', 'karachi lahore live stream', 'pakistan cricket live reaction', 'pakistani creator live hangout'],
+  NP: ['nepali live chat vlog', 'kathmandu live stream', 'nepali creator live q&a', 'nepal travel live stream'],
+  GLOBAL: ['live chat vlog hangout', 'just chatting live stream', 'live q&a creator hangout', 'acoustic music live chat', 'street food live vlog', 'indie gaming live stream'],
 };
 
-app.get('/api/youtube/live', async (req: Request, res: Response) => {
-  const apiKey = getActiveYouTubeKey();
-  if (!apiKey) {
-    return res.json({
-      items: [],
-      nextPageToken: null,
-      requiresApiKey: true,
-      message: 'Connect a YouTube Data API v3 key to browse live broadcasts.',
-    });
-  }
+interface LivePaginationCursor {
+  tIdx: number;
+  rIdx: number;
+  apiToken: string;
+  useWeb?: boolean;
+}
 
-  const pageToken = (req.query.pageToken as string) || '';
-  const query = ((req.query.q as string) || '').trim();
-  const creatorOnly = req.query.creatorOnly === '1' || req.query.creatorOnly === 'true' || !query;
+function encodeLiveCursor(c: LivePaginationCursor): string {
+  return `mllv_${Buffer.from(JSON.stringify(c), 'utf-8').toString('base64url')}`;
+}
 
-  if (!query && !pageToken && creatorOnly && ytLiveCreatorCache.items.length > 0) {
-    if (Date.now() - ytLiveCreatorCache.cachedAt < 4 * 60 * 1000) {
-      return res.json({
-        items: ytLiveCreatorCache.items,
-        nextPageToken: ytLiveCreatorCache.nextPageToken,
-        requiresApiKey: false,
-      });
-    }
-  }
-
-  const creatorTopics = [
-    'live chat vlog -news -tv',
-    'bangla live adda -news -tv',
-    'hindi live chat -news -tv',
-    'just chatting live -news -tv',
-    'live q&a hangout -news -tv',
-    'gaming live stream -news -tv',
-  ];
-  const newsPattern =
-    /\b(news|tv|television|telecast|bulletin|headlines?|breaking|live tv|24\/7|24x7|lo-fi|lofi|chill beats|study beats|relaxing music|sleep music|ambient|live cam|webcam|cctv|traffic cam|bird cam|aquarium|fireplace|rain sounds|white noise|radio|fm|nonstop|playlist|highlights|reruns?|rebroadcast|dashcam|weather cam|scanner|somoy|jamuna|ekattor|independent tv|channel 24|channel i|atn|desh tv|dbc|gtv|nagorik|maasranga|boishakhi|rtv|ntv|etv|bbc|cnn|al jazeera|reuters|fox news|sky news|msnbc|cnbc|ndtv|aaj tak|abp|zee news|republic|india today|news18|times now|wion|24 ghanta|kolkata tv|ananda|banglavision|mohona|mytv|bijoy|satv|asian tv|deepto|dhaka post|prothom alo|jugantor|kaler kantho|press conference|parliament)\b|সংবাদ|খবর|নিউজ|টিভি|শিরোনাম|ব্রেকিং|লাইভ টিভি|সমাচার|समाचार|न्यूज़|लाइव टीवी|ताज़ा/i;
-
+function decodeLiveCursor(raw: string): LivePaginationCursor | null {
+  if (!raw || !raw.startsWith('mllv_')) return null;
   try {
-    const selectedIdx = Math.floor(Date.now() / 240000) % creatorTopics.length;
-    const selectedTopic = creatorTopics[selectedIdx];
-    const searchParams: Record<string, string> = {
-      part: 'snippet',
-      type: 'video',
-      eventType: 'live',
-      maxResults: '20',
-      order: creatorOnly ? 'date' : 'viewCount',
-      safeSearch: 'moderate',
-    };
-    if (pageToken) searchParams.pageToken = pageToken;
-    if (query) {
-      searchParams.q = query;
-    } else if (creatorOnly) {
-      searchParams.q = selectedTopic;
-    }
-
-    const searchData = await fetchFromYouTubeApi('search', searchParams);
-    const candidateList: any[] = Array.isArray(searchData.items) ? searchData.items : [];
-
-    const videoIds = Array.from(
-      new Set(
-        candidateList
-          .map((item: any) => item?.id?.videoId)
-          .filter(Boolean)
-      )
-    )
-      .slice(0, 25)
-      .join(',');
-
-    if (!videoIds) {
-      return res.json({ items: [], nextPageToken: null, requiresApiKey: false });
-    }
-
-    const detailsData = await fetchFromYouTubeApi('videos', {
-      part: 'snippet,liveStreamingDetails,statistics,contentDetails',
-      id: videoIds,
-    });
-
-    // Strictly verify broadcast is genuinely active human creator with live chat (exclude TV/news/music/24x7 loops)
-    const activeStreams = (detailsData.items || []).filter((item: any) => {
-      const broadcastState = item.snippet?.liveBroadcastContent;
-      const hasEnded = Boolean(item.liveStreamingDetails?.actualEndTime);
-      if (broadcastState !== 'live' || hasEnded) return false;
-      if (!item.liveStreamingDetails?.activeLiveChatId) return false;
-      if (creatorOnly && !query) {
-        const catId = String(item.snippet?.categoryId || '');
-        if (catId === '25' || catId === '10') return false;
-        const startIso = item.liveStreamingDetails?.actualStartTime || item.snippet?.publishedAt;
-        if (startIso) {
-          const ageHours = (Date.now() - new Date(startIso).getTime()) / (1000 * 60 * 60);
-          if (ageHours > 36) return false;
-        }
-        const concurrent = Number(item.liveStreamingDetails?.concurrentViewers || 0);
-        if (item.liveStreamingDetails?.concurrentViewers !== undefined && concurrent < 1) return false;
-        const text = `${item.snippet?.channelTitle || ''} ${item.snippet?.title || ''} ${(item.snippet?.description || '').slice(0, 200)}`;
-        if (newsPattern.test(text)) return false;
-      }
-      return true;
-    });
-
-    const rawItems = activeStreams.map((item: any) => {
-      const channelId = item.snippet?.channelId || '';
-      const concurrent = Number(item.liveStreamingDetails?.concurrentViewers || 0);
+    const parsed = JSON.parse(Buffer.from(raw.slice(5), 'base64url').toString('utf-8'));
+    if (typeof parsed === 'object' && parsed) {
       return {
-        id: `live_${item.id}`,
+        tIdx: Math.max(0, Number(parsed.tIdx || 0)),
+        rIdx: Math.max(0, Number(parsed.rIdx || 0)),
+        apiToken: typeof parsed.apiToken === 'string' ? parsed.apiToken : '',
+        useWeb: Boolean(parsed.useWeb),
+      };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+async function searchYouTubeWebLive(query: string): Promise<any[]> {
+  try {
+    const searchUrl = `https://www.youtube.com/results?search_query=${encodeURIComponent(query)}&sp=EgJAAQ%253D%253D&hl=en`;
+    const resp = await fetch(searchUrl, {
+      headers: YT_WEB_HEADERS,
+      signal: AbortSignal.timeout(7000),
+    });
+    if (!resp.ok) return [];
+    const html = await resp.text();
+    const initialData = extractBalancedJsonFromHtml(html, /var ytInitialData\s*=\s*\{/);
+    if (!initialData) return [];
+
+    const renderers = findNestedObjects(initialData, 'videoRenderer');
+    const items: any[] = [];
+    const seen = new Set<string>();
+    for (const vr of renderers) {
+      const vid = String(vr?.videoId || '').trim();
+      if (!vid || seen.has(vid)) continue;
+      const title =
+        vr?.title?.runs?.map((r: any) => r?.text || '').join('') ||
+        vr?.title?.simpleText ||
+        '';
+      const channelTitle =
+        vr?.ownerText?.runs?.[0]?.text ||
+        vr?.longBylineText?.runs?.[0]?.text ||
+        '';
+      if (!title || !channelTitle) continue;
+
+      const badges = JSON.stringify(vr?.badges || []) + JSON.stringify(vr?.thumbnailOverlays || []);
+      const viewText =
+        vr?.viewCountText?.runs?.map((r: any) => r?.text || '').join('') ||
+        vr?.viewCountText?.simpleText ||
+        '';
+      const isLiveNow = /LIVE|watching/i.test(badges) || /watching/i.test(viewText);
+      if (!isLiveNow) continue;
+      if (LIVE_NEWS_BOT_PATTERN.test(`${channelTitle} ${title}`)) continue;
+
+      const channelBrowse =
+        vr?.ownerText?.runs?.[0]?.navigationEndpoint?.browseEndpoint ||
+        vr?.longBylineText?.runs?.[0]?.navigationEndpoint?.browseEndpoint;
+      const channelId = String(channelBrowse?.browseId || '');
+      const canonical = String(channelBrowse?.canonicalBaseUrl || '');
+      const avatar =
+        vr?.channelThumbnailSupportedRenderers?.channelThumbnailWithLinkRenderer?.thumbnail?.thumbnails?.[0]?.url ||
+        '';
+      const concurrent = parseCompactMetricCount(viewText) || 1;
+      const thumb =
+        vr?.thumbnail?.thumbnails?.[vr.thumbnail.thumbnails.length - 1]?.url ||
+        `https://i.ytimg.com/vi/${vid}/hqdefault.jpg`;
+
+      seen.add(vid);
+      items.push({
+        id: `live_${vid}`,
         source: 'youtube',
-        youtubeId: item.id,
+        youtubeId: vid,
         isLive: true,
-        liveViewers: concurrent > 0 ? concurrent : 1,
-        thumbnailUrl:
-          item.snippet?.thumbnails?.maxres?.url ||
-          item.snippet?.thumbnails?.high?.url ||
-          item.snippet?.thumbnails?.medium?.url ||
-          `https://i.ytimg.com/vi/${item.id}/hqdefault.jpg`,
-        title: item.snippet?.title || 'Unavailable',
-        description: item.snippet?.description || '',
+        liveViewers: concurrent,
+        thumbnailUrl: thumb,
+        title,
+        description: '',
         duration: 'LIVE',
         channel: {
           id: channelId,
-          title: item.snippet?.channelTitle || 'Unavailable',
-          avatar: '',
-          url: channelId ? `https://www.youtube.com/channel/${channelId}` : undefined,
-          isVerified: Boolean(item.snippet?.channelTitle),
+          title: channelTitle,
+          avatar: avatar.startsWith('//') ? `https:${avatar}` : avatar,
+          url: canonical
+            ? `https://www.youtube.com${canonical}`
+            : channelId
+              ? `https://www.youtube.com/channel/${channelId}`
+              : undefined,
+          isVerified: /VERIFIED/i.test(JSON.stringify(vr?.ownerBadges || [])),
         },
         stats: {
-          views: Number(item.liveStreamingDetails?.concurrentViewers || item.statistics?.viewCount || 0),
-          likes: Number(item.statistics?.likeCount || 0),
-          comments: Number(item.statistics?.commentCount || 0),
+          views: concurrent,
+          likes: 0,
+          comments: 0,
         },
-        publishedAt: item.liveStreamingDetails?.actualStartTime || item.snippet?.publishedAt || 'Live Now',
-      };
-    });
-
-    const items = await enrichVideoItemsWithChannelMeta(rawItems);
-    if (!query && !pageToken && creatorOnly && items.length > 0) {
-      ytLiveCreatorCache = {
-        items,
-        nextPageToken: searchData.nextPageToken || null,
-        cachedAt: Date.now(),
-      };
-    }
-    res.json({
-      items,
-      nextPageToken: searchData.nextPageToken || null,
-      requiresApiKey: false,
-    });
-  } catch (err: any) {
-    if (!query && !pageToken && creatorOnly && ytLiveCreatorCache.items.length > 0) {
-      return res.json({
-        items: ytLiveCreatorCache.items,
-        nextPageToken: ytLiveCreatorCache.nextPageToken,
-        requiresApiKey: false,
+        publishedAt: 'Live Now',
       });
+      if (items.length >= 16) break;
     }
-    res.json({
-      items: [],
-      nextPageToken: null,
+    return items;
+  } catch {
+    return [];
+  }
+}
+
+const ytLiveTopicCache = new Map<string, { items: any[]; cachedAt: number }>();
+
+app.get('/api/youtube/live', async (req: Request, res: Response) => {
+  const apiKey = getActiveYouTubeKey();
+  const userCountry = getUserCountryFromReq(req);
+  const rawPageToken = String(req.query.pageToken || '').trim();
+  const query = ((req.query.q as string) || '').trim();
+  const creatorOnly = req.query.creatorOnly === '1' || req.query.creatorOnly === 'true' || !query;
+
+  const regionOrder = Array.from(new Set([userCountry, 'BD', 'IN', 'PK', 'NP', 'GLOBAL']));
+  const topicBank: string[] = [];
+  const maxTopicsPerReg = 5;
+  for (let i = 0; i < maxTopicsPerReg; i++) {
+    for (const reg of regionOrder) {
+      const list = HUMAN_LIVE_TOPICS_BY_REGION[reg] || HUMAN_LIVE_TOPICS_BY_REGION.GLOBAL;
+      if (list[i] && !topicBank.includes(list[i])) topicBank.push(list[i]);
+    }
+  }
+
+  const parsedCursor = decodeLiveCursor(rawPageToken);
+  const baseIdx = rawPageToken ? (parsedCursor?.tIdx ?? 0) : Math.floor(Date.now() / 180000) % topicBank.length;
+  const currentTopic = query || topicBank[baseIdx % topicBank.length] || 'live chat vlog hangout';
+  const nextCursorObj: LivePaginationCursor = {
+    tIdx: (baseIdx + 1) % topicBank.length,
+    rIdx: ((parsedCursor?.rIdx ?? 0) + 1) % regionOrder.length,
+    apiToken: '',
+  };
+
+  const cacheKey = `${userCountry}:${query || currentTopic}`;
+  const cached = ytLiveTopicCache.get(cacheKey);
+  if (!rawPageToken && cached && Date.now() - cached.cachedAt < 3 * 60 * 1000 && cached.items.length > 0) {
+    return res.json({
+      items: cached.items,
+      nextPageToken: encodeLiveCursor(nextCursorObj),
       requiresApiKey: false,
-      error: err.reason || 'YOUTUBE_LIVE_ERROR',
-      message: err.message || 'Unable to load live broadcasts from YouTube Data API v3.',
     });
   }
+
+  let items: any[] = [];
+  let apiNextToken = '';
+
+  if (apiKey && !parsedCursor?.useWeb) {
+    try {
+      const searchParams: Record<string, string> = {
+        part: 'snippet',
+        type: 'video',
+        eventType: 'live',
+        maxResults: '20',
+        order: creatorOnly ? 'date' : 'viewCount',
+        safeSearch: 'moderate',
+        q: query ? query : `${currentTopic} -news -tv`,
+      };
+      if (parsedCursor?.apiToken) {
+        searchParams.pageToken = parsedCursor.apiToken;
+      } else if (rawPageToken && !parsedCursor) {
+        searchParams.pageToken = rawPageToken;
+      }
+
+      const searchData = await fetchFromYouTubeApi('search', searchParams);
+      apiNextToken = String(searchData.nextPageToken || '');
+      const candidateList: any[] = Array.isArray(searchData.items) ? searchData.items : [];
+      const videoIds = Array.from(
+        new Set(candidateList.map((item: any) => item?.id?.videoId).filter(Boolean))
+      )
+        .slice(0, 25)
+        .join(',');
+
+      if (videoIds) {
+        const detailsData = await fetchFromYouTubeApi('videos', {
+          part: 'snippet,liveStreamingDetails,statistics,contentDetails,status',
+          id: videoIds,
+        });
+        const activeStreams = (detailsData.items || []).filter((item: any) => {
+          if (!isServerYouTubeRawPlayable(item, userCountry)) return false;
+          const broadcastState = item.snippet?.liveBroadcastContent;
+          const hasEnded = Boolean(item.liveStreamingDetails?.actualEndTime);
+          if (broadcastState !== 'live' || hasEnded) return false;
+          if (!item.liveStreamingDetails?.activeLiveChatId) return false;
+          if (creatorOnly && !query) {
+            const catId = String(item.snippet?.categoryId || '');
+            if (catId === '25' || catId === '10') return false;
+            const startIso = item.liveStreamingDetails?.actualStartTime || item.snippet?.publishedAt;
+            if (startIso) {
+              const ageHours = (Date.now() - new Date(startIso).getTime()) / (1000 * 60 * 60);
+              if (ageHours > 36) return false;
+            }
+            const concurrent = Number(item.liveStreamingDetails?.concurrentViewers || 0);
+            if (item.liveStreamingDetails?.concurrentViewers !== undefined && concurrent < 1) return false;
+            const text = `${item.snippet?.channelTitle || ''} ${item.snippet?.title || ''} ${(item.snippet?.description || '').slice(0, 200)}`;
+            if (LIVE_NEWS_BOT_PATTERN.test(text)) return false;
+          }
+          return true;
+        });
+
+        const rawItems = activeStreams.map((item: any) => {
+          const channelId = item.snippet?.channelId || '';
+          const concurrent = Number(item.liveStreamingDetails?.concurrentViewers || 0);
+          return {
+            id: `live_${item.id}`,
+            source: 'youtube',
+            youtubeId: item.id,
+            isLive: true,
+            liveViewers: concurrent > 0 ? concurrent : 1,
+            thumbnailUrl:
+              item.snippet?.thumbnails?.maxres?.url ||
+              item.snippet?.thumbnails?.high?.url ||
+              item.snippet?.thumbnails?.medium?.url ||
+              `https://i.ytimg.com/vi/${item.id}/hqdefault.jpg`,
+            title: item.snippet?.title || 'Live Broadcast',
+            description: item.snippet?.description || '',
+            duration: 'LIVE',
+            channel: {
+              id: channelId,
+              title: item.snippet?.channelTitle || 'Creator',
+              avatar: '',
+              url: channelId ? `https://www.youtube.com/channel/${channelId}` : undefined,
+              isVerified: Boolean(item.snippet?.channelTitle),
+            },
+            stats: {
+              views: Number(item.liveStreamingDetails?.concurrentViewers || item.statistics?.viewCount || 0),
+              likes: Number(item.statistics?.likeCount || 0),
+              comments: Number(item.statistics?.commentCount || 0),
+            },
+            publishedAt: item.liveStreamingDetails?.actualStartTime || item.snippet?.publishedAt || 'Live Now',
+          };
+        });
+        items = await enrichVideoItemsWithChannelMeta(rawItems);
+      }
+    } catch {
+      // Fall through cleanly to YouTube web scraper
+    }
+  }
+
+  // Always fill/fallback via live web search scraper so Live view never hits quota walls or empty dead-ends
+  if (items.length < 4) {
+    const primaryWeb = await searchYouTubeWebLive(query || currentTopic);
+    const seenIds = new Set(items.map((it) => it.youtubeId));
+    for (const w of primaryWeb) {
+      if (!seenIds.has(w.youtubeId)) {
+        seenIds.add(w.youtubeId);
+        items.push(w);
+      }
+    }
+    if (items.length < 4 && !query) {
+      const backupTopic = topicBank[(baseIdx + 1) % topicBank.length];
+      const secondaryWeb = await searchYouTubeWebLive(backupTopic);
+      for (const w of secondaryWeb) {
+        if (!seenIds.has(w.youtubeId)) {
+          seenIds.add(w.youtubeId);
+          items.push(w);
+        }
+      }
+    }
+  }
+
+  if (items.length > 0 && !rawPageToken) {
+    ytLiveTopicCache.set(cacheKey, { items, cachedAt: Date.now() });
+  }
+
+  const nextPageToken = encodeLiveCursor({
+    tIdx: apiNextToken ? baseIdx : (baseIdx + 1) % topicBank.length,
+    rIdx: nextCursorObj.rIdx,
+    apiToken: apiNextToken,
+    useWeb: !apiKey || items.length < 4,
+  });
+
+  return res.json({
+    items,
+    nextPageToken,
+    requiresApiKey: false,
+  });
 });
 
 // ==========================================
@@ -4935,6 +5489,7 @@ app.post('/api/auth/register', registerRateLimiter, ah(async (req: Request, res:
     dateOfBirth,
     gender,
     address,
+    country,
     bio,
     website,
     avatar,
@@ -5038,6 +5593,7 @@ app.post('/api/auth/register', registerRateLimiter, ah(async (req: Request, res:
     dateOfBirth: dateOfBirth || undefined,
     gender: gender || undefined,
     address: address || undefined,
+    country: normalizeUserCountry(country || req.headers['x-user-country']),
     joinedDate: 'November 2026',
     isVerified: false,
     role: 'user',
@@ -5308,6 +5864,7 @@ app.post('/api/auth/google', sensitiveAuthRateLimiter, ah(async (req: Request, r
         avatar: String(gInfo.picture || `https://api.dicebear.com/7.x/identicon/svg?seed=${uniqueUsername}`),
         coverImage: 'https://images.unsplash.com/photo-1618005182384-a83a8bd57fbe?w=1600&auto=format&fit=crop&q=80',
         bio: 'Verified Google & YouTube creator on MOTHERLAND.',
+        country: normalizeUserCountry(req.body?.country || req.headers['x-user-country']),
         joinedDate: 'November 2026',
         isVerified: false,
         role: 'user',
@@ -5485,6 +6042,7 @@ app.post('/api/auth/firebase', sensitiveAuthRateLimiter, ah(async (req: Request,
         avatar: String(fbUser.photoUrl || `https://api.dicebear.com/7.x/identicon/svg?seed=${uniqueUsername}`),
         coverImage: 'https://images.unsplash.com/photo-1618005182384-a83a8bd57fbe?w=1600&auto=format&fit=crop&q=80',
         bio: 'Verified Google member on MOTHERLAND.',
+        country: normalizeUserCountry(req.body?.country || req.headers['x-user-country']),
         joinedDate: 'November 2026',
         isVerified: false,
         role: 'user',
@@ -5768,6 +6326,7 @@ app.put('/api/users/profile', ah(async (req: Request, res: Response) => {
     displayName,
     bio,
     location,
+    country,
     website,
     work,
     education,
@@ -5785,6 +6344,7 @@ app.put('/api/users/profile', ah(async (req: Request, res: Response) => {
   if (displayName) updates.displayName = displayName.trim();
   if (bio !== undefined) updates.bio = bio;
   if (location !== undefined) updates.location = location;
+  if (country !== undefined) updates.country = normalizeUserCountry(country);
   if (website !== undefined) updates.website = website;
   if (work !== undefined) updates.work = work;
   if (education !== undefined) updates.education = education;
@@ -9380,10 +9940,13 @@ async function getUnifiedFeedYouTubePosts(
     refreshGen?: number;
     refreshMode?: string;
     profile?: any;
+    userCountry?: string;
   }
 ): Promise<{ posts: Post[]; nextYtCursor: string | null; quotaExceeded: boolean; errorMessage?: string }> {
   const feedMode = options?.feedMode || 'all';
   const refreshGen = Math.max(0, Number(options?.refreshGen || 0));
+  const userCountry = normalizeUserCountry(options?.userCountry || 'BD');
+  const hubRegions = Array.from(new Set([userCountry, ...PRIMARY_SOUTH_ASIA_REGIONS]));
   const viewerKey = getViewerShownKey(userId, seed);
   const serverShownSet = getServerRecentShownSet(viewerKey);
   const combinedExclude = new Set<string>([...excludeIds, ...serverShownSet]);
@@ -9402,7 +9965,7 @@ async function getUnifiedFeedYouTubePosts(
   const queryList = plan.queries;
 
   const startChartIdx = Math.abs(hashSeedNumber(`${seed}_${refreshGen}_chart`)) % YOUTUBE_CHART_CATEGORY_IDS.length;
-  const startRegionIdx = Math.abs(hashSeedNumber(`${seed}_${refreshGen}_reg`)) % 3;
+  const startRegionIdx = Math.abs(hashSeedNumber(`${seed}_${refreshGen}_reg`)) % hubRegions.length;
   const startQueryIdx = refreshGen > 0 && queryList.length > 0
     ? (refreshGen * 2) % queryList.length
     : 0;
@@ -9430,8 +9993,11 @@ async function getUnifiedFeedYouTubePosts(
   const targetPoolSize = Math.max(pageSize * 2, 16);
 
   const pushRawItems = (rawItems: any[]) => {
-    storeDiscoveryRawItems(rawItems);
-    for (const rawItem of rawItems || []) {
+    const validRawItems = (rawItems || []).filter((rawItem: any) =>
+      isServerYouTubeRawPlayable(rawItem, userCountry)
+    );
+    storeDiscoveryRawItems(validRawItems);
+    for (const rawItem of validRawItems) {
       const vid = String(rawItem?.id || '').trim();
       if (!vid) continue;
       if (suppressedIds.has(vid) || suppressedIds.has(`yt_feed_${vid}`)) continue;
@@ -9478,21 +10044,22 @@ async function getUnifiedFeedYouTubePosts(
     const prevCount = collectedPosts.length;
     const step = (cursor.stepsDone || 0);
 
-    // 1. Multi-region + multi-category `videos.list?chart=mostPopular` (blends BD/IN/PK + US/GB across distinct categories!)
+    // 1. Multi-region + multi-category `videos.list?chart=mostPopular` (blends userCountry + BD/IN/PK/NP + US/GB across distinct categories!)
     if (cursor.mode === 'api_chart') {
       const cIdx = Math.max(0, Number(cursor.chartIdx || 0)) % YOUTUBE_CHART_CATEGORY_IDS.length;
       const rIdx = Math.max(0, Number(cursor.rIdx || 0)) % POPULAR_REGION_CODES.length;
       const globalPick = rIdx % 2 === 0 ? 'US' : 'GB';
       const batchPairs = [
-        { reg: PRIMARY_SOUTH_ASIA_REGIONS[rIdx % 3], cat: YOUTUBE_CHART_CATEGORY_IDS[cIdx] },
-        { reg: PRIMARY_SOUTH_ASIA_REGIONS[(rIdx + 1) % 3], cat: YOUTUBE_CHART_CATEGORY_IDS[(cIdx + 3) % YOUTUBE_CHART_CATEGORY_IDS.length] },
-        { reg: rIdx % 3 === 2 ? globalPick : PRIMARY_SOUTH_ASIA_REGIONS[(rIdx + 2) % 3], cat: YOUTUBE_CHART_CATEGORY_IDS[(cIdx + 6) % YOUTUBE_CHART_CATEGORY_IDS.length] },
+        { reg: hubRegions[rIdx % hubRegions.length], cat: YOUTUBE_CHART_CATEGORY_IDS[cIdx] },
+        { reg: hubRegions[(rIdx + 1) % hubRegions.length], cat: YOUTUBE_CHART_CATEGORY_IDS[(cIdx + 3) % YOUTUBE_CHART_CATEGORY_IDS.length] },
+        { reg: hubRegions[(rIdx + 2) % hubRegions.length], cat: YOUTUBE_CHART_CATEGORY_IDS[(cIdx + 6) % YOUTUBE_CHART_CATEGORY_IDS.length] },
+        { reg: rIdx % 4 === 3 ? globalPick : hubRegions[(rIdx + 3) % hubRegions.length], cat: YOUTUBE_CHART_CATEGORY_IDS[(cIdx + 9) % YOUTUBE_CHART_CATEGORY_IDS.length] },
       ];
       try {
         const settled = await Promise.allSettled(
           batchPairs.map((pair, idx) =>
             fetchFromYouTubeApi('videos', {
-              part: 'snippet,contentDetails,statistics',
+              part: 'snippet,contentDetails,statistics,status',
               chart: 'mostPopular',
               videoCategoryId: pair.cat,
               maxResults: '10',
@@ -9605,7 +10172,7 @@ async function getUnifiedFeedYouTubePosts(
 
           if (videoIds.length > 0) {
             const statsData = await fetchFromYouTubeApi('videos', {
-              part: 'snippet,contentDetails,statistics',
+              part: 'snippet,contentDetails,statistics,status',
               id: videoIds.join(','),
             });
             pushRawItems(statsData.items || []);
@@ -9652,13 +10219,13 @@ async function getUnifiedFeedYouTubePosts(
       }
     } else if (cursor.mode === 'api_popular') {
       const rIdx = Math.max(0, Number(cursor.rIdx) || 0) % POPULAR_REGION_CODES.length;
-      const regionCode = POPULAR_REGION_CODES[rIdx] || 'BD';
-      const batchRegions = Array.from(new Set(['BD', 'IN', 'PK', regionCode])).slice(0, 3);
+      const regionCode = POPULAR_REGION_CODES[rIdx] || userCountry;
+      const batchRegions = Array.from(new Set([userCountry, 'BD', 'IN', 'PK', 'NP', regionCode])).slice(0, 4);
       try {
         const popSettled = await Promise.allSettled(
           batchRegions.map((reg, idx) =>
             fetchFromYouTubeApi('videos', {
-              part: 'snippet,contentDetails,statistics',
+              part: 'snippet,contentDetails,statistics,status',
               chart: 'mostPopular',
               maxResults: '10',
               regionCode: reg,
@@ -9720,7 +10287,7 @@ async function getUnifiedFeedYouTubePosts(
       if (ids.length > 0) {
         try {
           const statsData = await fetchFromYouTubeApi('videos', {
-            part: 'snippet,contentDetails,statistics',
+            part: 'snippet,contentDetails,statistics,status',
             id: ids.join(','),
           });
           pushRawItems(statsData.items || []);
@@ -9808,29 +10375,24 @@ app.get('/api/social/mixed', ah(async (req: Request, res: Response) => {
   const suppressedIds = await getSuppressedSetFromReq(req);
   const excludeIds = getExcludeSetFromReq(req);
   const seed = getSeedFromReq(req);
+  const userCountry = getUserCountryFromReq(req);
   const profile = currentUserId ? await db.getRecommendationProfile(currentUserId) : null;
   const hiddenCreators = new Set<string>(profile?.hiddenCreators || []);
   const notInterestedIds = new Set<string>(profile?.notInterestedIds || []);
 
   if (page >= 2) {
-    // Expand global discovery pool when user scrolls past page 1 so deep scroll never runs dry
-    if (page >= 3) {
-      await Promise.race([
-        expandMixedSocialDiscoveryPool().catch(() => undefined),
-        new Promise<void>((resolve) => setTimeout(resolve, 2500)),
-      ]);
-    } else {
-      void expandMixedSocialDiscoveryPool().catch(() => undefined);
-    }
+    // Expand global discovery pool asynchronously in background so deep scroll never stalls foreground render
+    void expandMixedSocialDiscoveryPool().catch(() => undefined);
   }
 
   const [{ posts: rawSocialPosts, creators: socialCreators }, allUsers] = await Promise.all([
-    fetchMixedSocialDiscoveryFeed(),
+    fetchMixedSocialDiscoveryFeed(userCountry),
     db.getAllUsers().catch(() => []),
   ]);
 
   const filterSocial = (list: Post[], useExclude: boolean) =>
     list.filter((p) => {
+      if (!isServerMediaPostPlayable(p)) return false;
       const ext = p.externalId || '';
       if (suppressedIds.has(p.id) || (ext && suppressedIds.has(ext))) return false;
       if (useExclude && (excludeIds.has(p.id) || (ext && excludeIds.has(ext)))) return false;
@@ -9918,11 +10480,15 @@ app.get('/api/social/mixed', ah(async (req: Request, res: Response) => {
       followersCount: 0,
     });
   }
-  const socialOnly = socialCreators.filter((c) => !seenCreators.has(c.id));
+  const socialOnly = rotateList(
+    socialCreators.filter((c) => !seenCreators.has(c.id)),
+    seedHash + page * 3
+  );
+  const rotatedMlCreators = rotateList(mlCreators, seedHash + page);
   let mi = 0;
   let sci = 0;
-  while (creators.length < 36 && (mi < mlCreators.length || sci < socialOnly.length)) {
-    if (mi < mlCreators.length) creators.push(mlCreators[mi++]);
+  while (creators.length < 36 && (mi < rotatedMlCreators.length || sci < socialOnly.length)) {
+    if (mi < rotatedMlCreators.length) creators.push(rotatedMlCreators[mi++]);
     for (let k = 0; k < 3 && sci < socialOnly.length && creators.length < 36; k++) {
       creators.push(socialOnly[sci++]);
     }
@@ -9989,7 +10555,7 @@ app.get('/api/posts', ah(async (req: Request, res: Response) => {
     const visibleSaved: Post[] = [];
     const seenSavedIds = new Set<string>();
     for (const p of rawPosts) {
-      if (savedSet.has(p.id) && (await db.canViewerSeePost(currentUserId, p))) {
+      if (savedSet.has(p.id) && isServerMediaPostPlayable(p) && (await db.canViewerSeePost(currentUserId, p))) {
         visibleSaved.push(p);
         seenSavedIds.add(p.id);
       }
@@ -9997,7 +10563,7 @@ app.get('/api/posts', ah(async (req: Request, res: Response) => {
     for (const sid of savedIds) {
       if (seenSavedIds.has(sid)) continue;
       const socialPost = findSocialPostById(sid);
-      if (socialPost) {
+      if (socialPost && isServerMediaPostPlayable(socialPost)) {
         visibleSaved.push(socialPost);
         seenSavedIds.add(sid);
       }
@@ -10011,6 +10577,7 @@ app.get('/api/posts', ah(async (req: Request, res: Response) => {
     for (const p of rawPosts) {
       if (
         p.source === 'motherland' &&
+        isServerMediaPostPlayable(p) &&
         !hiddenCreators.has(p.author.id) &&
         !notInterestedIds.has(p.id) &&
         (await db.canViewerSeePost(currentUserId, p))
@@ -10036,6 +10603,7 @@ app.get('/api/posts', ah(async (req: Request, res: Response) => {
   if (feedType === 'for_you') {
     const scoredAll = (await db.getScoredForYouPosts(currentUserId)).filter(
       (p) =>
+        isServerMediaPostPlayable(p) &&
         !hiddenCreators.has(p.author.id) &&
         !notInterestedIds.has(p.id) &&
         !(p.mediaType === 'video' && (suppressedIds.has(p.id) || (p.externalId && suppressedIds.has(p.externalId))))
@@ -10052,7 +10620,7 @@ app.get('/api/posts', ah(async (req: Request, res: Response) => {
       excludeIds,
       rawYtCursor,
       currentUserId,
-      { feedMode: 'for_you', refreshGen, refreshMode, profile }
+      { feedMode: 'for_you', refreshGen, refreshMode, profile, userCountry: getUserCountryFromReq(req) }
     );
 
     const hydratedYt = await db.hydratePostsForUserBatch(ytRes.posts, currentUserId);
@@ -10086,6 +10654,7 @@ app.get('/api/posts', ah(async (req: Request, res: Response) => {
     for (const p of rawPosts) {
       if (
         p.source === 'motherland' &&
+        isServerMediaPostPlayable(p) &&
         !hiddenCreators.has(p.author.id) &&
         !notInterestedIds.has(p.id) &&
         !(p.mediaType === 'video' && (suppressedIds.has(p.id) || (p.externalId && suppressedIds.has(p.externalId)))) &&
@@ -10112,7 +10681,7 @@ app.get('/api/posts', ah(async (req: Request, res: Response) => {
       excludeIds,
       rawYtCursor,
       currentUserId,
-      { feedMode: 'all', refreshGen, refreshMode, profile }
+      { feedMode: 'all', refreshGen, refreshMode, profile, userCountry: getUserCountryFromReq(req) }
     );
 
     const hydratedYt = await db.hydratePostsForUserBatch(ytRes.posts, currentUserId);
@@ -10655,13 +11224,15 @@ app.delete('/api/posts/:id', ah(async (req: Request, res: Response) => {
 // Stories System (Real MOTHERLAND User Stories when posted + Active Instagram, TikTok, Facebook Stories)
 app.get('/api/stories', ah(async (req: Request, res: Response) => {
   const currentUserId = (req as any).userId as string | undefined;
+  const userCountry = getUserCountryFromReq(req);
   const [rawStories, socialDiscovery] = await Promise.all([
     db.getActiveStories(),
-    fetchMixedSocialDiscoveryFeed().catch(() => ({ posts: [] as Post[], creators: [] })),
+    fetchMixedSocialDiscoveryFeed(userCountry).catch(() => ({ posts: [] as Post[], creators: [] })),
   ]);
 
   const activeStories: Story[] = [];
   for (const s of rawStories) {
+    if (!isServerMediaPostPlayable(s)) continue;
     if (currentUserId && (await db.isBlocked(currentUserId, s.userId))) continue;
     if (currentUserId !== s.userId) {
       const authorAcc = await db.findUserById(s.userId);
@@ -10683,20 +11254,31 @@ app.get('/api/stories', ah(async (req: Request, res: Response) => {
     const seenAuthors = new Set<string>();
     const nowMs = Date.now();
     for (const p of socialPosts) {
-      if (p.source !== src || !p.mediaUrl) continue;
+      if (p.source !== src || !p.mediaUrl || !isServerMediaPostPlayable(p)) continue;
       const authorKey = String(p.author?.username || p.author?.id || p.id).toLowerCase();
       if (seenAuthors.has(authorKey)) continue;
       seenAuthors.add(authorKey);
+      const handle = String(p.author?.username || '').replace(/^@+/, '');
+      const profileUrl =
+        src === 'tiktok' && handle
+          ? `https://www.tiktok.com/@${handle}`
+          : src === 'instagram' && handle
+            ? `https://www.instagram.com/${handle}/`
+            : src === 'facebook' && handle
+              ? `https://www.facebook.com/${handle}`
+              : undefined;
       out.push({
         id: `story_ext_${p.id}`,
         userId: p.author?.id || `${src}_${p.id}`,
         userDisplayName: p.author?.displayName || p.author?.username || 'Creator',
-        userUsername: p.author?.username || 'creator',
+        userUsername: handle || p.author?.username || 'creator',
         userAvatar: p.author?.avatar || p.thumbnailUrl || '',
         isUserVerified: Boolean(p.author?.isVerified),
         source: src,
         mediaUrl: p.mediaUrl,
         thumbnailUrl: p.thumbnailUrl || '',
+        originalUrl: p.originalUrl,
+        profileUrl,
         mediaType: 'video',
         caption: p.content || '',
         createdAt: p.createdAt || new Date(nowMs).toISOString(),
@@ -10804,6 +11386,7 @@ app.get('/api/videos/shorts', ah(async (req: Request, res: Response) => {
       (s) =>
         s.id !== 'short_01' &&
         s.id !== 'short_02' &&
+        isServerMediaPostPlayable(s) &&
         (s.durationSeconds === undefined || (s.durationSeconds > 0 && s.durationSeconds <= 180))
     );
   const suppressed = includeWatched ? new Set<string>() : await getSuppressedSetFromReq(req);
@@ -10940,14 +11523,16 @@ app.get('/api/videos/shorts', ah(async (req: Request, res: Response) => {
 
         if (ytIds.length > 0) {
           const statsData = await fetchFromYouTubeApi('videos', {
-            part: 'snippet,contentDetails,statistics',
+            part: 'snippet,contentDetails,statistics,status',
             id: ytIds.slice(0, 25).join(','),
           });
+          const userCountry = getUserCountryFromReq(req);
           const channelMetaMap = await fetchChannelMetaMap(
             (statsData.items || []).map((item: any) => item.snippet?.channelId || '').filter(Boolean)
           );
           for (const item of statsData.items || []) {
             if (seenYtIds.has(item.id) || suppressed.has(item.id)) continue;
+            if (!isServerYouTubeRawPlayable(item, userCountry)) continue;
             const dur = parseIsoDurationToSeconds(item.contentDetails?.duration);
             if (!Number.isFinite(dur) || dur <= 0 || dur > 180) continue;
             const mappedShort = mapRawShort(item, dur, channelMetaMap);
@@ -10980,13 +11565,14 @@ app.get('/api/videos/shorts', ah(async (req: Request, res: Response) => {
       }
     } else if (cursor.mode === 'api_popular') {
       const rIdx = Math.max(0, Number(cursor.rIdx) || 0) % POPULAR_REGION_CODES.length;
-      const regionCode = POPULAR_REGION_CODES[rIdx] || 'BD';
-      const batchRegions = Array.from(new Set(['BD', 'IN', 'PK', regionCode])).slice(0, 3);
+      const userCountry = getUserCountryFromReq(req);
+      const regionCode = POPULAR_REGION_CODES[rIdx] || userCountry;
+      const batchRegions = Array.from(new Set([userCountry, 'BD', 'IN', 'PK', 'NP', regionCode])).slice(0, 4);
       try {
         const popSettled = await Promise.allSettled(
           batchRegions.map((reg, idx) =>
             fetchFromYouTubeApi('videos', {
-              part: 'snippet,contentDetails,statistics',
+              part: 'snippet,contentDetails,statistics,status',
               chart: 'mostPopular',
               maxResults: '12',
               regionCode: reg,
@@ -11010,6 +11596,7 @@ app.get('/api/videos/shorts', ah(async (req: Request, res: Response) => {
         );
         for (const item of rawCombined) {
           if (seenYtIds.has(item.id) || suppressed.has(item.id)) continue;
+          if (!isServerYouTubeRawPlayable(item, userCountry)) continue;
           const dur = parseIsoDurationToSeconds(item.contentDetails?.duration);
           if (!Number.isFinite(dur) || dur <= 0 || dur > 180) continue;
           const mappedShort = mapRawShort(item, dur, channelMetaMap);
@@ -11049,14 +11636,16 @@ app.get('/api/videos/shorts', ah(async (req: Request, res: Response) => {
       if (sliceIds.length > 0) {
         try {
           const statsData = await fetchFromYouTubeApi('videos', {
-            part: 'snippet,contentDetails,statistics',
+            part: 'snippet,contentDetails,statistics,status',
             id: sliceIds.join(','),
           });
+          const userCountry = getUserCountryFromReq(req);
           const channelMetaMap = await fetchChannelMetaMap(
             (statsData.items || []).map((item: any) => item.snippet?.channelId || '').filter(Boolean)
           );
           for (const item of statsData.items || []) {
             if (seenYtIds.has(item.id) || suppressed.has(item.id)) continue;
+            if (!isServerYouTubeRawPlayable(item, userCountry)) continue;
             const dur = parseIsoDurationToSeconds(item.contentDetails?.duration);
             if (!Number.isFinite(dur) || dur <= 0 || dur > 180) continue;
             const mappedShort = mapRawShort(item, dur, channelMetaMap);
@@ -11194,7 +11783,7 @@ app.post('/api/videos/shorts', ah(async (req: Request, res: Response) => {
 }));
 
 app.get('/api/videos/long', ah(async (req: Request, res: Response) => {
-  const all = await db.getLongVideos();
+  const all = (await db.getLongVideos()).filter((v) => isServerMediaPostPlayable(v));
   const suppressed = await getSuppressedSetFromReq(req);
   const seed = getSeedFromReq(req);
   const excludeIds = getExcludeSetFromReq(req);
@@ -11205,6 +11794,27 @@ app.get('/api/videos/long', ah(async (req: Request, res: Response) => {
   res.json({
     videos: prioritizeFreshItems(visible, excludeIds, `${seed}_long`),
   });
+}));
+
+// Report Broken/Unplayable Video from Client Player & Quarantine Immediately
+app.post('/api/videos/report-broken', ah(async (req: Request, res: Response) => {
+  const rawId = String(req.body?.id || '').trim();
+  const rawYt = String(req.body?.youtubeId || '').trim();
+  const rawExt = String(req.body?.externalId || '').trim();
+  const rawUrl = String(req.body?.mediaUrl || '').trim();
+
+  if (rawId) rememberServerBrokenId(rawId);
+  if (rawYt) rememberServerBrokenId(rawYt);
+  if (rawExt) rememberServerBrokenId(rawExt);
+  if (rawUrl) {
+    rememberServerBrokenId(rawUrl);
+    purgeDeadMediaUrlFromSocialCaches(rawUrl);
+  }
+  if (rawExt) purgeDeadMediaUrlFromSocialCaches(rawExt);
+  if (rawId) purgeDeadMediaUrlFromSocialCaches(rawId);
+
+  unifiedSearchCache.clear();
+  res.json({ success: true });
 }));
 
 // Real MP4 Offline Pack Catalog (40 / 80 / 180 / 240 / 400 / 500 playable videos with zero fake stubs)
@@ -11248,10 +11858,12 @@ app.get('/api/helper-bd/search', ah(async (req: Request, res: Response) => {
         .filter(Boolean);
       if (videoIds.length > 0) {
         const statsData = await fetchFromYouTubeApi('videos', {
-          part: 'snippet,contentDetails,statistics',
+          part: 'snippet,contentDetails,statistics,status',
           id: videoIds.join(','),
         });
-        youtubeItems = (statsData?.items || []).map(mapYouTubeVideoDetailsToItem);
+        youtubeItems = (statsData?.items || [])
+          .filter((item: any) => isServerYouTubeRawPlayable(item, getUserCountryFromReq(req)))
+          .map(mapYouTubeVideoDetailsToItem);
       }
     } catch {
       const rich = await searchYouTubeWebRich(q, 1, 10).catch(() => ({ items: [] }));
@@ -11700,11 +12312,11 @@ app.get('/api/videos/resolve/:videoId', ah(async (req: Request, res: Response) =
   if (isValidYtId) {
     try {
       const data = await fetchFromYouTubeApi('videos', {
-        part: 'snippet,contentDetails,statistics',
+        part: 'snippet,contentDetails,statistics,status',
         id: candidateYtId,
       });
       const item = data?.items?.[0];
-      if (item) {
+      if (item && isServerYouTubeRawPlayable(item, getUserCountryFromReq(req))) {
         const mapped = mapYouTubeVideoDetailsToItem(item);
         const [enriched] = await enrichVideoItemsWithChannelMeta([mapped]);
         const isShortKind =
@@ -12081,8 +12693,9 @@ app.get('/api/friends', ah(async (req: Request, res: Response) => {
     if (await db.isFollowing(u.id, user.id)) followersCount++;
   }
 
+  const seed = getSeedFromReq(req);
   const [suggestedUsers, pendingRequests, sentRequests] = await Promise.all([
-    db.getSuggestedFriends(user.id, onlineIds),
+    db.getSuggestedFriends(user.id, onlineIds, seed),
     db.getFriendRequests(user.id),
     db.getSentFriendRequests(user.id),
   ]);
@@ -12100,7 +12713,8 @@ app.get('/api/friends', ah(async (req: Request, res: Response) => {
 app.get('/api/friends/suggestions', ah(async (req: Request, res: Response) => {
   const user = requireAuth(req, res);
   if (!user) return;
-  res.json({ suggestions: await db.getSuggestedFriends(user.id, await getOnlineUserIds()) });
+  const seed = getSeedFromReq(req);
+  res.json({ suggestions: await db.getSuggestedFriends(user.id, await getOnlineUserIds(), seed) });
 }));
 
 app.post('/api/friends/request', ah(async (req: Request, res: Response) => {

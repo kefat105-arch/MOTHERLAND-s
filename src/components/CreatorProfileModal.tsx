@@ -622,14 +622,14 @@ export const CreatorProfileModal: React.FC<CreatorProfileModalProps> = ({
                       <span className="block text-sm font-extrabold text-[var(--text-primary)]">
                         {(socialCreator?.followingCount || 0).toLocaleString()}
                       </span>
-                      <span className="text-[11px] text-[var(--text-secondary)]">Supporting</span>
+                      <span className="text-[11px] text-[var(--text-secondary)]">Following</span>
                     </div>
                     <div className="w-px h-6 bg-[var(--border-subtle)]" />
                     <div>
                       <span className="block text-sm font-extrabold text-[var(--text-primary)]">
                         {(socialCreator?.followerCount || 0).toLocaleString()}
                       </span>
-                      <span className="text-[11px] text-[var(--text-secondary)]">Supporters</span>
+                      <span className="text-[11px] text-[var(--text-secondary)]">Followers</span>
                     </div>
                     <div className="w-px h-6 bg-[var(--border-subtle)]" />
                     <div>
@@ -671,13 +671,13 @@ export const CreatorProfileModal: React.FC<CreatorProfileModalProps> = ({
                         <span className="block text-sm font-extrabold text-[var(--text-primary)]">
                           {(socialCreator?.followerCount || 0).toLocaleString()}
                         </span>
-                        <span className="text-[11px] text-[var(--text-secondary)]">Supporters</span>
+                        <span className="text-[11px] text-[var(--text-secondary)]">Followers</span>
                       </div>
                       <div>
                         <span className="block text-sm font-extrabold text-[var(--text-primary)]">
                           {(socialCreator?.followingCount || 0).toLocaleString()}
                         </span>
-                        <span className="text-[11px] text-[var(--text-secondary)]">Supporting</span>
+                        <span className="text-[11px] text-[var(--text-secondary)]">Following</span>
                       </div>
                     </div>
                   </div>
@@ -764,8 +764,8 @@ export const CreatorProfileModal: React.FC<CreatorProfileModalProps> = ({
                     ) : isExternalSocial ? (
                       <p className="text-xs text-[var(--text-muted)] mt-1.5 tabular-nums">
                         {socialCreator?.followerCount
-                          ? `${socialCreator.followerCount.toLocaleString()} Supporters`
-                          : 'Social Creator'}
+                          ? `${socialCreator.followerCount.toLocaleString()} Followers`
+                          : target.subscriberCount || 'Social Creator'}
                         {(socialCreator?.videoCount || socialVideos.length) > 0
                           ? ` · ${(socialCreator?.videoCount || socialVideos.length).toLocaleString()} videos`
                           : ''}
@@ -925,7 +925,7 @@ export const CreatorProfileModal: React.FC<CreatorProfileModalProps> = ({
                         <span className="text-sm font-extrabold text-[var(--text-primary)] block tabular-nums">
                           {(socialCreator?.followerCount || 0).toLocaleString()}
                         </span>
-                        <span className="text-[10px] text-[var(--text-secondary)]">Supporters</span>
+                        <span className="text-[10px] text-[var(--text-secondary)]">Followers</span>
                       </div>
                       <div className="p-2.5 rounded-xl bg-[var(--bg-surface-alt)] border border-[var(--border-subtle)]">
                         <span className="text-sm font-extrabold text-[var(--text-primary)] block tabular-nums">
@@ -936,23 +936,40 @@ export const CreatorProfileModal: React.FC<CreatorProfileModalProps> = ({
                     </div>
                   )}
 
-                  <div className="flex items-center justify-between border-b border-[var(--border-subtle)] pb-2">
-                    <h4 className="text-xs font-bold text-[var(--text-primary)] flex items-center gap-1.5">
-                      <Film className="w-3.5 h-3.5 text-[var(--accent-primary)]" />
-                      <span>
-                        {target.source === 'instagram' ? 'Reels & Videos' : 'Videos'} ({socialVideos.length}
-                        {socialCreator?.videoCount && socialCreator.videoCount > socialVideos.length
-                          ? ` of ${socialCreator.videoCount.toLocaleString()}`
-                          : ''}
-                        )
-                      </span>
-                    </h4>
-                  </div>
+                  {socialVideos.length > 0 && (
+                    <div className="flex items-center justify-between border-b border-[var(--border-subtle)] pb-2">
+                      <h4 className="text-xs font-bold text-[var(--text-primary)] flex items-center gap-1.5">
+                        <Film className="w-3.5 h-3.5 text-[var(--accent-primary)]" />
+                        <span>
+                          {target.source === 'instagram' ? 'Reels & Videos' : 'Videos'} ({socialVideos.length}
+                          {socialCreator?.videoCount && socialCreator.videoCount > socialVideos.length
+                            ? ` of ${socialCreator.videoCount.toLocaleString()}`
+                            : ''}
+                          )
+                        </span>
+                      </h4>
+                    </div>
+                  )}
 
                   {socialVideos.length === 0 ? (
-                    <div className="p-6 text-center text-xs text-[var(--text-secondary)] rounded-2xl bg-[var(--bg-surface-alt)] border border-[var(--border-subtle)]">
-                      No public videos found for this creator right now.
-                    </div>
+                    socialCreator?.profileUrl ? (
+                      <a
+                        href={socialCreator.profileUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="w-full min-h-[44px] px-4 py-2.5 rounded-2xl bg-[var(--bg-surface-alt)] hover:border-[var(--accent-primary-border)] border border-[var(--border-subtle)] text-xs font-bold text-[var(--text-primary)] flex items-center justify-center gap-2 transition-colors"
+                      >
+                        <ExternalLink className="w-4 h-4 text-[var(--accent-primary)]" />
+                        <span>
+                          View full library on{' '}
+                          {target.source === 'tiktok'
+                            ? 'TikTok'
+                            : target.source === 'instagram'
+                              ? 'Instagram'
+                              : 'Facebook'}
+                        </span>
+                      </a>
+                    ) : null
                   ) : (
                     <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
                       {socialVideos.map((vid, idx) => (

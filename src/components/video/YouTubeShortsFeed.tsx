@@ -56,6 +56,13 @@ import {
   VideoVoiceLanguageMenuItem,
   VideoDubbingSubtitleBar,
 } from './VideoVoiceMenuSection';
+import {
+  BROKEN_VIDEO_DETECTED_EVENT,
+  BrokenVideoDetail,
+  filterPlayableVideos,
+  markBrokenVideo,
+  matchesBrokenVideoDetail,
+} from '../../services/brokenVideoGuard';
 
 interface YouTubeShortsFeedProps {
   onBackToHome?: () => void;
@@ -201,7 +208,16 @@ export const YouTubeShortsFeed: React.FC<YouTubeShortsFeedProps> = ({
           if (!seenIdsRef.current.has(mapped.id) && !seenIdsRef.current.has(mapped.videoId)) {
             seenIdsRef.current.add(mapped.id);
             seenIdsRef.current.add(mapped.videoId);
-            const cleanBatch = filterUnsuppressed([mapped]);
+            const playable = filterPlayableVideos([
+              {
+                id: mapped.id,
+                source: 'youtube' as const,
+                youtubeId: mapped.videoId,
+                videoUrl: mapped.originalVideoUrl,
+                thumbnailUrl: mapped.thumbnailUrl,
+              },
+            ]);
+            const cleanBatch = playable.length > 0 ? filterUnsuppressed([mapped]) : [];
             if (cleanBatch.length > 0) {
               accumulated.push(mapped);
               initialLikes[mapped.videoId] = Number(item.stats?.likes ?? 0);
@@ -239,6 +255,8 @@ export const YouTubeShortsFeed: React.FC<YouTubeShortsFeedProps> = ({
   currentIndexRef.current = currentIndex;
   const shortsLengthRef = useRef(0);
   shortsLengthRef.current = shorts.length;
+  const shortsRef = useRef<UnifiedVideo[]>(shorts);
+  shortsRef.current = shorts;
 
   useEffect(() => {
     // Only run full reset on initial mount or when list is empty; never destroy active playing Short on background refreshSignal
@@ -255,7 +273,7 @@ export const YouTubeShortsFeed: React.FC<YouTubeShortsFeedProps> = ({
     };
   }, [refreshSignal, loadInitialShorts]);
 
-  // Listen for live watch suppression events without removing the active or already-viewed Shorts
+  // Listen for live watch suppression & broken video events without breaking active position
   useEffect(() => {
     const onSuppressed = () => {
       setShorts((prev) =>
@@ -265,8 +283,29 @@ export const YouTubeShortsFeed: React.FC<YouTubeShortsFeedProps> = ({
         })
       );
     };
+    const onBroken = (event: Event) => {
+      const detail = (event as CustomEvent<BrokenVideoDetail>).detail;
+      if (!detail) return;
+      setShorts((prev) => {
+        const next = prev.filter(
+          (item) =>
+            !matchesBrokenVideoDetail(
+              { id: item.id, youtubeId: item.videoId, source: 'youtube', mediaUrl: item.originalVideoUrl, thumbnailUrl: item.thumbnailUrl },
+              detail
+            )
+        );
+        if (next.length !== prev.length && next.length > 0) {
+          setCurrentIndex((idx) => Math.min(idx, next.length - 1));
+        }
+        return next;
+      });
+    };
     window.addEventListener(WATCH_SUPPRESSED_EVENT, onSuppressed);
-    return () => window.removeEventListener(WATCH_SUPPRESSED_EVENT, onSuppressed);
+    window.addEventListener(BROKEN_VIDEO_DETECTED_EVENT, onBroken);
+    return () => {
+      window.removeEventListener(WATCH_SUPPRESSED_EVENT, onSuppressed);
+      window.removeEventListener(BROKEN_VIDEO_DETECTED_EVENT, onBroken);
+    };
   }, []);
 
   // Track 4s genuine Short watch for permanent suppression + preload next 3 Short thumbnails
@@ -431,6 +470,31 @@ export const YouTubeShortsFeed: React.FC<YouTubeShortsFeedProps> = ({
       const activeParsed = activeFrame ? parseYTInfoMessage(event, activeFrame) : null;
       if (activeParsed) {
         const expectedId = activeShortForTrack?.videoId;
+        if (typeof activeParsed.errorCode === 'number' && activeShortForTrack && expectedId) {
+          if (!activeParsed.videoId || activeParsed.videoId === expectedId) {
+            markBrokenVideo({
+              id: activeShortForTrack.id,
+              youtubeId: expectedId,
+              source: 'youtube',
+              reason: `yt_shorts_error_${activeParsed.errorCode}`,
+            });
+            const remaining = shortsRef.current.filter((s) => s.videoId !== expectedId);
+            setShorts(remaining);
+            setYtFrameReady(false);
+            setYtBuffering(true);
+            if (remaining.length > 0) {
+              const nextIdx = Math.min(currentIndexRef.current, remaining.length - 1);
+              setCurrentIndex(nextIdx);
+              setIsPlaying(true);
+              if (nextIdx >= remaining.length - 4) {
+                void fetchMoreShorts();
+              }
+            } else {
+              void fetchMoreShorts();
+            }
+            return;
+          }
+        }
         if (!activeParsed.videoId || !expectedId || activeParsed.videoId === expectedId) {
           if (typeof activeParsed.currentTime === 'number') {
             setYtCurrentTime(activeParsed.currentTime);
@@ -476,6 +540,18 @@ export const YouTubeShortsFeed: React.FC<YouTubeShortsFeedProps> = ({
 
       const preloadFrame = ytSlotRefs.current[preloadYtSlot];
       const preloadParsed = preloadFrame ? parseYTInfoMessage(event, preloadFrame) : null;
+      if (preloadParsed && typeof preloadParsed.errorCode === 'number' && nextShortForPreload?.videoId) {
+        if (!preloadParsed.videoId || preloadParsed.videoId === nextShortForPreload.videoId) {
+          markBrokenVideo({
+            id: nextShortForPreload.id,
+            youtubeId: nextShortForPreload.videoId,
+            source: 'youtube',
+            reason: `yt_shorts_preload_error_${preloadParsed.errorCode}`,
+          });
+          setShorts((prev) => prev.filter((s) => s.videoId !== nextShortForPreload.videoId));
+        }
+        return;
+      }
       if (preloadParsed && preloadParsed.playerState === 5 && nextShortForPreload?.videoId) {
         if (!preloadParsed.videoId || preloadParsed.videoId === nextShortForPreload.videoId) {
           ytSlotReadyIdRef.current[preloadYtSlot] = nextShortForPreload.videoId;
@@ -484,7 +560,7 @@ export const YouTubeShortsFeed: React.FC<YouTubeShortsFeedProps> = ({
     };
     window.addEventListener('message', onMessage);
     return () => window.removeEventListener('message', onMessage);
-  }, [activeYtSlot, preloadYtSlot, currentIndex, activeShortForTrack?.videoId, nextShortForPreload?.videoId]);
+  }, [activeYtSlot, preloadYtSlot, currentIndex, activeShortForTrack, nextShortForPreload]);
 
   const { language: voiceLang, silenceOriginalAudio, activeSubtitle } = useVideoVoiceDubbing({
     dubKey: activeShortForTrack?.videoId || null,
@@ -547,7 +623,18 @@ export const YouTubeShortsFeed: React.FC<YouTubeShortsFeedProps> = ({
         }
       }
 
-      const unsuppressedNew = filterUnsuppressed(newShorts);
+      const playableIds = new Set(
+        filterPlayableVideos(
+          newShorts.map((s) => ({
+            id: s.id,
+            source: 'youtube' as const,
+            youtubeId: s.videoId,
+            videoUrl: s.originalVideoUrl,
+            thumbnailUrl: s.thumbnailUrl,
+          }))
+        ).map((s) => s.id)
+      );
+      const unsuppressedNew = filterUnsuppressed(newShorts.filter((s) => playableIds.has(s.id)));
       if (unsuppressedNew.length > 0) {
         setShorts((prev) => [...prev, ...unsuppressedNew]);
         setLikeCountMap((prev) => ({ ...extraLikes, ...prev }));

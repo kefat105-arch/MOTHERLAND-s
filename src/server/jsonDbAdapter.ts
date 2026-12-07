@@ -493,8 +493,8 @@ export class MotherlandJsonAdapter implements DatabaseBackend {
     return this.inner.getBlockedUserIds(userId);
   }
 
-  public async getSuggestedFriends(userId: string, onlineIds?: Set<string>): Promise<UserProfile[]> {
-    return this.inner.getSuggestedFriends(userId, onlineIds);
+  public async getSuggestedFriends(userId: string, onlineIds?: Set<string>, seed?: string): Promise<UserProfile[]> {
+    return this.inner.getSuggestedFriends(userId, onlineIds, seed);
   }
 
   public async getNotifications(userId: string, category?: string): Promise<NotificationItem[]> {

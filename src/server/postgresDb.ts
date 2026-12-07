@@ -98,6 +98,7 @@ function mapUserRow(r: any): UserAccount {
     dateOfBirth: r.date_of_birth || undefined,
     gender: r.gender || undefined,
     address: r.address || undefined,
+    country: r.country || undefined,
     joinedDate: r.joined_date || 'November 2026',
     isVerified: Boolean(r.is_verified),
     role: r.role || 'user',
@@ -555,17 +556,17 @@ export class MotherlandPostgresDb implements DatabaseBackend {
       `INSERT INTO users (
         id, username, email, phone_number, password_hash, password_salt, password_iterations,
         has_password, auth_provider, auth_providers, google_id, google_email, display_name,
-        avatar, cover_image, bio, website, location, work, education, date_of_birth, gender, address,
+        avatar, cover_image, bio, website, location, work, education, date_of_birth, gender, address, country,
         joined_date, is_verified, role, is_email_verified, is_phone_verified, two_factor_enabled,
         is_private, deactivated, deactivated_at, privacy, notification_prefs, translation_prefs,
         data_saver, last_active_at, social_links, created_at, updated_at
       ) VALUES (
         $1, $2, $3, $4, $5, $6, $7,
         $8, $9, $10::jsonb, $11, $12, $13,
-        $14, $15, $16, $17, $18, $19, $20, $21, $22, $23,
-        $24, $25, $26, $27, $28, $29,
-        $30, $31, $32, $33::jsonb, $34::jsonb, $35::jsonb,
-        $36, $37, $38::jsonb, $39, $40
+        $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24,
+        $25, $26, $27, $28, $29, $30,
+        $31, $32, $33, $34::jsonb, $35::jsonb, $36::jsonb,
+        $37, $38, $39::jsonb, $40, $41
       )`,
       [
         account.id,
@@ -591,6 +592,7 @@ export class MotherlandPostgresDb implements DatabaseBackend {
         account.dateOfBirth || null,
         account.gender || null,
         account.address || null,
+        account.country || null,
         account.joinedDate || 'November 2026',
         Boolean(account.isVerified),
         account.role || 'user',
@@ -637,6 +639,7 @@ export class MotherlandPostgresDb implements DatabaseBackend {
       dateOfBirth: { col: 'date_of_birth' },
       gender: { col: 'gender' },
       address: { col: 'address' },
+      country: { col: 'country' },
       isVerified: { col: 'is_verified' },
       role: { col: 'role' },
       isEmailVerified: { col: 'is_email_verified' },
@@ -781,6 +784,7 @@ export class MotherlandPostgresDb implements DatabaseBackend {
       bio: user.bio,
       website: user.website,
       location: user.location,
+      country: user.country,
       work: user.work,
       education: user.education,
       joinedDate: user.joinedDate,
@@ -2555,7 +2559,7 @@ export class MotherlandPostgresDb implements DatabaseBackend {
     return res.rows.map((r) => r.blocked_user_id);
   }
 
-  public async getSuggestedFriends(userId: string, onlineIds?: Set<string>): Promise<UserProfile[]> {
+  public async getSuggestedFriends(userId: string, onlineIds?: Set<string>, seed?: string): Promise<UserProfile[]> {
     const res = await pgQuery(
       `SELECT u.* FROM users u
        WHERE u.id <> $1
@@ -2563,14 +2567,24 @@ export class MotherlandPostgresDb implements DatabaseBackend {
          AND NOT EXISTS (SELECT 1 FROM blocks b WHERE (b.user_id = $1 AND b.blocked_user_id = u.id) OR (b.user_id = u.id AND b.blocked_user_id = $1))
          AND NOT EXISTS (SELECT 1 FROM friend_requests fr WHERE ((fr.sender_id = $1 AND fr.receiver_id = u.id) OR (fr.sender_id = u.id AND fr.receiver_id = $1)) AND fr.status = 'pending')
        ORDER BY u.created_at DESC
-       LIMIT 16`,
+       LIMIT 36`,
       [userId]
     );
     const out: UserProfile[] = [];
     for (const row of res.rows) {
       out.push(await this.toPublicProfile(mapUserRow(row), userId, onlineIds));
     }
-    return out;
+    if (seed && out.length > 1) {
+      let h = 2166136261;
+      for (let i = 0; i < seed.length; i++) {
+        h ^= seed.charCodeAt(i);
+        h = Math.imul(h, 16777619);
+      }
+      const offset = (h >>> 0) % out.length;
+      const rotated = [...out.slice(offset), ...out.slice(0, offset)];
+      return rotated.slice(0, 16);
+    }
+    return out.slice(0, 16);
   }
 
   // ==========================================
