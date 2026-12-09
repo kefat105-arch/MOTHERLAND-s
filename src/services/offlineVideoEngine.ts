@@ -248,6 +248,14 @@ export function markMotherlandServerOffline() {
   startSilentServerWakeup();
 }
 
+if (typeof window !== 'undefined') {
+  window.setTimeout(() => {
+    if (isAppOnline() && motherlandServerDown) {
+      void probeMotherlandServerQuick(1500);
+    }
+  }, 60);
+}
+
 export function markMotherlandServerOnline() {
   const wasDown = motherlandServerDown;
   motherlandServerDown = false;

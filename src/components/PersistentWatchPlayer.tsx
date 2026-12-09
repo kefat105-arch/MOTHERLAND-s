@@ -711,7 +711,7 @@ export const PersistentWatchPlayer: React.FC<PersistentWatchPlayerProps> = ({
               setIsPlaying(false);
               setIsBuffering(false);
             }}
-            className="relative z-[2] w-full h-full object-contain cursor-pointer"
+            className="relative z-[2] w-full h-full object-cover cursor-pointer"
           />
         ) : null}
 

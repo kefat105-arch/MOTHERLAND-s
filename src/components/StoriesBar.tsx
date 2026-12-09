@@ -301,6 +301,12 @@ export const StoriesBar: React.FC<StoriesBarProps> = ({
               ? { label: 'TikTok', cls: 'bg-black/85 text-white border border-white/25' }
               : story.source === 'facebook'
               ? { label: 'FB', cls: 'bg-[#1877F2] text-white' }
+              : story.source === 'rednote'
+              ? { label: 'RedNote', cls: 'bg-rose-600 text-white' }
+              : story.source === 'bilibili'
+              ? { label: 'Bilibili', cls: 'bg-sky-600 text-white' }
+              : story.source === 'douyin'
+              ? { label: 'Douyin', cls: 'bg-zinc-900 text-cyan-300 border border-cyan-400/40' }
               : { label: 'ML', cls: 'bg-[var(--accent-primary)] text-white' };
 
           return (
@@ -319,6 +325,7 @@ export const StoriesBar: React.FC<StoriesBarProps> = ({
                   <img
                     src={story.thumbnailUrl || story.mediaUrl || story.userAvatar || undefined}
                     alt={story.userDisplayName}
+                    referrerPolicy="no-referrer"
                     loading="lazy"
                     className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
                   />
@@ -356,6 +363,7 @@ export const StoriesBar: React.FC<StoriesBarProps> = ({
                   <img
                     src={story.userAvatar}
                     alt={story.userDisplayName}
+                    referrerPolicy="no-referrer"
                     className="w-full h-full rounded-full object-cover border border-black/40"
                   />
                 ) : (
@@ -471,6 +479,12 @@ export const StoriesBar: React.FC<StoriesBarProps> = ({
                       ? 'TikTok Story'
                       : currentStory.source === 'facebook'
                       ? 'Facebook Story'
+                      : currentStory.source === 'rednote'
+                      ? 'RedNote Story'
+                      : currentStory.source === 'bilibili'
+                      ? 'Bilibili Story'
+                      : currentStory.source === 'douyin'
+                      ? 'Douyin Story'
                       : 'MOTHERLAND Story'}{' '}
                     · {new Date(currentStory.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
                   </span>

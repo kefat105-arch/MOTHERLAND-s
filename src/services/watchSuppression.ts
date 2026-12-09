@@ -31,6 +31,7 @@ export type FeedShownBucket =
   | 'video'
   | 'video_shorts'
   | 'shorts'
+  | 'shorts_consumed'
   | 'live'
   | 'youtube';
 
@@ -41,6 +42,7 @@ const sessionShownFeedIds: Record<FeedShownBucket, string[]> = {
   video: [],
   video_shorts: [],
   shorts: [],
+  shorts_consumed: [],
   live: [],
   youtube: [],
 };
@@ -221,25 +223,151 @@ function writePersistentImpressions(map: Record<string, ImpressionEntry>): void 
   }
 }
 
+export function parseMediaDurationSeconds(
+  rawDuration?: string | number | null,
+  fallback = 0
+): number {
+  if (typeof rawDuration === 'number') {
+    return Number.isFinite(rawDuration) && rawDuration > 0 ? Math.round(rawDuration) : fallback;
+  }
+  const s = String(rawDuration || '').trim();
+  if (!s) return fallback;
+  if (/^\d+$/.test(s)) return Math.max(0, parseInt(s, 10));
+  const parts = s.split(':').map((p) => Number(p.trim()));
+  if (parts.some((n) => !Number.isFinite(n))) return fallback;
+  if (parts.length === 2) return Math.max(0, parts[0] * 60 + parts[1]);
+  if (parts.length === 3) return Math.max(0, parts[0] * 3600 + parts[1] * 60 + parts[2]);
+  return fallback;
+}
+
+export function isLongDurationSeconds(
+  rawDuration?: string | number | null,
+  isLive?: boolean
+): boolean {
+  if (isLive) return true;
+  return parseMediaDurationSeconds(rawDuration, 0) > 120;
+}
+
+export function getNormalizedFeedIdKeys(
+  id?: string | null,
+  secondaryId?: string | null
+): string[] {
+  const keys = new Set<string>();
+  const addVariants = (raw?: string | null) => {
+    const clean = String(raw || '').trim();
+    if (!clean) return;
+    keys.add(clean);
+    const norm = normalizeSuppressId(clean);
+    if (norm) keys.add(norm);
+    const stripped = clean.replace(/^(?:yt_feed_|yt_|tk_|ig_|fb_)/i, '');
+    if (stripped) keys.add(stripped);
+  };
+  addVariants(id);
+  addVariants(secondaryId);
+  return Array.from(keys);
+}
+
+export function isIdInExclusionSet(
+  excludeSet: Set<string> | undefined | null,
+  id?: string | null,
+  secondaryId?: string | null
+): boolean {
+  if (!excludeSet || excludeSet.size === 0) return false;
+  const variants = getNormalizedFeedIdKeys(id, secondaryId);
+  return variants.some((k) => excludeSet.has(k));
+}
+
 export function recordShownFeedIds(
   bucket: FeedShownBucket,
   ids: Array<string | undefined | null>
 ): void {
-  const clean = ids
-    .map((id) => normalizeSuppressId(id))
-    .filter((v): v is string => Boolean(v));
+  const clean = Array.from(
+    new Set(
+      ids
+        .map((id) => normalizeSuppressId(id))
+        .filter((v): v is string => Boolean(v))
+    )
+  );
   if (clean.length === 0) return;
 
   const existing = sessionShownFeedIds[bucket] || [];
-  const merged = [...clean, ...existing.filter((x) => !clean.includes(x))].slice(0, 600);
+  const merged = [...clean, ...existing.filter((x) => !clean.includes(x))].slice(0, 700);
   sessionShownFeedIds[bucket] = merged;
 
   const persistent = readPersistentImpressions();
   const now = Date.now();
   for (const id of clean) {
+    // Do not downgrade shorts_consumed back to home/shorts/video in persistent impressions
+    if (persistent[id]?.b === 'shorts_consumed' && bucket !== 'shorts_consumed') continue;
     persistent[id] = { t: now, b: bucket };
   }
   writePersistentImpressions(persistent);
+}
+
+export function markShortsConsumed(ids: Array<string | undefined | null>): void {
+  recordShownFeedIds('shorts_consumed', ids);
+  const consumedSet = new Set(
+    ids.flatMap((id) => getNormalizedFeedIdKeys(id))
+  );
+  if (consumedSet.size > 0 && Array.isArray(sessionShownFeedIds.shorts)) {
+    sessionShownFeedIds.shorts = sessionShownFeedIds.shorts.filter(
+      (id) => !isIdInExclusionSet(consumedSet, id)
+    );
+  }
+}
+
+export function getCrossSectionExcludeIds(targetBucket: FeedShownBucket): string[] {
+  const crossBucketsMap: Record<FeedShownBucket, FeedShownBucket[]> = {
+    home: ['shorts', 'shorts_consumed', 'home_shorts', 'video', 'video_shorts'],
+    home_shorts: ['home', 'video', 'shorts_consumed'],
+    shorts: ['home', 'video', 'shorts_consumed'],
+    shorts_consumed: ['home', 'video'],
+    video: ['home', 'home_shorts', 'shorts', 'shorts_consumed', 'video_shorts'],
+    video_shorts: ['home', 'video', 'shorts_consumed'],
+    live: ['shorts_consumed'],
+    youtube: ['shorts_consumed'],
+  };
+  const crossBuckets = new Set<FeedShownBucket>(crossBucketsMap[targetBucket] || ['shorts_consumed']);
+  const ordered = new Set<string>();
+
+  for (const b of crossBuckets) {
+    for (const id of sessionShownFeedIds[b] || []) {
+      ordered.add(id);
+    }
+  }
+
+  const persistent = readPersistentImpressions();
+  const sortedPersistent = Object.entries(persistent)
+    .filter(([, entry]) => crossBuckets.has(entry.b as FeedShownBucket))
+    .sort((a, b) => b[1].t - a[1].t);
+  for (const [id] of sortedPersistent) {
+    ordered.add(id);
+  }
+
+  return Array.from(ordered).slice(0, 900);
+}
+
+export function getSectionExcludeIdsSet(
+  targetBucket: FeedShownBucket,
+  includeSameBucket = true
+): Set<string> {
+  const set = new Set<string>();
+  const addIdVariants = (raw: string) => {
+    for (const k of getNormalizedFeedIdKeys(raw)) set.add(k);
+  };
+  for (const id of getCrossSectionExcludeIds(targetBucket)) {
+    addIdVariants(id);
+  }
+  if (includeSameBucket) {
+    for (const id of getRecentlyShownIds(targetBucket, false)) {
+      addIdVariants(id);
+    }
+  }
+  return set;
+}
+
+export function getCrossExcludeHeaderValue(targetBucket: FeedShownBucket, limit = 160): string {
+  return getCrossSectionExcludeIds(targetBucket).slice(0, limit).join(',');
 }
 
 export function getRecentlyShownIds(
@@ -251,6 +379,9 @@ export function getRecentlyShownIds(
   const ordered = new Set<string>(mem);
 
   if (includeCrossBucket) {
+    for (const id of getCrossSectionExcludeIds(bucket)) {
+      ordered.add(id);
+    }
     for (const [bKey, bList] of Object.entries(sessionShownFeedIds)) {
       if (bKey === bucket) continue;
       for (const id of bList) ordered.add(id);

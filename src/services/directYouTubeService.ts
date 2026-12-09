@@ -18,7 +18,12 @@ import {
   VERIFIED_YOUTUBE_VIDEOS,
 } from './youtubeService';
 import { BD_YOUTUBE_LIVE_CHANNELS } from './serverlessLiveTvService';
-import { getSessionSeed, getSuppressedVideoIdsSet, normalizeSuppressId } from './watchSuppression';
+import {
+  getSessionSeed,
+  getSuppressedVideoIdsSet,
+  isIdInExclusionSet,
+  normalizeSuppressId,
+} from './watchSuppression';
 import {
   classifyVideoContent,
   YOUTUBE_CHART_CATEGORY_IDS,
@@ -448,6 +453,7 @@ function mapItemToPost(item: ReturnType<typeof mapVideoItem>): Post {
     embedUrl: `https://www.youtube-nocookie.com/embed/${item.youtubeId}?enablejsapi=1`,
     thumbnailUrl: item.thumbnailUrl,
     duration: item.duration,
+    videoDuration: item.duration,
     mediaAspectRatio: '16:9',
     hashtags: tags,
     audience: 'public',
@@ -513,9 +519,17 @@ function writeLocalCache<T extends { id: string }>(key: string, items: T[]): voi
 
 function getFallbackLongPool(
   category = 'all',
-  options?: { seed?: string; excludeIds?: Set<string>; isShorts?: boolean }
+  options?: {
+    seed?: string;
+    excludeIds?: Set<string>;
+    hardExcludeIds?: Set<string>;
+    isShorts?: boolean;
+    strictExclude?: boolean;
+    minDurationSec?: number;
+  }
 ) {
   const suppressedSet = getSuppressedVideoIdsSet();
+  const minDur = options?.minDurationSec ?? (options?.isShorts ? 0 : 121);
   const cachedLong = readLocalCache<ReturnType<typeof mapVideoItem>>(YT_DIRECT_POST_CACHE_KEY);
   const cachedShorts = options?.isShorts
     ? readLocalCache<ReturnType<typeof mapVideoItem>>(YT_DIRECT_SHORTS_CACHE_KEY)
@@ -566,13 +580,19 @@ function getFallbackLongPool(
   for (const c of cachedLong) if (!mergedMap.has(c.id)) mergedMap.set(c.id, c);
   for (const v of fromCatalog) if (!mergedMap.has(v.id)) mergedMap.set(v.id, v);
 
+  const hardExcl = options?.hardExcludeIds;
   let pool = Array.from(mergedMap.values()).filter(
     (it) =>
       !suppressedSet.has(it.id) &&
       !suppressedSet.has(it.youtubeId) &&
+      (!hardExcl || !isIdInExclusionSet(hardExcl, it.id, it.youtubeId)) &&
       !isBrokenVideoItem(it) &&
       isVideoPlayableCandidate(it) &&
-      (options?.isShorts ? true : !isShortLikeVideo(it))
+      (options?.isShorts
+        ? it.durationSeconds > 0 && it.durationSeconds <= 180
+        : minDur >= 121
+          ? it.durationSeconds >= minDur
+          : !isShortLikeVideo(it) && (minDur <= 0 || it.durationSeconds >= minDur))
   );
   const normCat = normalizeCategoryKey(category);
   const isMixed = Boolean(options?.isShorts) || normCat === 'all' || normCat === 'trending' || normCat === 'shorts';
@@ -626,10 +646,16 @@ function getFallbackLongPool(
   const seed = options?.seed || `${getSessionSeed()}_${normCat}_fb`;
   const excludeIds = options?.excludeIds;
   const freshPool = excludeIds && excludeIds.size > 0
-    ? pool.filter((it) => !excludeIds.has(it.id) && !excludeIds.has(it.youtubeId))
+    ? pool.filter((it) => !isIdInExclusionSet(excludeIds, it.id, it.youtubeId))
     : pool;
+  if (options?.strictExclude) {
+    return scoreAndRankDirectFeed(freshPool, {
+      seed: `${seed}_fresh`,
+      excludeIds,
+    });
+  }
   const seenPool = excludeIds && excludeIds.size > 0
-    ? pool.filter((it) => excludeIds.has(it.id) || excludeIds.has(it.youtubeId))
+    ? pool.filter((it) => isIdInExclusionSet(excludeIds, it.id, it.youtubeId))
     : [];
 
   const rankedFresh = scoreAndRankDirectFeed(freshPool, {
@@ -885,12 +911,16 @@ export const directYouTubeService = {
 
   async getFeed(options: {
     type?: 'long' | 'shorts';
+    bucket?: 'home' | 'video' | 'shorts';
     category?: string;
     pageToken?: string;
     page?: number;
     pageSize?: number;
     signal?: AbortSignal;
     excludeIds?: Set<string>;
+    hardExcludeIds?: Set<string>;
+    strictExclude?: boolean;
+    minDurationSec?: number;
   } = {}): Promise<{
     items: any[];
     nextPageToken: string | null;
@@ -902,6 +932,9 @@ export const directYouTubeService = {
     exhaustedReason?: string;
   }> {
     const type = options.type === 'shorts' ? 'shorts' : 'long';
+    const bucket = options.bucket || (type === 'shorts' ? 'shorts' : 'video');
+    const strictExclude = options.strictExclude ?? type === 'shorts';
+    const minDurationSec = options.minDurationSec ?? (type === 'long' && bucket === 'video' ? 121 : 0);
     const rawCategory = options.category || 'all';
     const category = normalizeCategoryKey(rawCategory);
     const page = Math.max(1, options.page || 1);
@@ -910,34 +943,73 @@ export const directYouTubeService = {
     const isMixedFeed = type === 'shorts' || category === 'all' || category === 'trending';
     const suppressedSet = getSuppressedVideoIdsSet();
     const userCountry = getStoredUserCountry() || 'BD';
+    const matchesBucketParity = (vid?: string | null) => {
+      if (type !== 'long' || (bucket !== 'home' && bucket !== 'video')) return true;
+      const clean = String(vid || '').trim();
+      if (!clean) return false;
+      let h = 2166136261;
+      for (let i = 0; i < clean.length; i++) {
+        h ^= clean.charCodeAt(i);
+        h = Math.imul(h, 16777619);
+      }
+      const want = bucket === 'home' ? 0 : 1;
+      return (h >>> 0) % 2 === want;
+    };
+    const isHardExcluded = (vid?: string | null) => {
+      const norm = normalizeSuppressId(vid);
+      if (!norm) return true;
+      return (
+        !matchesBucketParity(norm) ||
+        isBrokenVideoItem({ id: vid, youtubeId: vid }) ||
+        suppressedSet.has(norm) ||
+        isIdInExclusionSet(options.hardExcludeIds, norm, vid)
+      );
+    };
     const isFilteredOut = (vid?: string | null) => {
       const norm = normalizeSuppressId(vid);
       if (!norm) return true;
       return (
-        isBrokenVideoItem({ id: vid, youtubeId: vid }) ||
-        suppressedSet.has(norm) ||
-        Boolean(options.excludeIds?.has(norm)) ||
-        Boolean(options.excludeIds?.has(String(vid)))
+        isHardExcluded(vid) ||
+        isIdInExclusionSet(options.excludeIds, norm, vid)
       );
+    };
+    const passesLongDurationRule = (mapped: { durationSeconds: number; title?: string; tags?: string[] }) => {
+      if (minDurationSec >= 121) {
+        return mapped.durationSeconds >= minDurationSec;
+      }
+      if (bucket === 'home') {
+        return mapped.durationSeconds > 60 && !isShortLikeVideo({ ...mapped, durationSeconds: 9999 });
+      }
+      return !isShortLikeVideo(mapped) && (minDurationSec <= 0 || mapped.durationSeconds >= minDurationSec);
+    };
+    const safeFetchChannelMeta = async (channelIds: string[]): Promise<Map<string, CachedChannelMeta> | undefined> => {
+      if (!channelIds.length) return undefined;
+      return Promise.race([
+        fetchChannelMetaMapDirect(channelIds, options.signal),
+        new Promise<Map<string, CachedChannelMeta> | undefined>((resolve) =>
+          setTimeout(() => resolve(undefined), 1600)
+        ),
+      ]).catch(() => undefined);
     };
 
     const regionOrder = getPreferredRegionOrder(
-      `${sessionSeed}_${category}_${type}`,
+      `${sessionSeed}_${bucket}_${category}_${type}`,
       category,
       userCountry
     );
     const queryList = getPersonalizedDirectQueries({
       category,
       isShorts: type === 'shorts',
-      seed: `${sessionSeed}_${category}_${type}`,
+      seed: `${sessionSeed}_${bucket}_${category}_${type}`,
     });
-    const seedNum = hashSeedStr(`${sessionSeed}_${category}_${type}`);
+    const seedNum = hashSeedStr(`${sessionSeed}_${bucket}_${category}_${type}`);
+    const bucketShift = bucket === 'video' ? 3 : bucket === 'home' ? 1 : 0;
 
     let cursor: DirectCursor = decodeCursor(options.pageToken || '') || {
       mode: type !== 'shorts' && isMixedFeed ? 'api_chart' : (isSearchInQuotaBackoff() ? 'api_chart' : 'api_search'),
-      qIdx: seedNum % Math.max(1, queryList.length),
-      rIdx: 0,
-      chartIdx: seedNum % YOUTUBE_CHART_CATEGORY_IDS.length,
+      qIdx: (seedNum + bucketShift * 2) % Math.max(1, queryList.length),
+      rIdx: bucketShift % Math.max(1, regionOrder.length),
+      chartIdx: (seedNum + bucketShift * 3) % YOUTUBE_CHART_CATEGORY_IDS.length,
       pageToken: '',
       offset: 0,
     };
@@ -950,9 +1022,9 @@ export const directYouTubeService = {
 
     try {
       if (isMixedFeed && type === 'long' && cursor.mode === 'api_chart') {
-        // Pull diverse creator chart categories (avoid entertainment soap drama overload) + 2 distinct creator searches
+        // Pull 2 diverse creator chart categories + 1 targeted search so total YouTube latency stays <2.5s
         const diverseChartCats = ['10', '23', '28', '19', '17', '26', '15', '1'];
-        const chartOffsets = [0, 1, 2, 3];
+        const chartOffsets = [0, 1];
         const chartPromises = chartOffsets.map((offset) => {
           const catCode = diverseChartCats[(cursor.chartIdx + offset) % diverseChartCats.length] || '10';
           const rIdx = (cursor.rIdx + offset) % regionOrder.length;
@@ -963,31 +1035,34 @@ export const directYouTubeService = {
               chart: 'mostPopular',
               regionCode: regionOrder[rIdx] || 'BD',
               videoCategoryId: catCode,
-              maxResults: '14',
+              maxResults: '18',
             },
-            options.signal
+            options.signal,
+            undefined,
+            3200
           );
         });
 
         const searchQueries = [
           queryList[cursor.qIdx % Math.max(1, queryList.length)] || 'Dhaka Old Town street food tour',
-          queryList[(cursor.qIdx + 3) % Math.max(1, queryList.length)] || 'Bangladesh travel vlog creator',
         ];
         const searchPromise = isSearchInQuotaBackoff()
           ? Promise.resolve({ items: [] })
           : Promise.allSettled(
-              searchQueries.map((sq, idx) =>
+              searchQueries.map((sq) =>
                 callYouTubeDirectApi(
                   'search',
                   {
                     part: 'snippet',
                     q: sq,
                     type: 'video',
-                    videoDuration: idx === 0 ? 'medium' : 'any',
-                    maxResults: '12',
+                    videoDuration: minDurationSec >= 121 ? 'medium' : 'any',
+                    maxResults: '14',
                     safeSearch: 'moderate',
                   },
-                  options.signal
+                  options.signal,
+                  undefined,
+                  2800
                 )
               )
             )
@@ -1007,7 +1082,9 @@ export const directYouTubeService = {
                 return callYouTubeDirectApi(
                   'videos',
                   { part: 'snippet,contentDetails,statistics,status', id: ids.slice(0, 20).join(',') },
-                  options.signal
+                  options.signal,
+                  undefined,
+                  2600
                 );
               })
               .catch((err: any) => {
@@ -1035,19 +1112,29 @@ export const directYouTubeService = {
           }
         }
         const chIds = allRaw.map((v: any) => v.snippet?.channelId).filter(Boolean);
-        const chMap = chIds.length > 0 ? await fetchChannelMetaMapDirect(chIds, options.signal) : undefined;
+        const chMap = await safeFetchChannelMeta(chIds);
         for (const raw of allRaw) {
           if (!raw?.id || seen.has(raw.id) || isFilteredOut(raw.id)) continue;
           const mapped = mapVideoItem(raw, chMap);
-          if (isShortLikeVideo(mapped)) continue;
+          if (!passesLongDurationRule(mapped)) continue;
           seen.add(raw.id);
           items.push(mapped);
+        }
+        // If unseen excludeIds filtered out every fetched video on Home/VideoSection, keep non-hard-excluded items as fallback
+        if (items.length === 0 && bucket !== 'shorts') {
+          for (const raw of allRaw) {
+            if (!raw?.id || seen.has(raw.id) || isHardExcluded(raw.id)) continue;
+            const mapped = mapVideoItem(raw, chMap);
+            if (!passesLongDurationRule(mapped)) continue;
+            seen.add(raw.id);
+            items.push(mapped);
+          }
         }
         cursor = {
           mode: 'api_chart',
           qIdx: (cursor.qIdx + 1) % Math.max(1, queryList.length),
-          rIdx: (cursor.rIdx + 3) % regionOrder.length,
-          chartIdx: (cursor.chartIdx + 5) % YOUTUBE_CHART_CATEGORY_IDS.length,
+          rIdx: (cursor.rIdx + 2) % regionOrder.length,
+          chartIdx: (cursor.chartIdx + 3) % YOUTUBE_CHART_CATEGORY_IDS.length,
           pageToken: '',
           offset: 0,
         };
@@ -1068,7 +1155,9 @@ export const directYouTubeService = {
                 videoDuration: 'short',
                 safeSearch: 'moderate',
               },
-              options.signal
+              options.signal,
+              undefined,
+              3200
             )
           )
         );
@@ -1094,11 +1183,13 @@ export const directYouTubeService = {
           const vidData = await callYouTubeDirectApi(
             'videos',
             { part: 'snippet,contentDetails,statistics,status', id: candidateIds.slice(0, 32).join(',') },
-            options.signal
+            options.signal,
+            undefined,
+            3000
           );
           const playableRaw = (vidData.items || []).filter((v: any) => isDirectYouTubeRawPlayable(v, userCountry));
           const chIds = playableRaw.map((v: any) => v.snippet?.channelId).filter(Boolean);
-          const chMap = chIds.length > 0 ? await fetchChannelMetaMapDirect(chIds, options.signal) : undefined;
+          const chMap = await safeFetchChannelMeta(chIds);
           for (const raw of playableRaw) {
             if (!raw?.id || seen.has(raw.id) || isFilteredOut(raw.id)) continue;
             const mapped = mapVideoItem(raw, chMap);
@@ -1132,16 +1223,18 @@ export const directYouTubeService = {
               maxResults: String(Math.min(20, pageSize + 6)),
               pageToken: cursor.pageToken,
             },
-            options.signal
+            options.signal,
+            undefined,
+            3000
           );
           const playableRaw = (data.items || []).filter((v: any) => isDirectYouTubeRawPlayable(v, userCountry));
           const chIds = playableRaw.map((v: any) => v.snippet?.channelId).filter(Boolean);
-          const chMap = chIds.length > 0 ? await fetchChannelMetaMapDirect(chIds, options.signal) : undefined;
+          const chMap = await safeFetchChannelMeta(chIds);
           for (const raw of playableRaw) {
             if (!raw?.id || seen.has(raw.id) || isFilteredOut(raw.id)) continue;
             const mapped = mapVideoItem(raw, chMap);
             if (type === 'shorts' && (mapped.durationSeconds <= 0 || mapped.durationSeconds > 180)) continue;
-            if (type === 'long' && isShortLikeVideo(mapped)) continue;
+            if (type === 'long' && !passesLongDurationRule(mapped)) continue;
             seen.add(raw.id);
             items.push(mapped);
           }
@@ -1166,7 +1259,9 @@ export const directYouTubeService = {
               pageToken: cursor.pageToken,
               safeSearch: 'moderate',
             },
-            options.signal
+            options.signal,
+            undefined,
+            3000
           ).catch((err: any) => {
             if (err?.status === 403 || /quota/i.test(String(err?.message || err?.reason || ''))) {
               markSearchQuotaBackoff(15);
@@ -1184,16 +1279,18 @@ export const directYouTubeService = {
             const vidData = await callYouTubeDirectApi(
               'videos',
               { part: 'snippet,contentDetails,statistics,status', id: vids.slice(0, 25).join(',') },
-              options.signal
+              options.signal,
+              undefined,
+              2800
             );
             const playableRaw = (vidData.items || []).filter((v: any) => isDirectYouTubeRawPlayable(v, userCountry));
             const chIds = playableRaw.map((v: any) => v.snippet?.channelId).filter(Boolean);
-            const chMap = chIds.length > 0 ? await fetchChannelMetaMapDirect(chIds, options.signal) : undefined;
+            const chMap = await safeFetchChannelMeta(chIds);
             for (const raw of playableRaw) {
               if (!raw?.id || seen.has(raw.id) || isFilteredOut(raw.id)) continue;
               const mapped = mapVideoItem(raw, chMap);
               if (type === 'shorts' && (mapped.durationSeconds <= 0 || mapped.durationSeconds > 180)) continue;
-              if (type === 'long' && isShortLikeVideo(mapped)) continue;
+              if (type === 'long' && !passesLongDurationRule(mapped)) continue;
               seen.add(raw.id);
               items.push(mapped);
             }
@@ -1218,35 +1315,61 @@ export const directYouTubeService = {
     }
 
     if (items.length === 0) {
-      const pool = getFallbackLongPool(category, {
-        seed: `${sessionSeed}_${category}_${type}_${page}`,
+      let pool = getFallbackLongPool(category, {
+        seed: `${sessionSeed}_${bucket}_${category}_${type}_${page}`,
         excludeIds: options.excludeIds,
+        hardExcludeIds: options.hardExcludeIds,
         isShorts: type === 'shorts',
-      }).filter((it) => (type === 'shorts' ? it.durationSeconds <= 180 : true));
+        strictExclude,
+        minDurationSec,
+      }).filter((it) =>
+        matchesBucketParity(it.youtubeId || it.id) &&
+        (type === 'shorts'
+          ? it.durationSeconds <= 180
+          : minDurationSec > 0
+            ? it.durationSeconds >= minDurationSec
+            : true)
+      );
+      if (pool.length === 0) {
+        // Relax same-bucket history while strictly preserving cross-section hardExcludeIds & watched suppression
+        pool = getFallbackLongPool(category, {
+          seed: `${sessionSeed}_${bucket}_${category}_${type}_${page}_relaxed`,
+          excludeIds: options.excludeIds,
+          hardExcludeIds: options.hardExcludeIds,
+          isShorts: type === 'shorts',
+          strictExclude: false,
+          minDurationSec,
+        }).filter((it) =>
+          matchesBucketParity(it.youtubeId || it.id) &&
+          (type === 'shorts'
+            ? it.durationSeconds <= 180
+            : minDurationSec > 0
+              ? it.durationSeconds >= minDurationSec
+              : true)
+        );
+      }
       const start = ((page - 1) * pageSize) % Math.max(1, pool.length);
       const slice = pool.slice(start, start + pageSize);
+      const nextFallbackCursor = encodeCursor({
+        mode: 'api_chart',
+        qIdx: (cursor.qIdx + 2) % Math.max(1, queryList.length),
+        rIdx: (cursor.rIdx + 1) % Math.max(1, regionOrder.length),
+        chartIdx: (cursor.chartIdx + 2) % YOUTUBE_CHART_CATEGORY_IDS.length,
+        pageToken: '',
+        offset: start + pageSize,
+      });
       return {
         items: slice,
-        nextPageToken:
-          pool.length > pageSize
-            ? encodeCursor({
-                mode: 'catalog',
-                qIdx: 0,
-                rIdx: 0,
-                chartIdx: 0,
-                pageToken: '',
-                offset: start + pageSize,
-              })
-            : null,
+        nextPageToken: nextFallbackCursor,
         page,
-        hasMore: pool.length > pageSize,
+        hasMore: true,
         category,
         type,
         quotaExceeded,
       };
     }
 
-    // Score & rank via Instagram + TikTok + YouTube + Facebook Hybrid Intelligence
+    // Score & rank via Instagram + TikTok + YouTube + Facebook + Bilibili Hybrid Intelligence
     const ranked = scoreAndRankDirectFeed(items, {
       limit: pageSize,
       excludeIds: options.excludeIds,
@@ -1272,6 +1395,8 @@ export const directYouTubeService = {
     ytCursor?: string;
     signal?: AbortSignal;
     excludeIds?: Set<string>;
+    hardExcludeIds?: Set<string>;
+    strictExclude?: boolean;
   } = {}): Promise<{
     posts: Post[];
     nextYtCursor: string | null;
@@ -1279,12 +1404,15 @@ export const directYouTubeService = {
   }> {
     const res = await this.getFeed({
       type: 'long',
+      bucket: 'home',
       category: 'all',
       page: options.page || 1,
       pageSize: options.pageSize || 8,
       pageToken: options.ytCursor || '',
       signal: options.signal,
       excludeIds: options.excludeIds,
+      hardExcludeIds: options.hardExcludeIds,
+      strictExclude: options.strictExclude ?? true,
     });
     return {
       posts: res.items.map(mapItemToPost),
@@ -1307,12 +1435,14 @@ export const directYouTubeService = {
   }> {
     const res = await this.getFeed({
       type: 'shorts',
+      bucket: 'shorts',
       category: 'shorts',
       page: options.page || 1,
       pageSize: options.pageSize || 12,
       pageToken: options.pageToken || '',
       signal: options.signal,
       excludeIds: options.excludeIds,
+      strictExclude: true,
     });
     return {
       shorts: res.items.map(mapItemToShort),

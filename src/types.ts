@@ -2,7 +2,15 @@
  * MOTHERLAND Super App - Core Data Types & Platform Definitions
  */
 
-export type PlatformSource = 'motherland' | 'youtube' | 'instagram' | 'tiktok' | 'facebook';
+export type PlatformSource =
+  | 'motherland'
+  | 'youtube'
+  | 'instagram'
+  | 'tiktok'
+  | 'facebook'
+  | 'rednote'
+  | 'bilibili'
+  | 'douyin';
 
 export type FieldPrivacyVisibility = 'public' | 'friends' | 'only_me';
 

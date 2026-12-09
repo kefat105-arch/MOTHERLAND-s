@@ -23,6 +23,9 @@ import {
   Camera,
   Music2,
   Globe,
+  Tv,
+  BookOpen,
+  Flame,
 } from 'lucide-react';
 import {
   savePostVideoOffline,
@@ -665,6 +668,18 @@ export const PostCard: React.FC<PostCardProps> = ({
                     <>
                       <Globe className="w-3 h-3 text-blue-400" /> Facebook
                     </>
+                  ) : post.source === 'rednote' ? (
+                    <>
+                      <BookOpen className="w-3 h-3 text-rose-400" /> RedNote
+                    </>
+                  ) : post.source === 'bilibili' ? (
+                    <>
+                      <Tv className="w-3 h-3 text-sky-400" /> Bilibili
+                    </>
+                  ) : post.source === 'douyin' ? (
+                    <>
+                      <Flame className="w-3 h-3 text-cyan-300" /> Douyin
+                    </>
                   ) : (
                     <>
                       <Shield className="w-3 h-3 text-[var(--accent-primary)]" /> MOTHERLAND
@@ -1035,6 +1050,7 @@ export const PostCard: React.FC<PostCardProps> = ({
                     `https://i.ytimg.com/vi/${post.externalId}/hqdefault.jpg`
                   }
                   alt={post.content || 'YouTube Video'}
+                  referrerPolicy="no-referrer"
                   loading="lazy"
                   className={`absolute inset-0 z-[5] w-full h-full object-cover pointer-events-none transition-opacity duration-200 ${
                     isFeedActive && ytEmbedSrc && ytFrameReady && !isYtPaused ? 'opacity-0' : 'opacity-100'
@@ -1305,6 +1321,7 @@ export const PostCard: React.FC<PostCardProps> = ({
               <img
                 src={resolvedPostImageUrl || postImages[activeImageIndex] || postImages[0]}
                 alt="Post attachment"
+                referrerPolicy="no-referrer"
                 onClick={() => setLightboxIndex(activeImageIndex)}
                 className="w-full max-h-[520px] object-cover cursor-zoom-in"
                 loading="lazy"

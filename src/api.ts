@@ -55,10 +55,49 @@ import type {
   VoiceRoomFullState,
   VoiceRoomSummary,
 } from './types/gameCenter';
+export type {
+  BookCategory,
+  EducationCountry,
+  EducationClassLevel,
+  BookCatalogItem,
+  BookChapterLink,
+  BookReaderContent,
+  MovieRegion,
+  MovieGenre,
+  MovieFormatType,
+  MovieCatalogItem,
+  MovieDetailResult,
+} from './server/booksAndMoviesEngine';
+export type {
+  QuranSurahMeta,
+  QuranAyah,
+  QuranSurahData,
+} from './server/quranEngine';
+import type {
+  BookCategory,
+  EducationCountry,
+  EducationClassLevel,
+  BookCatalogItem,
+  BookReaderContent,
+  MovieRegion,
+  MovieGenre,
+  MovieFormatType,
+  MovieCatalogItem,
+  MovieDetailResult,
+} from './server/booksAndMoviesEngine';
+import type {
+  QuranSurahMeta,
+  QuranSurahData,
+} from './server/quranEngine';
 import {
+  getCrossExcludeHeaderValue,
+  getSectionExcludeIdsSet,
   getSuppressedIdsHeaderValue,
   getRecentlyShownIds,
   getSessionSeed,
+  isIdInExclusionSet,
+  isLongDurationSeconds,
+  parseMediaDurationSeconds,
   recordShownFeedIds,
   type FeedShownBucket,
 } from './services/watchSuppression';
@@ -137,6 +176,10 @@ import {
   directMetaSocialService,
   mirrorMetaSocialData,
 } from './services/directMetaSocialService';
+import {
+  directChineseSocialService,
+  mirrorChineseSocialData,
+} from './services/directChineseSocialService';
 import { standaloneSocialFeedService } from './services/standaloneSocialFeedService';
 import {
   compactStorageImage,
@@ -429,14 +472,21 @@ function buildAuthHeaders(url: string, options: RequestInit, tokenOverride?: str
       headers.set('x-suppressed-ids', suppressedHeader);
     }
     const scope: FeedShownBucket =
-      url.includes('/shorts') || url.includes('type=shorts')
+      url.includes('bucket=shorts') || url.includes('/shorts') || url.includes('type=shorts')
         ? 'shorts'
         : url.includes('/youtube/live')
           ? 'live'
-          : url.includes('/videos/') || url.includes('/youtube/feed')
+          : url.includes('bucket=video') || url.includes('/videos/') || url.includes('/youtube/feed')
             ? 'video'
             : 'home';
-    const recentExcluded = getRecentlyShownIds(scope, true);
+    const crossHeader = getCrossExcludeHeaderValue(scope);
+    if (crossHeader && !headers.has('x-cross-exclude-ids')) {
+      headers.set('x-cross-exclude-ids', crossHeader);
+    }
+    const recentExcluded = getRecentlyShownIds(
+      scope === 'shorts' ? 'shorts_consumed' : scope,
+      false
+    );
     if (recentExcluded.length > 0 && !headers.has('x-exclude-ids')) {
       headers.set('x-exclude-ids', recentExcluded.slice(0, 140).join(','));
     }
@@ -619,6 +669,9 @@ export const api = {
       tiktok: number;
       instagram: number;
       facebook: number;
+      rednote: number;
+      bilibili: number;
+      douyin: number;
     };
     videoPlatformCounts: {
       motherland: number;
@@ -626,11 +679,23 @@ export const api = {
       tiktok: number;
       instagram: number;
       facebook: number;
+      rednote: number;
+      bilibili: number;
+      douyin: number;
     };
     queryLooksLikeName?: boolean;
   }> {
     const clean = query.trim();
-    const zero = { motherland: 0, youtube: 0, tiktok: 0, instagram: 0, facebook: 0 };
+    const zero = {
+      motherland: 0,
+      youtube: 0,
+      tiktok: 0,
+      instagram: 0,
+      facebook: 0,
+      rednote: 0,
+      bilibili: 0,
+      douyin: 0,
+    };
     if (!clean) {
       return {
         videos: [],
@@ -654,21 +719,33 @@ export const api = {
         if (Array.isArray(data?.posts)) {
           mirrorTikTokData(data.posts);
           mirrorMetaSocialData(data.posts);
+          mirrorChineseSocialData(data.posts);
         }
         const videos = filterPlayableVideos(Array.isArray(data?.videos) ? data.videos : []);
         const shorts = filterPlayableVideos(Array.isArray(data?.shorts) ? data.shorts : []);
         const posts = filterPlayableVideos(Array.isArray(data?.posts) ? data.posts : []);
+        const accounts = Array.isArray(data?.accounts) ? data.accounts : [];
         return {
           ...data,
           videos,
           shorts,
           posts,
+          accountPlatformCounts: {
+            ...zero,
+            ...(data?.accountPlatformCounts || {}),
+            rednote: accounts.filter((c: any) => c.source === 'rednote').length,
+            bilibili: accounts.filter((c: any) => c.source === 'bilibili').length,
+            douyin: accounts.filter((c: any) => c.source === 'douyin').length,
+          },
           videoPlatformCounts: {
             motherland: videos.filter((v: any) => v.source === 'motherland').length,
             youtube: videos.filter((v: any) => v.source === 'youtube').length,
             tiktok: videos.filter((v: any) => v.source === 'tiktok').length,
             instagram: videos.filter((v: any) => v.source === 'instagram').length,
             facebook: videos.filter((v: any) => v.source === 'facebook').length,
+            rednote: videos.filter((v: any) => v.source === 'rednote').length,
+            bilibili: videos.filter((v: any) => v.source === 'bilibili').length,
+            douyin: videos.filter((v: any) => v.source === 'douyin').length,
           },
         };
       } catch (err: any) {
@@ -676,7 +753,7 @@ export const api = {
       }
     }
 
-    // Independent browser-direct search across YouTube + TikTok + Instagram + Facebook (0 MOTHERLAND until server ready)
+    // Independent browser-direct search across YouTube + TikTok + Instagram + Facebook + RedNote + Bilibili + Douyin
     if (isAppOnline()) {
       try {
         const [ytDirect, socialDirect] = await Promise.all([
@@ -720,16 +797,22 @@ export const api = {
           publishedAt: p.createdAt || '',
           tags: p.hashtags || [],
         });
+        const bbVid = socialPosts.filter((p) => p.source === 'bilibili' && p.mediaType === 'video' && p.mediaUrl).map(toSearchLongVideo);
         const tkVid = socialPosts.filter((p) => p.source === 'tiktok' && p.mediaType === 'video' && p.mediaUrl).map(toSearchLongVideo);
         const igVid = socialPosts.filter((p) => p.source === 'instagram' && p.mediaType === 'video' && p.mediaUrl).map(toSearchLongVideo);
         const fbVid = socialPosts.filter((p) => p.source === 'facebook' && p.mediaType === 'video' && p.mediaUrl).map(toSearchLongVideo);
         const mixedSearchVideos: LongVideo[] = [];
-        const maxSearchRounds = Math.max(ytVideos.length, tkVid.length, igVid.length, fbVid.length, 1);
+        const maxSearchRounds = Math.max(
+          ytVideos.length,
+          bbVid.length,
+          tkVid.length,
+          igVid.length,
+          fbVid.length,
+          1
+        );
         for (let r = 0; r < maxSearchRounds; r++) {
-          const hasSocial = r < tkVid.length || r < igVid.length || r < fbVid.length;
-          if (r < ytVideos.length && (hasSocial || r === 0 || (tkVid.length === 0 && igVid.length === 0 && fbVid.length === 0))) {
-            mixedSearchVideos.push(ytVideos[r]);
-          }
+          if (r < ytVideos.length) mixedSearchVideos.push(ytVideos[r]);
+          if (r < bbVid.length) mixedSearchVideos.push(bbVid[r]);
           if (r < tkVid.length) mixedSearchVideos.push(tkVid[r]);
           if (r < igVid.length) mixedSearchVideos.push(igVid[r]);
           if (r < fbVid.length) mixedSearchVideos.push(fbVid[r]);
@@ -747,6 +830,9 @@ export const api = {
             tiktok: accounts.filter((c) => c.source === 'tiktok').length,
             instagram: accounts.filter((c) => c.source === 'instagram').length,
             facebook: accounts.filter((c) => c.source === 'facebook').length,
+            rednote: accounts.filter((c) => c.source === 'rednote').length,
+            bilibili: accounts.filter((c) => c.source === 'bilibili').length,
+            douyin: accounts.filter((c) => c.source === 'douyin').length,
           },
           videoPlatformCounts: {
             ...zero,
@@ -754,6 +840,9 @@ export const api = {
             tiktok: tkVid.length,
             instagram: igVid.length,
             facebook: fbVid.length,
+            rednote: 0,
+            bilibili: bbVid.length,
+            douyin: 0,
           },
           queryLooksLikeName: false,
         };
@@ -779,11 +868,13 @@ export const api = {
 
   async getYouTubeFeed(options: {
     type?: 'long' | 'shorts';
+    bucket?: 'home' | 'video' | 'shorts';
     category?: string;
     pageToken?: string;
     page?: number;
     pageSize?: number;
     signal?: AbortSignal;
+    minDurationSec?: number;
   } = {}): Promise<{
     items: any[];
     nextPageToken: string | null;
@@ -808,15 +899,26 @@ export const api = {
     }
 
     try {
-      const excludeIds = new Set<string>(
-        getRecentlyShownIds(options.type === 'shorts' ? 'shorts' : 'video')
-      );
+      const isShorts = options.type === 'shorts';
+      const bucket = options.bucket || (isShorts ? 'shorts' : 'video');
+      const includeSame = !isShorts || Boolean(options.pageToken) || (options.page || 1) > 1;
+      const excludeIds = getSectionExcludeIdsSet(bucket, includeSame);
+      const crossExcludeOnly = getSectionExcludeIdsSet(bucket, false);
+      const minDur = options.minDurationSec ?? (isShorts ? 0 : 121);
       const data = await directYouTubeService.getFeed({
         ...options,
+        bucket,
         excludeIds,
+        hardExcludeIds: crossExcludeOnly,
+        strictExclude: isShorts,
+        minDurationSec: minDur,
       });
-      const safeItems = filterPlayableVideos(Array.isArray(data?.items) ? data.items : []);
-      if (options.type === 'shorts' && safeItems.length > 0) {
+      const safeItems = filterPlayableVideos(Array.isArray(data?.items) ? data.items : []).filter(
+        (it: any) =>
+          !isIdInExclusionSet(crossExcludeOnly, it?.id, it?.youtubeId) &&
+          (isShorts ? true : isLongDurationSeconds(it?.duration, it?.isLive))
+      );
+      if (isShorts && safeItems.length > 0) {
         void mirrorOnlineShorts(safeItems);
       } else if (safeItems.length > 0) {
         void mirrorOnlineLongVideos(safeItems);
@@ -1565,7 +1667,14 @@ export const api = {
   async getSocialMixedFeed(
     page = 1,
     pageSize = 8,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    options?: {
+      bucket?: 'home' | 'shorts' | 'video';
+      minDurationSec?: number;
+      maxDurationSec?: number;
+      excludeIds?: Set<string>;
+      strictExclude?: boolean;
+    }
   ): Promise<{
     posts: Post[];
     creators: Array<{
@@ -1583,27 +1692,57 @@ export const api = {
       return { posts: [], creators: [], hasMore: false };
     }
 
+    const bucket = options?.bucket;
+    const minDurationSec = options?.minDurationSec ?? 0;
+    const maxDurationSec = options?.maxDurationSec ?? 0;
+    const combinedExclude = new Set<string>(
+      bucket ? getSectionExcludeIdsSet(bucket, false) : []
+    );
+    if (options?.excludeIds) {
+      options.excludeIds.forEach((id) => combinedExclude.add(id));
+    }
+
+    const filterReturnedSocialPosts = (list: Post[]): Post[] =>
+      filterPlayableVideos(list).filter((p) => {
+        if (isIdInExclusionSet(combinedExclude, p.id, p.externalId)) return false;
+        const dur = parseMediaDurationSeconds(p.videoDuration, 0);
+        if (minDurationSec > 0 && dur < minDurationSec) return false;
+        if (maxDurationSec > 0 && dur > maxDurationSec) return false;
+        return true;
+      });
+
     const recentlyFailedSocial = Date.now() - lastSocialEndpointFailAt < 5000;
-    if (isMotherlandServerAvailable() && !recentlyFailedSocial) {
+    if (!recentlyFailedSocial) {
       try {
         const params = new URLSearchParams({
           page: String(page),
           pageSize: String(pageSize),
           seed: getSessionSeed(),
         });
+        if (bucket) params.set('bucket', bucket);
+        if (minDurationSec > 0) params.set('minDuration', String(minDurationSec));
+        if (maxDurationSec > 0) params.set('maxDuration', String(maxDurationSec));
+        if (options?.strictExclude !== false) params.set('strictExclude', '1');
+        const extraHeaders: Record<string, string> = {};
+        if (bucket) {
+          const crossHdr = getCrossExcludeHeaderValue(bucket);
+          if (crossHdr) extraHeaders['x-cross-exclude-ids'] = crossHdr;
+        }
         const res = await authFetch(`${API_BASE}/social/mixed?${params.toString()}`, {
           signal,
           timeoutMs: 4500,
+          headers: extraHeaders,
         });
         if (res.ok) {
           markMotherlandServerOnline();
           lastSocialEndpointFailAt = 0;
           const data = await res.json();
-          const posts: Post[] = filterPlayableVideos(Array.isArray(data?.posts) ? data.posts : []);
+          const posts: Post[] = filterReturnedSocialPosts(Array.isArray(data?.posts) ? data.posts : []);
           const creators = Array.isArray(data?.creators) ? data.creators : [];
           if (posts.length > 0) {
             mirrorTikTokData(posts, creators);
             mirrorMetaSocialData(posts, creators);
+            mirrorChineseSocialData(posts, creators);
             return {
               posts,
               creators,
@@ -1619,12 +1758,17 @@ export const api = {
       }
     }
 
-    // Immediate browser-direct TikTok + Instagram + Facebook discovery (0ms server wait)
+    // Immediate browser-direct TikTok + Instagram + Facebook + Bilibili + RedNote + Douyin discovery (0ms server wait)
     try {
-      const directRes = await standaloneSocialFeedService.getMixedFeed(page, pageSize, signal);
+      const directRes = await standaloneSocialFeedService.getMixedFeed(page, pageSize, signal, {
+        bucket,
+        excludeIds: combinedExclude,
+        minDurationSec: minDurationSec > 0 ? minDurationSec : undefined,
+        maxDurationSec: maxDurationSec > 0 ? maxDurationSec : undefined,
+      });
       return {
         ...directRes,
-        posts: filterPlayableVideos(directRes.posts || []),
+        posts: filterReturnedSocialPosts(directRes.posts || []),
       };
     } catch (err: any) {
       if (err?.name === 'AbortError' && signal?.aborted) throw err;
@@ -1633,7 +1777,7 @@ export const api = {
   },
 
   async getSocialCreatorProfile(params: {
-    source: 'tiktok' | 'instagram' | 'facebook';
+    source: 'tiktok' | 'instagram' | 'facebook' | 'rednote' | 'bilibili' | 'douyin';
     username?: string;
     userId?: string;
     displayName?: string;
@@ -1641,7 +1785,7 @@ export const api = {
   }): Promise<{
     creator: {
       id: string;
-      source: 'tiktok' | 'instagram' | 'facebook';
+      source: 'tiktok' | 'instagram' | 'facebook' | 'rednote' | 'bilibili' | 'douyin';
       displayName: string;
       username: string;
       avatar: string;
@@ -1666,7 +1810,7 @@ export const api = {
       comments: number;
       shares: number;
       createdAt: string;
-      source: 'tiktok' | 'instagram' | 'facebook';
+      source: 'tiktok' | 'instagram' | 'facebook' | 'rednote' | 'bilibili' | 'douyin';
     }>;
   }> {
     if (isMotherlandServerAvailable()) {
@@ -1693,8 +1837,17 @@ export const api = {
         cached.videos = filterPlayableVideos(cached.videos);
         return cached;
       }
-    } else {
+    } else if (params.source === 'instagram' || params.source === 'facebook') {
       const cached = await directMetaSocialService.getCachedCreatorProfile({
+        ...params,
+        source: params.source,
+      });
+      if (cached) {
+        cached.videos = filterPlayableVideos(cached.videos);
+        return cached;
+      }
+    } else {
+      const cached = await directChineseSocialService.getCachedCreatorProfile({
         ...params,
         source: params.source,
       });
@@ -1705,6 +1858,7 @@ export const api = {
     }
 
     const handle = String(params.username || params.displayName || '').trim().replace(/^@/, '');
+    const cleanUid = String(params.userId || '').replace(/^(bili|rn|dy)_/i, '').trim();
     return {
       creator: {
         id: params.userId || `${params.source}_${handle}`,
@@ -1723,6 +1877,12 @@ export const api = {
             ? `https://www.instagram.com/${encodeURIComponent(handle)}/`
             : params.source === 'facebook'
             ? `https://www.facebook.com/${encodeURIComponent(handle)}`
+            : params.source === 'bilibili'
+            ? `https://space.bilibili.com/${encodeURIComponent(cleanUid || handle)}`
+            : params.source === 'rednote'
+            ? `https://www.xiaohongshu.com/search_result?keyword=${encodeURIComponent(handle)}`
+            : params.source === 'douyin'
+            ? `https://www.douyin.com/search/${encodeURIComponent(handle)}`
             : `https://www.tiktok.com/@${encodeURIComponent(handle)}`,
       },
       videos: [],
@@ -1839,9 +1999,10 @@ export const api = {
     }
 
     // Mixed feeds ('all' | 'for_you'): Run Multi-Platform Social & Direct YouTube immediately; weave MOTHERLAND native only once awake!
-    const ytTarget = Math.max(8, Math.ceil(pageSize * 0.5));
-    const socialTarget = Math.max(15, pageSize);
-    const excludeSet = new Set<string>(getRecentlyShownIds('home'));
+    const ytTarget = Math.max(8, Math.ceil(pageSize * 0.6));
+    const socialTarget = Math.max(24, pageSize * 2);
+    const crossHomeExclude = getSectionExcludeIdsSet('home', false);
+    const excludeSet = getSectionExcludeIdsSet('home', true);
     const withSoftLimit = <T,>(promise: Promise<T>, ms: number, fallback: T): Promise<T> =>
       new Promise<T>((resolve, reject) => {
         let settled = false;
@@ -1884,8 +2045,12 @@ export const api = {
         ? fetchMotherlandOnly()
         : Promise.resolve({ posts: [] as Post[], total: 0, hasMore: false }),
       withSoftLimit(
-        this.getSocialMixedFeed(page, socialTarget, signal),
-        5500,
+        this.getSocialMixedFeed(page, socialTarget, signal, {
+          bucket: 'home',
+          excludeIds: excludeSet,
+          strictExclude: false,
+        }),
+        8500,
         { posts: [], creators: [], hasMore: true }
       ),
       withSoftLimit(
@@ -1895,8 +2060,10 @@ export const api = {
           ytCursor,
           signal,
           excludeIds: excludeSet,
+          hardExcludeIds: crossHomeExclude,
+          strictExclude: page > 1,
         }),
-        5500,
+        8500,
         { posts: [], nextYtCursor: null, quotaExceeded: false }
       ),
     ]);
@@ -1914,7 +2081,9 @@ export const api = {
     let mlTotal = 0;
     let mlHasMore = false;
     if (mlSettled.status === 'fulfilled') {
-      mlPosts = filterPlayableVideos(Array.isArray(mlSettled.value?.posts) ? mlSettled.value.posts : []);
+      mlPosts = filterPlayableVideos(Array.isArray(mlSettled.value?.posts) ? mlSettled.value.posts : []).filter(
+        (p) => !isIdInExclusionSet(crossHomeExclude, p.id, p.externalId)
+      );
       mlTotal = Number(mlSettled.value?.total || mlPosts.length);
       mlHasMore = Boolean(mlSettled.value?.hasMore);
     } else if (isBackendUnavailableError(mlSettled.reason)) {
@@ -1926,7 +2095,7 @@ export const api = {
     if (socialSettled.status === 'fulfilled') {
       socialPosts = filterPlayableVideos(
         Array.isArray(socialSettled.value?.posts) ? socialSettled.value.posts : []
-      );
+      ).filter((p) => !isIdInExclusionSet(crossHomeExclude, p.id, p.externalId));
       socialHasMore = Boolean(socialSettled.value?.hasMore);
     }
 
@@ -1934,9 +2103,46 @@ export const api = {
     let nextYtCursor: string | null = null;
     let quotaExceeded = false;
     if (ytSettled.status === 'fulfilled') {
-      ytPosts = filterPlayableVideos(ytSettled.value.posts || []);
+      ytPosts = filterPlayableVideos(ytSettled.value.posts || []).filter(
+        (p) => !isIdInExclusionSet(crossHomeExclude, p.id, p.externalId)
+      );
       nextYtCursor = ytSettled.value.nextYtCursor;
       quotaExceeded = Boolean(ytSettled.value.quotaExceeded);
+    }
+
+    // Never allow Home to return 0 posts when network/unseen-history filters starve live queries
+    if (ytPosts.length === 0) {
+      try {
+        const fbYt = await directYouTubeService.getDirectHomePosts({
+          page,
+          pageSize: ytTarget,
+          ytCursor: '',
+          signal,
+          excludeIds: crossHomeExclude,
+          hardExcludeIds: crossHomeExclude,
+          strictExclude: false,
+        });
+        ytPosts = filterPlayableVideos(fbYt.posts || []).filter(
+          (p) => !isIdInExclusionSet(crossHomeExclude, p.id, p.externalId)
+        );
+        if (!nextYtCursor) nextYtCursor = fbYt.nextYtCursor;
+      } catch {
+        // ignore fallback error
+      }
+    }
+    if (socialPosts.length === 0) {
+      try {
+        const fbSocial = await standaloneSocialFeedService.getMixedFeed(page, socialTarget, signal, {
+          bucket: 'home',
+          excludeIds: crossHomeExclude,
+        });
+        socialPosts = filterPlayableVideos(fbSocial.posts || []).filter(
+          (p) => !isIdInExclusionSet(crossHomeExclude, p.id, p.externalId)
+        );
+        if (fbSocial.hasMore) socialHasMore = true;
+      } catch {
+        // ignore fallback error
+      }
     }
 
     // Prioritise unseen native MOTHERLAND posts over previously seen ones across refreshes & sessions
@@ -1964,15 +2170,16 @@ export const api = {
       return followed.length > 0 ? [...followed, ...rest] : list;
     };
 
-    // Partition social posts strictly into TikTok, Instagram, and Facebook buckets
+    // Partition social posts strictly into all platform buckets
     mlPosts = prioritizeFollowedBucket(mlPosts);
+    const bbPosts = prioritizeFollowedBucket(socialPosts.filter((p) => p.source === 'bilibili'));
     const tkPosts = prioritizeFollowedBucket(socialPosts.filter((p) => p.source === 'tiktok'));
     const igPosts = prioritizeFollowedBucket(socialPosts.filter((p) => p.source === 'instagram'));
     const fbPosts = prioritizeFollowedBucket(socialPosts.filter((p) => p.source === 'facebook'));
     ytPosts = prioritizeFollowedBucket(ytPosts);
 
-    // Strict continuous 4-platform video rotation:
-    // YouTube -> TikTok -> Instagram -> Facebook -> YouTube -> TikTok -> Instagram -> Facebook ...
+    // Exact continuous platform rotation:
+    // YouTube -> Bilibili -> TikTok -> Instagram -> Facebook (+ intermittent MOTHERLAND)
     const merged: Post[] = [];
     const seen = new Set<string>();
     const pushIfNew = (p: Post | undefined) => {
@@ -1983,33 +2190,34 @@ export const api = {
     };
 
     let yi = 0;
+    let bi = 0;
     let ti = 0;
     let ii = 0;
     let fi = 0;
     let mi = 0;
-    const maxRounds = Math.max(
-      Math.min(ytPosts.length, Math.max(tkPosts.length, igPosts.length, fbPosts.length) + 1),
-      tkPosts.length,
-      igPosts.length,
-      fbPosts.length,
-      mlPosts.length
-    );
+    const socialMaxRounds = Math.max(bbPosts.length, tkPosts.length, igPosts.length, fbPosts.length, 0);
+    const maxRounds =
+      socialMaxRounds > 0
+        ? Math.min(Math.max(ytPosts.length, socialMaxRounds), socialMaxRounds + 1)
+        : Math.max(ytPosts.length, mlPosts.length, 1);
 
     for (let r = 0; r < maxRounds && merged.length < pageSize; r++) {
-      const hasSocialLeft = ti < tkPosts.length || ii < igPosts.length || fi < fbPosts.length;
-      if (yi < ytPosts.length && merged.length < pageSize) {
-        // Prevent trailing multi-YouTube dump after all 3 social buckets finish this page
-        if (hasSocialLeft || r === 0 || (ytPosts.length > 0 && tkPosts.length === 0 && igPosts.length === 0 && fbPosts.length === 0)) {
-          pushIfNew(ytPosts[yi++]);
-        }
-      }
+      if (yi < ytPosts.length && merged.length < pageSize) pushIfNew(ytPosts[yi++]);
+      if (bi < bbPosts.length && merged.length < pageSize) pushIfNew(bbPosts[bi++]);
       if (ti < tkPosts.length && merged.length < pageSize) pushIfNew(tkPosts[ti++]);
       if (ii < igPosts.length && merged.length < pageSize) pushIfNew(igPosts[ii++]);
       if (fi < fbPosts.length && merged.length < pageSize) pushIfNew(fbPosts[fi++]);
-      // Interleave native MOTHERLAND posts intermittently only after MOTHERLAND Social Media is active
-      if ((r % 2 === 1 || (maxRounds === 1 && r === 0)) && mi < mlPosts.length && merged.length < pageSize) {
+      // Interleave native MOTHERLAND posts intermittently ("মাঝে মাঝে") when MOTHERLAND has posts
+      if (
+        (r % 2 === 1 || (maxRounds === 1 && r === 0) || r === maxRounds - 1) &&
+        mi < mlPosts.length &&
+        merged.length < pageSize
+      ) {
         pushIfNew(mlPosts[mi++]);
       }
+    }
+    while (mi < mlPosts.length && merged.length < pageSize) {
+      pushIfNew(mlPosts[mi++]);
     }
 
     if (merged.length > 0) {
@@ -2369,6 +2577,10 @@ export const api = {
       return { shorts: await getOfflineShorts(), page: 1, nextPageToken: null, hasMore: false };
     }
 
+    const shortsForbiddenSet = includeWatched
+      ? new Set<string>()
+      : getSectionExcludeIdsSet('shorts', page > 1 || Boolean(pageToken));
+
     const fetchNativeShorts = async () => {
       if (!isMotherlandServerAvailable()) {
         return { shorts: [], hasMore: false };
@@ -2378,7 +2590,11 @@ export const api = {
         page: String(page),
         pageSize: String(Math.max(4, Math.floor(pageSize / 2))),
       });
-      if (includeWatched) params.set('includeWatched', '1');
+      if (includeWatched) {
+        params.set('includeWatched', '1');
+      } else {
+        params.set('strictExclude', '1');
+      }
       const res = await authFetch(`${API_BASE}/videos/shorts?${params.toString()}`, {
         signal,
         timeoutMs: 4500,
@@ -2388,7 +2604,6 @@ export const api = {
       return (await res.json()) as { shorts: ShortVideo[]; hasMore?: boolean };
     };
 
-    const excludeIds = includeWatched ? new Set<string>() : new Set<string>(getRecentlyShownIds('shorts'));
     const [mlSettled, ytSettled, socialSettled] = await Promise.allSettled([
       fetchNativeShorts(),
       directYouTubeService.getDirectShortsFeed({
@@ -2396,9 +2611,14 @@ export const api = {
         pageSize: Math.max(5, Math.ceil(pageSize * 0.5)),
         pageToken,
         signal,
-        excludeIds,
+        excludeIds: shortsForbiddenSet,
       }),
-      this.getSocialMixedFeed(page, Math.max(15, pageSize), signal),
+      this.getSocialMixedFeed(page, Math.max(24, pageSize * 2), signal, {
+        bucket: 'shorts',
+        maxDurationSec: 180,
+        excludeIds: shortsForbiddenSet,
+        strictExclude: false,
+      }),
     ]);
 
     if (
@@ -2411,7 +2631,9 @@ export const api = {
 
     let nativeShorts: ShortVideo[] = [];
     if (mlSettled.status === 'fulfilled') {
-      nativeShorts = filterPlayableVideos(Array.isArray(mlSettled.value?.shorts) ? mlSettled.value.shorts : []);
+      nativeShorts = filterPlayableVideos(Array.isArray(mlSettled.value?.shorts) ? mlSettled.value.shorts : []).filter(
+        (s) => !isIdInExclusionSet(shortsForbiddenSet, s.id, s.youtubeId)
+      );
     } else if (isBackendUnavailableError(mlSettled.reason)) {
       markMotherlandServerOffline();
     }
@@ -2421,16 +2643,16 @@ export const api = {
     let ytHasMore = false;
     let quotaExceeded = false;
     if (ytSettled.status === 'fulfilled') {
-      ytShorts = filterPlayableVideos(ytSettled.value.shorts || []);
+      ytShorts = filterPlayableVideos(ytSettled.value.shorts || []).filter(
+        (s) => !isIdInExclusionSet(shortsForbiddenSet, s.id, s.youtubeId)
+      );
       nextPageToken = ytSettled.value.nextPageToken;
       ytHasMore = Boolean(ytSettled.value.hasMore);
       quotaExceeded = Boolean(ytSettled.value.quotaExceeded);
     }
 
     const toShortFromPost = (p: Post): ShortVideo => {
-      const parts = String(p.videoDuration || '0:24').split(':');
-      const durSec =
-        parts.length === 2 ? Number(parts[0]) * 60 + Number(parts[1]) : Number(parts[0]) || 24;
+      const durSec = parseMediaDurationSeconds(p.videoDuration, 24);
       return {
         id: p.id,
         source: p.source,
@@ -2460,7 +2682,12 @@ export const api = {
 
     const socialShortPosts =
       socialSettled.status === 'fulfilled'
-        ? (socialSettled.value?.posts || []).filter((p) => p.mediaType === 'video' && Boolean(p.mediaUrl))
+        ? (socialSettled.value?.posts || []).filter(
+            (p) =>
+              p.mediaType === 'video' &&
+              Boolean(p.mediaUrl) &&
+              !isIdInExclusionSet(shortsForbiddenSet, p.id, p.externalId)
+          )
         : [];
     const prioritizeFollowedShorts = (list: ShortVideo[]): ShortVideo[] => {
       if (list.length <= 1) return list;
@@ -2476,52 +2703,44 @@ export const api = {
       return followed.length > 0 ? [...followed, ...rest] : list;
     };
 
+    const bbShorts = prioritizeFollowedShorts(socialShortPosts.filter((p) => p.source === 'bilibili').map(toShortFromPost));
     const tkShorts = prioritizeFollowedShorts(socialShortPosts.filter((p) => p.source === 'tiktok').map(toShortFromPost));
     const igShorts = prioritizeFollowedShorts(socialShortPosts.filter((p) => p.source === 'instagram').map(toShortFromPost));
     const fbShorts = prioritizeFollowedShorts(socialShortPosts.filter((p) => p.source === 'facebook').map(toShortFromPost));
     ytShorts = prioritizeFollowedShorts(ytShorts);
-
-    // Prioritize unseen native Shorts over recently shown items
-    if (!includeWatched && nativeShorts.length > 1 && excludeIds.size > 0) {
-      const unseenNative = nativeShorts.filter(
-        (s) => !excludeIds.has(s.youtubeId || s.id) && !excludeIds.has(s.id)
-      );
-      const seenNative = nativeShorts.filter(
-        (s) => excludeIds.has(s.youtubeId || s.id) || excludeIds.has(s.id)
-      );
-      nativeShorts = [...unseenNative, ...seenNative];
-    }
     nativeShorts = prioritizeFollowedShorts(nativeShorts);
 
-    // Strict YouTube -> TikTok -> Instagram -> Facebook alternation (+ native MOTHERLAND Shorts when active)
+    // Exact rotation: YouTube -> Bilibili -> TikTok -> Instagram -> Facebook (+ intermittent MOTHERLAND)
     const combined: ShortVideo[] = [];
     const seen = new Set<string>();
     const pushShort = (s: ShortVideo | undefined) => {
       if (!s || seen.has(s.id)) return;
+      if (isIdInExclusionSet(shortsForbiddenSet, s.id, s.youtubeId)) return;
       seen.add(s.id);
       combined.push(s);
     };
     let ni = 0;
     let yi = 0;
+    let bi = 0;
     let ti = 0;
     let ii = 0;
     let fi = 0;
-    const maxShortRounds = Math.max(tkShorts.length, igShorts.length, fbShorts.length, nativeShorts.length, 1);
+    const socialShortRounds = Math.max(bbShorts.length, tkShorts.length, igShorts.length, fbShorts.length, 0);
+    const maxShortRounds =
+      socialShortRounds > 0
+        ? Math.min(Math.max(ytShorts.length, socialShortRounds), socialShortRounds + 1)
+        : Math.max(ytShorts.length, nativeShorts.length, 1);
     for (let r = 0; r < maxShortRounds; r++) {
-      const hasSocial = ti < tkShorts.length || ii < igShorts.length || fi < fbShorts.length;
-      if (yi < ytShorts.length && (hasSocial || r === 0 || (tkShorts.length === 0 && igShorts.length === 0 && fbShorts.length === 0))) {
-        pushShort(ytShorts[yi++]);
-      }
+      if (yi < ytShorts.length) pushShort(ytShorts[yi++]);
+      if (bi < bbShorts.length) pushShort(bbShorts[bi++]);
       if (ti < tkShorts.length) pushShort(tkShorts[ti++]);
       if (ii < igShorts.length) pushShort(igShorts[ii++]);
       if (fi < fbShorts.length) pushShort(fbShorts[fi++]);
-      if ((r % 2 === 1 || (maxShortRounds === 1 && r === 0)) && ni < nativeShorts.length) {
+      if ((r % 2 === 1 || (maxShortRounds === 1 && r === 0) || r === maxShortRounds - 1) && ni < nativeShorts.length) {
         pushShort(nativeShorts[ni++]);
       }
     }
-    if (tkShorts.length === 0 && igShorts.length === 0 && fbShorts.length === 0) {
-      while (yi < ytShorts.length) pushShort(ytShorts[yi++]);
-    }
+    while (ni < nativeShorts.length) pushShort(nativeShorts[ni++]);
 
     if (combined.length > 0) {
       combined
@@ -2540,7 +2759,7 @@ export const api = {
       shorts: combined,
       page,
       nextPageToken,
-      hasMore: ytHasMore || Boolean(nextPageToken) || (socialSettled.status === 'fulfilled' && Boolean(socialSettled.value?.hasMore)),
+      hasMore: true,
       quotaExceeded,
     };
   },
@@ -2577,7 +2796,8 @@ export const api = {
       return { videos: await getOfflineLongVideos() };
     }
     const qs = includeWatched ? '?includeWatched=1' : '';
-    const recentVideoSet = includeWatched ? new Set<string>() : new Set<string>(getRecentlyShownIds('video'));
+    const crossVideoExclude = getSectionExcludeIdsSet('video', false);
+    const recentVideoSet = includeWatched ? crossVideoExclude : getSectionExcludeIdsSet('video', true);
 
     const fetchNativeLong = async (): Promise<LongVideo[]> => {
       if (!isMotherlandServerAvailable()) return [];
@@ -2593,39 +2813,53 @@ export const api = {
       }
     };
 
-    const postToLongVideo = (p: Post): LongVideo => ({
-      id: p.id,
-      source: p.source,
-      videoUrl: p.mediaUrl || '',
-      thumbnailUrl: p.thumbnailUrl || '',
-      title: p.content || `${p.author?.displayName || p.source} Video`,
-      description: p.content || '',
-      duration: p.videoDuration || '0:45',
-      channel: {
-        id: p.author?.id || `${p.source}_creator`,
-        title: p.author?.displayName || p.source,
-        avatar: p.author?.avatar || '',
-        isVerified: p.author?.isVerified,
-      },
-      stats: {
-        views: p.stats?.views || 0,
-        likes: p.stats?.likes || 0,
-        comments: p.stats?.comments || 0,
-      },
-      publishedAt: p.createdAt || new Date().toISOString(),
-      tags: p.hashtags || [],
-    });
+    const postToLongVideo = (p: Post): LongVideo | null => {
+      if (!p.mediaUrl) return null;
+      const durSec = parseMediaDurationSeconds(p.videoDuration, 0);
+      if (durSec <= 120) return null;
+      return {
+        id: p.id,
+        source: p.source,
+        videoUrl: p.mediaUrl || '',
+        thumbnailUrl: p.thumbnailUrl || '',
+        title: p.content || `${p.author?.displayName || p.source} Video`,
+        description: p.content || '',
+        duration: p.videoDuration || `${Math.floor(durSec / 60)}:${String(durSec % 60).padStart(2, '0')}`,
+        channel: {
+          id: p.author?.id || `${p.source}_creator`,
+          title: p.author?.displayName || p.source,
+          avatar: p.author?.avatar || '',
+          isVerified: p.author?.isVerified,
+        },
+        stats: {
+          views: p.stats?.views || 0,
+          likes: p.stats?.likes || 0,
+          comments: p.stats?.comments || 0,
+        },
+        publishedAt: p.createdAt || new Date().toISOString(),
+        tags: p.hashtags || [],
+      };
+    };
 
     const [nativeSettled, ytSettled, socialSettled] = await Promise.allSettled([
       isMotherlandServerAvailable() ? fetchNativeLong() : Promise.resolve([] as LongVideo[]),
       directYouTubeService.getFeed({
         type: 'long',
+        bucket: 'video',
         category: 'all',
-        pageSize: 10,
+        pageSize: 16,
         signal,
         excludeIds: recentVideoSet,
+        hardExcludeIds: crossVideoExclude,
+        strictExclude: false,
+        minDurationSec: 121,
       }),
-      this.getSocialMixedFeed(1, 15, signal),
+      this.getSocialMixedFeed(1, 28, signal, {
+        bucket: 'video',
+        minDurationSec: 121,
+        excludeIds: crossVideoExclude,
+        strictExclude: false,
+      }),
     ]);
 
     if (
@@ -2636,15 +2870,22 @@ export const api = {
       throw new DOMException('Aborted', 'AbortError');
     }
 
-    let nativeList = filterPlayableVideos(nativeSettled.status === 'fulfilled' ? nativeSettled.value : []);
+    const filterLongVideoList = (list: LongVideo[]) =>
+      filterPlayableVideos(list).filter(
+        (v) =>
+          isLongDurationSeconds(v.duration, v.isLive) &&
+          !isIdInExclusionSet(crossVideoExclude, v.id, v.youtubeId)
+      );
+
+    let nativeList = filterLongVideoList(nativeSettled.status === 'fulfilled' ? nativeSettled.value : []);
     if (!includeWatched && recentVideoSet.size > 0 && nativeList.length > 1) {
       nativeList = [
-        ...nativeList.filter((v) => !recentVideoSet.has(v.youtubeId || v.id) && !recentVideoSet.has(v.id)),
-        ...nativeList.filter((v) => recentVideoSet.has(v.youtubeId || v.id) || recentVideoSet.has(v.id)),
+        ...nativeList.filter((v) => !isIdInExclusionSet(recentVideoSet, v.id, v.youtubeId)),
+        ...nativeList.filter((v) => isIdInExclusionSet(recentVideoSet, v.id, v.youtubeId)),
       ];
     }
 
-    const ytList: LongVideo[] = filterPlayableVideos(
+    const ytList: LongVideo[] = filterLongVideoList(
       ytSettled.status === 'fulfilled' ? ((ytSettled.value.items || []) as LongVideo[]) : []
     );
     const socialVideoPosts = filterPlayableVideos(
@@ -2652,9 +2893,15 @@ export const api = {
         ? (socialSettled.value?.posts || []).filter((p) => p.mediaType === 'video' && Boolean(p.mediaUrl))
         : []
     );
-    const tkList = socialVideoPosts.filter((p) => p.source === 'tiktok').map(postToLongVideo);
-    const igList = socialVideoPosts.filter((p) => p.source === 'instagram').map(postToLongVideo);
-    const fbList = socialVideoPosts.filter((p) => p.source === 'facebook').map(postToLongVideo);
+    const toSafeLongBucket = (src: PlatformSource) =>
+      socialVideoPosts
+        .filter((p) => p.source === src)
+        .map(postToLongVideo)
+        .filter((v): v is LongVideo => Boolean(v && !isIdInExclusionSet(crossVideoExclude, v.id, v.youtubeId)));
+    const bbList = toSafeLongBucket('bilibili');
+    const tkList = toSafeLongBucket('tiktok');
+    const igList = toSafeLongBucket('instagram');
+    const fbList = toSafeLongBucket('facebook');
 
     const combined: LongVideo[] = [];
     const seenIds = new Set<string>();
@@ -2662,28 +2909,34 @@ export const api = {
       if (!v) return;
       const key = v.youtubeId || v.id;
       if (!key || seenIds.has(key)) return;
+      if (!isLongDurationSeconds(v.duration, v.isLive)) return;
+      if (isIdInExclusionSet(crossVideoExclude, v.id, v.youtubeId)) return;
       seenIds.add(key);
       combined.push(v);
     };
 
-    const maxRounds = Math.max(ytList.length, tkList.length, igList.length, fbList.length, nativeList.length, 1);
+    const socialLongRounds = Math.max(bbList.length, tkList.length, igList.length, fbList.length, 0);
+    const maxRounds =
+      socialLongRounds > 0
+        ? Math.min(Math.max(ytList.length, socialLongRounds), socialLongRounds + 1)
+        : Math.max(ytList.length, nativeList.length, 1);
     let yi = 0;
+    let bi = 0;
     let ti = 0;
     let ii = 0;
     let fi = 0;
     let ni = 0;
     for (let r = 0; r < maxRounds; r++) {
-      const hasSocial = ti < tkList.length || ii < igList.length || fi < fbList.length;
-      if (yi < ytList.length && (hasSocial || r === 0 || (tkList.length === 0 && igList.length === 0 && fbList.length === 0))) {
-        pushUnique(ytList[yi++]);
-      }
+      if (yi < ytList.length) pushUnique(ytList[yi++]);
+      if (bi < bbList.length) pushUnique(bbList[bi++]);
       if (ti < tkList.length) pushUnique(tkList[ti++]);
       if (ii < igList.length) pushUnique(igList[ii++]);
       if (fi < fbList.length) pushUnique(fbList[fi++]);
-      if ((r % 2 === 1 || (maxRounds === 1 && r === 0)) && ni < nativeList.length) {
+      if ((r % 2 === 1 || (maxRounds === 1 && r === 0) || r === maxRounds - 1) && ni < nativeList.length) {
         pushUnique(nativeList[ni++]);
       }
     }
+    while (ni < nativeList.length) pushUnique(nativeList[ni++]);
 
     if (combined.length > 0) {
       if (!includeWatched) {
@@ -4113,5 +4366,368 @@ export const api = {
       body: JSON.stringify(payload),
     });
     return parseJsonOrThrow(res);
+  },
+
+  // ==========================================
+  // BOOKS & EDUCATION + MOVIES & DRAMA HUBS
+  // ==========================================
+
+  async getBooksCatalog(params: {
+    category?: BookCategory;
+    country?: EducationCountry;
+    classLevel?: EducationClassLevel;
+    q?: string;
+    page?: number;
+    suggestSeed?: number;
+  }): Promise<{ items: BookCatalogItem[]; page: number; hasMore: boolean; suggestions?: BookCatalogItem[] }> {
+    const qs = new URLSearchParams();
+    if (params.category) qs.set('category', params.category);
+    if (params.country) qs.set('country', params.country);
+    if (params.classLevel) qs.set('classLevel', params.classLevel);
+    if (params.q) qs.set('q', params.q);
+    if (params.page) qs.set('page', String(params.page));
+    if (params.suggestSeed !== undefined) qs.set('suggestSeed', String(params.suggestSeed));
+
+    try {
+      const controller = new AbortController();
+      const t = window.setTimeout(() => controller.abort(), 14000);
+      const res = await fetch(`${API_BASE}/books/catalog?${qs.toString()}`, {
+        credentials: 'include',
+        signal: controller.signal,
+      });
+      window.clearTimeout(t);
+      if (res.ok) {
+        markMotherlandServerOnline();
+        return await res.json();
+      }
+    } catch {
+      // Fallback directly to Wikisource + OpenLibrary CORS APIs if server is still waking
+    }
+
+    const qText = (params.q || '').trim() || 'রবীন্দ্রনাথ';
+    const items: BookCatalogItem[] = [];
+    try {
+      const wsRes = await fetch(
+        `https://bn.wikisource.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(qText)}&srnamespace=0&srlimit=16&format=json&origin=*`
+      );
+      if (wsRes.ok) {
+        const wsJson = await wsRes.json();
+        const hits = Array.isArray(wsJson?.query?.search) ? wsJson.query.search : [];
+        const seen = new Set<string>();
+        for (const h of hits) {
+          const base = String(h?.title || '').split('/')[0].trim();
+          if (!base || seen.has(base)) continue;
+          seen.add(base);
+          items.push({
+            id: `ws_${encodeURIComponent(base)}`,
+            source: 'wikisource',
+            title: base,
+            author: 'বাংলা উইকিসংকলন',
+            category: 'literature',
+            categoryLabel: 'বাংলা সাহিত্য',
+            language: 'bn',
+            country: 'GLOBAL',
+            summary: String(h?.snippet || '').replace(/<[^>]+>/g, '') || base,
+            pageTitle: base,
+            externalUrl: `https://bn.wikisource.org/wiki/${encodeURIComponent(base)}`,
+            readableInApp: true,
+          });
+        }
+      }
+    } catch {
+      // Ignore direct fallback failure
+    }
+    return { items, page: params.page || 1, hasMore: false, suggestions: items.slice(0, 8) };
+  },
+
+  async getBookReaderContent(params: {
+    id: string;
+    source: BookCatalogItem['source'];
+    title: string;
+    pageTitle?: string;
+    chapterTitle?: string;
+    chapterOffset?: number;
+    workKey?: string;
+    archiveId?: string;
+    textUrl?: string;
+    author?: string;
+    externalUrl?: string;
+  }): Promise<BookReaderContent> {
+    const qs = new URLSearchParams();
+    qs.set('id', params.id);
+    qs.set('source', params.source);
+    qs.set('title', params.title);
+    if (params.pageTitle) qs.set('pageTitle', params.pageTitle);
+    if (params.chapterTitle) qs.set('chapterTitle', params.chapterTitle);
+    if (params.chapterOffset && params.chapterOffset > 0) qs.set('chapterOffset', String(params.chapterOffset));
+    if (params.workKey) qs.set('workKey', params.workKey);
+    if (params.archiveId) qs.set('archiveId', params.archiveId);
+    if (params.textUrl) qs.set('textUrl', params.textUrl);
+    if (params.author) qs.set('author', params.author);
+    if (params.externalUrl) qs.set('externalUrl', params.externalUrl);
+
+    try {
+      const controller = new AbortController();
+      const t = window.setTimeout(() => controller.abort(), 16000);
+      const res = await fetch(`${API_BASE}/books/read?${qs.toString()}`, {
+        credentials: 'include',
+        signal: controller.signal,
+      });
+      window.clearTimeout(t);
+      if (res.ok) {
+        markMotherlandServerOnline();
+        return await res.json();
+      }
+    } catch {
+      // Fall back to direct CORS Wikisource fetch
+    }
+
+    const page = params.chapterTitle || params.pageTitle || params.title;
+    if (params.source === 'wikisource' && page) {
+      try {
+        const wsRes = await fetch(
+          `https://bn.wikisource.org/w/api.php?action=parse&page=${encodeURIComponent(page)}&prop=text&redirects=1&format=json&origin=*`
+        );
+        if (wsRes.ok) {
+          const wsJson = await wsRes.json();
+          const rawHtml = String(wsJson?.parse?.text?.['*'] || '');
+          const textOnly = rawHtml
+            .replace(/<script[\s\S]*?<\/script>/gi, '')
+            .replace(/<style[\s\S]*?<\/style>/gi, '')
+            .replace(/<br\s*\/?>/gi, '\n')
+            .replace(/<\/(?:p|div|h1|h2|h3|h4|li)>/gi, '\n\n')
+            .replace(/<[^>]+>/g, ' ');
+          const paras = textOnly
+            .split(/\n{2,}/)
+            .map((p) => p.replace(/[ \t]+/g, ' ').trim())
+            .filter((p) => p.length > 4);
+          return {
+            id: params.id,
+            source: 'wikisource',
+            title: params.title,
+            author: params.author || 'বাংলা উইকিসংকলন',
+            chapterTitle: page,
+            chapters: [],
+            paragraphs: paras.length > 0 ? paras : ['মূল পৃষ্ঠা থেকে রচনাটি লোড করা হচ্ছে।'],
+            externalUrl: params.externalUrl || `https://bn.wikisource.org/wiki/${encodeURIComponent(page)}`,
+            wordCount: paras.join(' ').split(/\s+/).length,
+            readMinutes: Math.max(1, Math.ceil(paras.join(' ').split(/\s+/).length / 180)),
+          };
+        }
+      } catch {
+        // Ignore fallback failure
+      }
+    }
+
+    return {
+      id: params.id,
+      source: params.source,
+      title: params.title,
+      author: params.author || 'Library',
+      chapterTitle: params.chapterTitle || 'সম্পূর্ণ বই',
+      chapters: [],
+      paragraphs: ['বইটি লোড করতে সমস্যা হয়েছে। নিচের মূল উৎসে ক্লিক করে সরাসরি পড়ুন।'],
+      externalUrl: params.externalUrl || 'https://bn.wikisource.org',
+      wordCount: 15,
+      readMinutes: 1,
+    };
+  },
+
+  async getQuranSurahs(): Promise<{ surahs: QuranSurahMeta[] }> {
+    try {
+      const res = await fetch(`${API_BASE}/quran/surahs`, { credentials: 'include' });
+      if (res.ok) {
+        markMotherlandServerOnline();
+        return await res.json();
+      }
+    } catch {
+      // Fall back to direct AlQuran Cloud metadata if backend offline
+    }
+    try {
+      const r = await fetch('https://api.alquran.cloud/v1/surah');
+      const j = await r.json();
+      const surahs: QuranSurahMeta[] = (j?.data || []).map((s: any) => ({
+        number: Number(s.number),
+        arabicName: String(s.name || ''),
+        englishName: String(s.englishName || ''),
+        bengaliName: String(s.englishName || ''),
+        meaningBengali: String(s.englishNameTranslation || ''),
+        revelationType: String(s.revelationType || '').toLowerCase() === 'medinan' ? 'মাদানী' : 'মক্কী',
+        ayahCount: Number(s.numberOfAyahs || 0),
+      }));
+      return { surahs };
+    } catch {
+      return { surahs: [] };
+    }
+  },
+
+  async getQuranSurah(surahNumber: number): Promise<QuranSurahData | null> {
+    const num = Math.min(114, Math.max(1, Math.floor(surahNumber || 1)));
+    try {
+      const res = await fetch(`${API_BASE}/quran/surah/${num}`, { credentials: 'include' });
+      if (res.ok) {
+        markMotherlandServerOnline();
+        return await res.json();
+      }
+    } catch {
+      // Direct verified mirror fallback if needed
+    }
+    try {
+      const r = await fetch(
+        `https://api.alquran.cloud/v1/surah/${num}/editions/quran-uthmani,bn.bengali,en.transliteration,ar.alafasy`
+      );
+      if (r.ok) {
+        const j = await r.json();
+        const eds: any[] = j?.data || [];
+        const uth = eds.find((e) => e?.edition?.identifier === 'quran-uthmani');
+        const bn = eds.find((e) => e?.edition?.identifier === 'bn.bengali');
+        const tr = eds.find((e) => e?.edition?.identifier === 'en.transliteration');
+        const al = eds.find((e) => e?.edition?.identifier === 'ar.alafasy');
+        if (uth?.ayahs?.length && bn?.ayahs?.length) {
+          return {
+            surah: {
+              number: num,
+              arabicName: String(uth.name || ''),
+              englishName: String(uth.englishName || `Surah ${num}`),
+              bengaliName: String(uth.englishName || `সূরা ${num}`),
+              meaningBengali: String(uth.englishNameTranslation || ''),
+              revelationType: String(uth.revelationType || '').toLowerCase() === 'medinan' ? 'মাদানী' : 'মক্কী',
+              ayahCount: uth.ayahs.length,
+            },
+            bismillahPre: num !== 1 && num !== 9,
+            ayahs: uth.ayahs.map((a: any, i: number) => ({
+              numberInSurah: Number(a.numberInSurah || i + 1),
+              globalNumber: Number(a.number || i + 1),
+              arabic: String(a.text || '').replace(/\ufeff/g, '').trim(),
+              bengaliPronunciation: String(tr?.ayahs?.[i]?.text || ''),
+              bengaliMeaning: String(bn.ayahs[i]?.text || ''),
+              audioUrl: String(
+                al?.ayahs?.[i]?.audio ||
+                  `https://cdn.islamic.network/quran/audio/128/ar.alafasy/${Number(a.number || i + 1)}.mp3`
+              ),
+            })),
+          };
+        }
+      }
+    } catch {
+      // Ignore error
+    }
+    return null;
+  },
+
+  async fetchPleasantTtsAudioUrl(
+    text: string,
+    options: {
+      lang?: 'bn' | 'en';
+      style?: string;
+      mode?: 'quran-male-bn' | 'book-expressive' | 'default';
+      signal?: AbortSignal;
+    } = {}
+  ): Promise<string | null> {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (options.signal?.aborted) return null;
+      try {
+        const res = await fetch(`${API_BASE}/tts/speak`, {
+          method: 'POST',
+          credentials: 'include',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            text,
+            lang: options.lang,
+            style: options.style,
+            mode: options.mode,
+          }),
+          signal: options.signal,
+        });
+        if (res.ok) {
+          const blob = await res.blob();
+          if (blob.size >= 64) {
+            return URL.createObjectURL(blob);
+          }
+        }
+      } catch {
+        if (options.signal?.aborted) return null;
+      }
+      if (attempt === 0) {
+        await new Promise((r) => setTimeout(r, 160));
+      }
+    }
+    return null;
+  },
+
+  async getMoviesCatalog(params: {
+    region?: MovieRegion;
+    type?: MovieFormatType;
+    genre?: MovieGenre;
+    q?: string;
+    page?: number;
+  }): Promise<{ items: MovieCatalogItem[]; suggestions: MovieCatalogItem[]; page: number; hasMore: boolean }> {
+    const qs = new URLSearchParams();
+    if (params.region) qs.set('region', params.region);
+    if (params.type) qs.set('type', params.type);
+    if (params.genre) qs.set('genre', params.genre);
+    if (params.q) qs.set('q', params.q);
+    if (params.page) qs.set('page', String(params.page));
+
+    try {
+      const controller = new AbortController();
+      const t = window.setTimeout(() => controller.abort(), 16000);
+      const res = await fetch(`${API_BASE}/movies/catalog?${qs.toString()}`, {
+        credentials: 'include',
+        signal: controller.signal,
+      });
+      window.clearTimeout(t);
+      if (res.ok) {
+        markMotherlandServerOnline();
+        return await res.json();
+      }
+    } catch {
+      // Ignore error cleanly
+    }
+    return { items: [], suggestions: [], page: params.page || 1, hasMore: false };
+  },
+
+  async getMovieDetail(params: {
+    id: string;
+    title: string;
+    source?: 'youtube' | 'dailymotion' | 'archive' | 'bilibili' | 'rutube';
+    region?: Exclude<MovieRegion, 'all' | 'kolkata_bn' | 'hindi_dub'>;
+    genre?: Exclude<MovieGenre, 'all'>;
+    contentType?: 'movie' | 'drama' | 'series';
+    channelTitle?: string;
+    thumbnailUrl?: string;
+    youtubeId?: string;
+    embedUrl?: string;
+    videoUrl?: string;
+  }): Promise<MovieDetailResult> {
+    const qs = new URLSearchParams();
+    qs.set('id', params.id);
+    qs.set('title', params.title);
+    if (params.source) qs.set('source', params.source);
+    if (params.region) qs.set('region', params.region);
+    if (params.genre) qs.set('genre', params.genre);
+    if (params.contentType) qs.set('contentType', params.contentType);
+    if (params.channelTitle) qs.set('channelTitle', params.channelTitle);
+    if (params.thumbnailUrl) qs.set('thumbnailUrl', params.thumbnailUrl);
+    if (params.youtubeId) qs.set('youtubeId', params.youtubeId);
+    if (params.embedUrl) qs.set('embedUrl', params.embedUrl);
+    if (params.videoUrl) qs.set('videoUrl', params.videoUrl);
+
+    try {
+      const controller = new AbortController();
+      const t = window.setTimeout(() => controller.abort(), 14000);
+      const res = await fetch(`${API_BASE}/movies/detail?${qs.toString()}`, {
+        credentials: 'include',
+        signal: controller.signal,
+      });
+      window.clearTimeout(t);
+      if (res.ok) {
+        markMotherlandServerOnline();
+        return await res.json();
+      }
+    } catch {
+      // Ignore error cleanly
+    }
+    return { episodes: [], related: [] };
   },
 };

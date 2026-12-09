@@ -14,6 +14,8 @@ import {
   Globe,
   CheckCircle2,
   ChevronRight,
+  Tv,
+  BookOpen,
 } from 'lucide-react';
 import { api } from '../api';
 import type {
@@ -95,6 +97,27 @@ const PLATFORM_META: Record<
     chipText: 'text-blue-400',
     badgeBg: 'bg-blue-600 text-white',
   },
+  rednote: {
+    label: 'RedNote',
+    shortLabel: 'RedNote',
+    chipBg: 'bg-rose-500/15 border-rose-500/35',
+    chipText: 'text-rose-400',
+    badgeBg: 'bg-rose-600 text-white',
+  },
+  bilibili: {
+    label: 'Bilibili',
+    shortLabel: 'Bilibili',
+    chipBg: 'bg-sky-500/15 border-sky-500/35',
+    chipText: 'text-sky-400',
+    badgeBg: 'bg-sky-600 text-white',
+  },
+  douyin: {
+    label: 'Douyin',
+    shortLabel: 'Douyin',
+    chipBg: 'bg-cyan-500/15 border-cyan-400/35',
+    chipText: 'text-cyan-300',
+    badgeBg: 'bg-zinc-900 border border-cyan-400/50 text-cyan-300',
+  },
   motherland: {
     label: 'MOTHERLAND',
     shortLabel: 'ML',
@@ -109,6 +132,9 @@ function renderPlatformIcon(source: PlatformSource, size = 'w-3 h-3') {
   if (source === 'tiktok') return <Music2 className={`${size} text-cyan-400 flex-shrink-0`} />;
   if (source === 'instagram') return <Camera className={`${size} text-pink-400 flex-shrink-0`} />;
   if (source === 'facebook') return <Globe className={`${size} text-blue-400 flex-shrink-0`} />;
+  if (source === 'rednote') return <BookOpen className={`${size} text-rose-400 flex-shrink-0`} />;
+  if (source === 'bilibili') return <Tv className={`${size} text-sky-400 flex-shrink-0`} />;
+  if (source === 'douyin') return <Flame className={`${size} text-cyan-300 flex-shrink-0`} />;
   return <Shield className={`${size} text-emerald-400 flex-shrink-0`} />;
 }
 
@@ -446,6 +472,9 @@ export const SearchModal: React.FC<SearchModalProps> = ({
       tiktok: { accounts: 0, videos: 0 },
       instagram: { accounts: 0, videos: 0 },
       facebook: { accounts: 0, videos: 0 },
+      rednote: { accounts: 0, videos: 0 },
+      bilibili: { accounts: 0, videos: 0 },
+      douyin: { accounts: 0, videos: 0 },
       motherland: { accounts: 0, videos: 0 },
     };
     for (const a of accounts) {
@@ -633,7 +662,7 @@ export const SearchModal: React.FC<SearchModalProps> = ({
               >
                 সব প্ল্যাটফর্ম
               </button>
-              {(['youtube', 'tiktok', 'instagram', 'facebook', 'motherland'] as PlatformSource[]).map(
+              {(['youtube', 'bilibili', 'tiktok', 'instagram', 'facebook', 'motherland'] as PlatformSource[]).map(
                 (src) => {
                   const meta = PLATFORM_META[src];
                   const stats = platformCountsSummary[src];
@@ -677,7 +706,7 @@ export const SearchModal: React.FC<SearchModalProps> = ({
                 সব প্ল্যাটফর্মে একসাথে সার্চ করুন
               </p>
               <p className="max-w-xs mx-auto">
-                YouTube, TikTok, Instagram, Facebook ও MOTHERLAND — যেকোনো নাম বা বিষয় লিখে ভিডিও এবং অ্যাকাউন্ট খুঁজুন।
+                YouTube, TikTok, Instagram, Facebook, RedNote, Bilibili, Douyin ও MOTHERLAND — যেকোনো নাম বা বিষয় লিখে ভিডিও এবং অ্যাকাউন্ট খুঁজুন।
               </p>
             </div>
           ) : loading && !hasAnyResults ? (
@@ -719,7 +748,7 @@ export const SearchModal: React.FC<SearchModalProps> = ({
 
                     {platformFilter === 'all' && (
                       <div className="flex items-center gap-1 flex-wrap">
-                        {(['youtube', 'tiktok', 'instagram', 'facebook', 'motherland'] as PlatformSource[])
+                        {(['youtube', 'tiktok', 'instagram', 'facebook', 'rednote', 'bilibili', 'douyin', 'motherland'] as PlatformSource[])
                           .filter((s) => platformCountsSummary[s].accounts > 0)
                           .map((s) => (
                             <span
@@ -753,6 +782,7 @@ export const SearchModal: React.FC<SearchModalProps> = ({
                               <img
                                 src={acc.avatar}
                                 alt={acc.displayName}
+                                referrerPolicy="no-referrer"
                                 className="w-11 h-11 rounded-xl object-cover bg-black/20"
                               />
                             ) : (
@@ -825,7 +855,7 @@ export const SearchModal: React.FC<SearchModalProps> = ({
 
                     {platformFilter === 'all' && (
                       <div className="flex items-center gap-1 flex-wrap">
-                        {(['youtube', 'tiktok', 'instagram', 'facebook', 'motherland'] as PlatformSource[])
+                        {(['youtube', 'tiktok', 'instagram', 'facebook', 'rednote', 'bilibili', 'douyin', 'motherland'] as PlatformSource[])
                           .filter((s) => platformCountsSummary[s].videos > 0)
                           .map((s) => (
                             <span
@@ -859,6 +889,7 @@ export const SearchModal: React.FC<SearchModalProps> = ({
                               <img
                                 src={v.thumbnailUrl}
                                 alt={v.title}
+                                referrerPolicy="no-referrer"
                                 className="w-full h-full object-cover"
                               />
                             ) : null}
@@ -919,6 +950,7 @@ export const SearchModal: React.FC<SearchModalProps> = ({
                             <img
                               src={s.thumbnailUrl}
                               alt={s.title}
+                              referrerPolicy="no-referrer"
                               className="w-full h-full object-cover"
                             />
                           ) : null}

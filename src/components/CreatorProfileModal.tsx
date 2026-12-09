@@ -16,6 +16,8 @@ import {
   Music2,
   Camera,
   Globe,
+  Tv,
+  BookOpen,
 } from 'lucide-react';
 import { api } from '../api';
 import type { LongVideo, PlatformSource, Post, ShortVideo, UserProfile } from '../types';
@@ -86,7 +88,7 @@ export const CreatorProfileModal: React.FC<CreatorProfileModalProps> = ({
 
   const [socialCreator, setSocialCreator] = useState<{
     id: string;
-    source: 'tiktok' | 'instagram' | 'facebook';
+    source: 'tiktok' | 'instagram' | 'facebook' | 'rednote' | 'bilibili' | 'douyin';
     displayName: string;
     username: string;
     avatar: string;
@@ -112,7 +114,7 @@ export const CreatorProfileModal: React.FC<CreatorProfileModalProps> = ({
       comments: number;
       shares: number;
       createdAt: string;
-      source: 'tiktok' | 'instagram' | 'facebook';
+      source: 'tiktok' | 'instagram' | 'facebook' | 'rednote' | 'bilibili' | 'douyin';
     }>
   >([]);
 
@@ -242,7 +244,14 @@ export const CreatorProfileModal: React.FC<CreatorProfileModalProps> = ({
           setLoadError(err?.message || 'Unable to load YouTube channel details.');
           setLoading(false);
         });
-    } else if (target.source === 'tiktok' || target.source === 'instagram' || target.source === 'facebook') {
+    } else if (
+      target.source === 'tiktok' ||
+      target.source === 'instagram' ||
+      target.source === 'facebook' ||
+      target.source === 'rednote' ||
+      target.source === 'bilibili' ||
+      target.source === 'douyin'
+    ) {
       setYtChannel(null);
       setYtVideos([]);
       setYtSmallVideos([]);
@@ -508,6 +517,12 @@ export const CreatorProfileModal: React.FC<CreatorProfileModalProps> = ({
               <Camera className="w-4 h-4 text-amber-400 shrink-0" />
             ) : target.source === 'facebook' ? (
               <Globe className="w-4 h-4 text-blue-400 shrink-0" />
+            ) : target.source === 'rednote' ? (
+              <BookOpen className="w-4 h-4 text-rose-400 shrink-0" />
+            ) : target.source === 'bilibili' ? (
+              <Tv className="w-4 h-4 text-sky-400 shrink-0" />
+            ) : target.source === 'douyin' ? (
+              <Flame className="w-4 h-4 text-cyan-300 shrink-0" />
             ) : (
               <Youtube className="w-4 h-4 text-red-500 shrink-0" />
             )}
@@ -520,7 +535,13 @@ export const CreatorProfileModal: React.FC<CreatorProfileModalProps> = ({
                     ? 'Instagram Creator'
                     : target.source === 'facebook'
                       ? 'Facebook Creator'
-                      : 'YouTube Channel'}
+                      : target.source === 'rednote'
+                        ? 'RedNote Creator'
+                        : target.source === 'bilibili'
+                          ? 'Bilibili UP Creator'
+                          : target.source === 'douyin'
+                            ? 'Douyin Creator'
+                            : 'YouTube Channel'}
             </span>
           </div>
           <button
@@ -739,14 +760,26 @@ export const CreatorProfileModal: React.FC<CreatorProfileModalProps> = ({
                             ? 'bg-[var(--accent-primary-soft)] text-[var(--accent-primary)] border-[var(--accent-primary-border)]'
                             : target.source === 'facebook'
                               ? 'bg-blue-500/10 text-blue-400 border-blue-500/30'
-                              : 'bg-red-500/10 text-red-400 border-red-500/30'
+                              : target.source === 'rednote'
+                                ? 'bg-rose-500/10 text-rose-400 border-rose-500/30'
+                                : target.source === 'bilibili'
+                                  ? 'bg-sky-500/10 text-sky-400 border-sky-500/30'
+                                  : target.source === 'douyin'
+                                    ? 'bg-cyan-500/10 text-cyan-300 border-cyan-500/30'
+                                    : 'bg-red-500/10 text-red-400 border-red-500/30'
                         }`}
                       >
                         {isMotherland
                           ? 'MOTHERLAND Creator'
                           : target.source === 'facebook'
                             ? 'Facebook Creator'
-                            : 'YouTube Channel'}
+                            : target.source === 'rednote'
+                              ? 'RedNote Creator'
+                              : target.source === 'bilibili'
+                                ? 'Bilibili Creator'
+                                : target.source === 'douyin'
+                                  ? 'Douyin Creator'
+                                  : 'YouTube Channel'}
                       </span>
                     </div>
 
@@ -876,7 +909,11 @@ export const CreatorProfileModal: React.FC<CreatorProfileModalProps> = ({
                             ? 'bg-blue-600 hover:bg-blue-500 text-white'
                             : target.source === 'tiktok'
                               ? 'bg-pink-600 hover:bg-pink-500 text-white'
-                              : 'bg-[var(--accent-primary)] hover:bg-[var(--accent-primary-hover)] text-[var(--accent-primary-contrast)]'
+                              : target.source === 'bilibili'
+                                ? 'bg-sky-600 hover:bg-sky-500 text-white'
+                                : target.source === 'rednote'
+                                  ? 'bg-rose-600 hover:bg-rose-500 text-white'
+                                  : 'bg-[var(--accent-primary)] hover:bg-[var(--accent-primary-hover)] text-[var(--accent-primary-contrast)]'
                       }`}
                     >
                       {socialFollowing ? <UserCheck className="w-4 h-4" /> : <UserPlus className="w-4 h-4" />}
@@ -896,7 +933,13 @@ export const CreatorProfileModal: React.FC<CreatorProfileModalProps> = ({
                             ? 'TikTok'
                             : target.source === 'instagram'
                               ? 'Instagram'
-                              : 'Facebook'}
+                              : target.source === 'facebook'
+                                ? 'Facebook'
+                                : target.source === 'rednote'
+                                  ? 'RedNote'
+                                  : target.source === 'bilibili'
+                                    ? 'Bilibili'
+                                    : 'Douyin'}
                         </span>
                       </a>
                     )}
@@ -910,10 +953,13 @@ export const CreatorProfileModal: React.FC<CreatorProfileModalProps> = ({
                 </div>
               )}
 
-              {/* External Social Creator Stats & Clickable Video Library (TikTok, Instagram, Facebook) */}
+              {/* External Social Creator Stats & Clickable Video Library (TikTok, Instagram, Facebook, RedNote, Bilibili, Douyin) */}
               {isExternalSocial && (
                 <div className="space-y-3 pt-2 border-t border-[var(--border-subtle)]">
-                  {target.source === 'facebook' && (
+                  {(target.source === 'facebook' ||
+                    target.source === 'bilibili' ||
+                    target.source === 'rednote' ||
+                    target.source === 'douyin') && (
                     <div className="grid grid-cols-3 gap-2 text-center">
                       <div className="p-2.5 rounded-xl bg-[var(--bg-surface-alt)] border border-[var(--border-subtle)]">
                         <span className="text-sm font-extrabold text-[var(--text-primary)] block tabular-nums">
@@ -966,7 +1012,13 @@ export const CreatorProfileModal: React.FC<CreatorProfileModalProps> = ({
                             ? 'TikTok'
                             : target.source === 'instagram'
                               ? 'Instagram'
-                              : 'Facebook'}
+                              : target.source === 'facebook'
+                                ? 'Facebook'
+                                : target.source === 'rednote'
+                                  ? 'RedNote'
+                                  : target.source === 'bilibili'
+                                    ? 'Bilibili'
+                                    : 'Douyin'}
                         </span>
                       </a>
                     ) : null
@@ -1010,7 +1062,30 @@ export const CreatorProfileModal: React.FC<CreatorProfileModalProps> = ({
                               },
                               createdAt: item.createdAt,
                             }));
-                            if (onPlayShort) {
+                            if ((vid.durationSeconds || 0) > 120 && onPlayVideo) {
+                              onClose();
+                              onPlayVideo({
+                                id: vid.id,
+                                source: vid.source,
+                                videoUrl: vid.videoUrl,
+                                thumbnailUrl: vid.thumbnailUrl,
+                                title: vid.title,
+                                description: vid.title,
+                                duration: vid.duration,
+                                channel: {
+                                  id: socialCreator?.id || target.userId || displayName,
+                                  title: displayName,
+                                  avatar,
+                                  isVerified: Boolean(socialCreator?.isVerified),
+                                },
+                                stats: {
+                                  views: vid.views || 0,
+                                  likes: vid.likes || 0,
+                                  comments: vid.comments || 0,
+                                },
+                                publishedAt: 'Recently',
+                              });
+                            } else if (onPlayShort) {
                               onClose();
                               onPlayShort(shortsList, idx);
                             } else if (onPlayVideo) {
@@ -1038,7 +1113,9 @@ export const CreatorProfileModal: React.FC<CreatorProfileModalProps> = ({
                               });
                             }
                           }}
-                          className="group relative aspect-[9/14] rounded-2xl overflow-hidden bg-black border border-[var(--border-subtle)] hover:border-[var(--accent-primary-border)] text-left cursor-pointer"
+                          className={`group relative ${
+                            vid.aspectRatio === '16:9' ? 'aspect-video' : 'aspect-[9/14]'
+                          } rounded-2xl overflow-hidden bg-black border border-[var(--border-subtle)] hover:border-[var(--accent-primary-border)] text-left cursor-pointer`}
                         >
                           {vid.thumbnailUrl ? (
                             <img

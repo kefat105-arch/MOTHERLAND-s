@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState, useCallback } from 'react';
-import { Flame, ChevronRight, Loader2, RefreshCw, VolumeX, Youtube, Music2, Camera, Globe, Shield } from 'lucide-react';
+import { Flame, ChevronRight, Loader2, RefreshCw, VolumeX, Youtube, Music2, Camera, Globe, Shield, Tv, BookOpen } from 'lucide-react';
 import type { ShortVideo } from '../types';
 import { TranslatableText } from './common/ExpandableTranslatableText';
 import {
@@ -80,6 +80,7 @@ const ShortPreviewCard: React.FC<ShortPreviewCardProps> = ({
         <img
           src={resolvedThumb || short.thumbnailUrl}
           alt={short.title}
+          referrerPolicy="no-referrer"
           loading="lazy"
           className={`w-full h-full object-cover group-hover:scale-105 transition-all duration-300 ${
             isActivePreview && previewReady ? 'opacity-0' : 'opacity-100'
@@ -151,6 +152,18 @@ const ShortPreviewCard: React.FC<ShortPreviewCardProps> = ({
         ) : short.source === 'facebook' ? (
           <>
             <Globe className="w-2.5 h-2.5 text-blue-400" /> Facebook
+          </>
+        ) : short.source === 'rednote' ? (
+          <>
+            <BookOpen className="w-2.5 h-2.5 text-rose-400" /> RedNote
+          </>
+        ) : short.source === 'bilibili' ? (
+          <>
+            <Tv className="w-2.5 h-2.5 text-sky-400" /> Bilibili
+          </>
+        ) : short.source === 'douyin' ? (
+          <>
+            <Flame className="w-2.5 h-2.5 text-cyan-300" /> Douyin
           </>
         ) : (
           <>

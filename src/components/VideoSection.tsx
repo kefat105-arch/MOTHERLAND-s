@@ -14,7 +14,6 @@ import {
   Bookmark,
   MoreHorizontal,
   Radio,
-  Flame,
   Upload,
   Check,
   ChevronDown,
@@ -32,6 +31,9 @@ import {
   Music2,
   Camera,
   Globe,
+  Tv,
+  BookOpen,
+  Flame,
 } from 'lucide-react';
 import {
   saveVideoOffline,
@@ -41,7 +43,6 @@ import {
   useOfflineMediaSrc,
   normalizeMediaKey,
   getOfflineLongVideos,
-  getOfflineShorts,
 } from '../services/offlineVideoEngine';
 import { VideoVoiceLanguageMenuItem } from './video/VideoVoiceMenuSection';
 
@@ -53,69 +54,8 @@ const OfflineMediaImage: React.FC<{
 }> = ({ src, alt, className, loading = 'lazy' }) => {
   const resolved = useOfflineMediaSrc(src, false);
   if (!resolved) return null;
-  return <img src={resolved} alt={alt} className={className} loading={loading} />;
+  return <img src={resolved} alt={alt} referrerPolicy="no-referrer" className={className} loading={loading} />;
 };
-
-function mapFeedItemToShort(item: any): ShortVideo {
-  const isMotherland =
-    item?.source === 'motherland' ||
-    (Boolean(item?.videoUrl) && !item?.youtubeId) ||
-    Boolean(item?.creator);
-  if (isMotherland) {
-    return {
-      id: item.id,
-      source: item.source || 'motherland',
-      youtubeId: item.youtubeId,
-      videoUrl: item.videoUrl || '',
-      thumbnailUrl: item.thumbnailUrl || '',
-      title: item.title || 'MOTHERLAND Short',
-      caption: item.caption || item.description || '',
-      durationSeconds: typeof item.durationSeconds === 'number' ? item.durationSeconds : 30,
-      aspectRatio: item.aspectRatio || '9:16',
-      hashtags: Array.isArray(item.hashtags) ? item.hashtags : ['Shorts'],
-      creator: item.creator || {
-        id: item.channel?.id || 'motherland',
-        name: item.channel?.title || 'Creator',
-        username: (item.channel?.title || 'creator').toLowerCase().replace(/\s+/g, '_'),
-        avatar: item.channel?.avatar || '',
-        isVerified: true,
-      },
-      stats: {
-        likes: item.stats?.likes || 0,
-        comments: item.stats?.comments || 0,
-        shares: item.stats?.shares || 0,
-        views: item.stats?.views || 0,
-      },
-      createdAt: item.createdAt || item.publishedAt || 'Recently',
-    };
-  }
-  return {
-    id: item.id,
-    source: 'youtube',
-    youtubeId: item.youtubeId,
-    videoUrl: '',
-    thumbnailUrl: item.thumbnailUrl,
-    title: item.title,
-    caption: item.description,
-    durationSeconds: item.durationSeconds,
-    aspectRatio: '9:16',
-    hashtags: ['Shorts'],
-    creator: {
-      id: item.channel?.id || 'yt',
-      name: item.channel?.title || 'Creator',
-      username: (item.channel?.title || 'creator').toLowerCase().replace(/\s+/g, '_'),
-      avatar: item.channel?.avatar || '',
-      isVerified: true,
-    },
-    stats: {
-      likes: item.stats?.likes || 0,
-      comments: item.stats?.comments || 0,
-      shares: 0,
-      views: item.stats?.views || 0,
-    },
-    createdAt: item.publishedAt || 'Recently',
-  };
-}
 import { api } from '../api';
 import type { PlatformSource, ShortVideo, LongVideo, Post, UserProfile } from '../types';
 import { useBackHandler } from '../hooks/useBackNavigation';
@@ -131,6 +71,10 @@ import {
 import {
   filterUnsuppressed,
   getRecentlyShownIds,
+  getSectionExcludeIdsSet,
+  isIdInExclusionSet,
+  isLongDurationSeconds,
+  parseMediaDurationSeconds,
   recordShownFeedIds,
   rotateSessionSeed,
   WATCH_SUPPRESSED_EVENT,
@@ -177,7 +121,10 @@ interface VideoSectionProps {
   refreshSignal?: number;
 }
 
-function socialPostToLongVideo(p: Post): LongVideo {
+function socialPostToLongVideo(p: Post): LongVideo | null {
+  if (!p.mediaUrl) return null;
+  const durSec = parseMediaDurationSeconds(p.videoDuration, 0);
+  if (durSec <= 120) return null;
   return {
     id: p.id,
     source: p.source,
@@ -185,7 +132,7 @@ function socialPostToLongVideo(p: Post): LongVideo {
     thumbnailUrl: p.thumbnailUrl || '',
     title: p.content || `${p.author?.displayName || p.source} Video`,
     description: p.content || '',
-    duration: p.videoDuration || '0:45',
+    duration: p.videoDuration || `${Math.floor(durSec / 60)}:${String(durSec % 60).padStart(2, '0')}`,
     channel: {
       id: p.author?.id || `${p.source}_creator`,
       title: p.author?.displayName || p.source,
@@ -202,35 +149,52 @@ function socialPostToLongVideo(p: Post): LongVideo {
   };
 }
 
+function filterStrictLongVideos(list: LongVideo[]): LongVideo[] {
+  const crossExclude = getSectionExcludeIdsSet('video', false);
+  return filterPlayableVideos(filterUnsuppressed(list)).filter(
+    (v) =>
+      isLongDurationSeconds(v.duration, v.isLive) &&
+      !isIdInExclusionSet(crossExclude, v.id, v.youtubeId)
+  );
+}
+
 function interleaveAllPlatformVideos(
   ytItems: LongVideo[],
   socialPosts: Post[],
   extraVideos: LongVideo[] = []
 ): LongVideo[] {
   const recentSet = new Set(getRecentlyShownIds('video'));
+  const crossExclude = getSectionExcludeIdsSet('video', false);
   const socialVideos = (socialPosts || [])
     .filter((p) => p.mediaType === 'video' && Boolean(p.mediaUrl))
-    .map(socialPostToLongVideo);
+    .map(socialPostToLongVideo)
+    .filter((v): v is LongVideo => Boolean(v && !isIdInExclusionSet(crossExclude, v.id, v.youtubeId)));
 
-  const ytBucket: LongVideo[] = [...ytItems, ...extraVideos.filter((v) => v.source === 'youtube')];
+  const safeExtra = filterStrictLongVideos(extraVideos);
+  const safeYt = filterStrictLongVideos(ytItems);
+  const ytBucket: LongVideo[] = [...safeYt, ...safeExtra.filter((v) => v.source === 'youtube')];
+  const bbBucket: LongVideo[] = [
+    ...socialVideos.filter((v) => v.source === 'bilibili'),
+    ...safeExtra.filter((v) => v.source === 'bilibili'),
+  ];
   const tkBucket: LongVideo[] = [
     ...socialVideos.filter((v) => v.source === 'tiktok'),
-    ...extraVideos.filter((v) => v.source === 'tiktok'),
+    ...safeExtra.filter((v) => v.source === 'tiktok'),
   ];
   const igBucket: LongVideo[] = [
     ...socialVideos.filter((v) => v.source === 'instagram'),
-    ...extraVideos.filter((v) => v.source === 'instagram'),
+    ...safeExtra.filter((v) => v.source === 'instagram'),
   ];
   const fbBucket: LongVideo[] = [
     ...socialVideos.filter((v) => v.source === 'facebook'),
-    ...extraVideos.filter((v) => v.source === 'facebook'),
+    ...safeExtra.filter((v) => v.source === 'facebook'),
   ];
-  const rawNative = extraVideos.filter((v) => v.source === 'motherland');
+  const rawNative = safeExtra.filter((v) => v.source === 'motherland');
   const nativeBucket =
     recentSet.size > 0 && rawNative.length > 1
       ? [
-          ...rawNative.filter((v) => !recentSet.has(v.youtubeId || v.id) && !recentSet.has(v.id)),
-          ...rawNative.filter((v) => recentSet.has(v.youtubeId || v.id) || recentSet.has(v.id)),
+          ...rawNative.filter((v) => !isIdInExclusionSet(recentSet, v.id, v.youtubeId)),
+          ...rawNative.filter((v) => isIdInExclusionSet(recentSet, v.id, v.youtubeId)),
         ]
       : rawNative;
 
@@ -245,21 +209,30 @@ function interleaveAllPlatformVideos(
   };
 
   let yi = 0;
+  let bi = 0;
   let ti = 0;
   let ii = 0;
   let fi = 0;
   let ni = 0;
-  const maxRounds = Math.max(ytBucket.length, tkBucket.length, igBucket.length, fbBucket.length, nativeBucket.length, 1);
+  const socialRounds = Math.max(
+    bbBucket.length,
+    tkBucket.length,
+    igBucket.length,
+    fbBucket.length,
+    0
+  );
+  const maxRounds =
+    socialRounds > 0
+      ? Math.min(Math.max(ytBucket.length, socialRounds), socialRounds + 1)
+      : Math.max(ytBucket.length, nativeBucket.length, 1);
 
+  // Strict sequence: YouTube -> Bilibili -> TikTok -> Instagram -> Facebook (+ intermittent MOTHERLAND)
   for (let r = 0; r < maxRounds; r++) {
-    const hasSocial = ti < tkBucket.length || ii < igBucket.length || fi < fbBucket.length;
-    if (yi < ytBucket.length && (hasSocial || r === 0 || (tkBucket.length === 0 && igBucket.length === 0 && fbBucket.length === 0))) {
-      pushUnique(ytBucket[yi++]);
-    }
+    if (yi < ytBucket.length) pushUnique(ytBucket[yi++]);
+    if (bi < bbBucket.length) pushUnique(bbBucket[bi++]);
     if (ti < tkBucket.length) pushUnique(tkBucket[ti++]);
     if (ii < igBucket.length) pushUnique(igBucket[ii++]);
     if (fi < fbBucket.length) pushUnique(fbBucket[fi++]);
-    // Interleave native MOTHERLAND videos intermittently when available
     if ((r % 2 === 1 || (maxRounds === 1 && r === 0)) && ni < nativeBucket.length) {
       pushUnique(nativeBucket[ni++]);
     }
@@ -267,7 +240,7 @@ function interleaveAllPlatformVideos(
   while (ni < nativeBucket.length) {
     pushUnique(nativeBucket[ni++]);
   }
-  return filterPlayableVideos(result);
+  return filterStrictLongVideos(result);
 }
 
 function filterSocialForCategory(posts: Post[], categoryId: string): Post[] {
@@ -356,17 +329,11 @@ export const VideoSection: React.FC<VideoSectionProps> = ({
   const [liveSearchQuery, setLiveSearchQuery] = useState('');
   const [isLoadingMoreLive, setIsLoadingMoreLive] = useState(false);
 
-  // Feeds State (Zero autoplay on homepage load)
-  const filterEligibleShorts = (list: ShortVideo[]) =>
-    filterPlayableVideos(filterUnsuppressed(list)).filter((s) =>
-      typeof s.durationSeconds === 'number'
-        ? s.durationSeconds > 0 && s.durationSeconds <= 180
-        : s.source !== 'youtube'
-    );
-
-  const [shortsCarousel, setShortsCarousel] = useState<ShortVideo[]>(() => filterEligibleShorts(initialShorts));
+  // Feeds State (Strictly large >120s widescreen videos; zero overlapping Shorts shelf)
+  void initialShorts;
+  void onOpenShortsPlayer;
   const [longVideosList, setLongVideosList] = useState<LongVideo[]>(() =>
-    filterPlayableVideos(filterUnsuppressed(initialLongVideos))
+    filterStrictLongVideos(initialLongVideos)
   );
   const [longPage, setLongPage] = useState(1);
   const [nextPageToken, setNextPageToken] = useState<string | null>(null);
@@ -468,7 +435,7 @@ export const VideoSection: React.FC<VideoSectionProps> = ({
 
   // Sync newly uploaded MOTHERLAND long videos cleanly without disturbing 4-platform rotation
   useEffect(() => {
-    const unsuppressed = filterPlayableVideos(filterUnsuppressed(initialLongVideos));
+    const unsuppressed = filterStrictLongVideos(initialLongVideos);
     if (unsuppressed.length > 0) {
       setLongVideosList((prev) => {
         if (prev.length === 0) return unsuppressed;
@@ -481,24 +448,9 @@ export const VideoSection: React.FC<VideoSectionProps> = ({
     }
   }, [initialLongVideos]);
 
-  useEffect(() => {
-    const unsuppressed = filterEligibleShorts(initialShorts);
-    if (unsuppressed.length > 0) {
-      setShortsCarousel((prev) => {
-        if (prev.length === 0) return unsuppressed;
-        const existingIds = new Set(prev.map((s) => s.youtubeId || s.id));
-        const newNative = unsuppressed.filter(
-          (s) => s.source === 'motherland' && !existingIds.has(s.youtubeId || s.id)
-        );
-        return newNative.length > 0 ? [...newNative, ...prev] : prev;
-      });
-    }
-  }, [initialShorts]);
-
-  // Live prune suppressed or broken videos & shorts immediately
+  // Live prune suppressed or broken videos immediately
   useEffect(() => {
     const onSuppressed = () => {
-      setShortsCarousel((prev) => filterPlayableVideos(filterUnsuppressed(prev)));
       setLongVideosList((prev) =>
         filterUnsuppressed(prev).length === prev.length
           ? prev
@@ -512,7 +464,6 @@ export const VideoSection: React.FC<VideoSectionProps> = ({
     const onBroken = (event: Event) => {
       const detail = (event as CustomEvent<BrokenVideoDetail>).detail;
       if (!detail) return;
-      setShortsCarousel((prev) => prev.filter((s) => !matchesBrokenVideoDetail(s, detail)));
       setLongVideosList((prev) => prev.filter((v) => !matchesBrokenVideoDetail(v, detail)));
       setLiveStreams((prev) => prev.filter((v) => !matchesBrokenVideoDetail(v, detail)));
     };
@@ -588,12 +539,28 @@ export const VideoSection: React.FC<VideoSectionProps> = ({
   const refreshRecommendationsOnly = useCallback(async () => {
     setIsRefreshingFeed(true);
     rotateSessionSeed();
+    const excludeSet = getSectionExcludeIdsSet('video', true);
     try {
-      const [localLong, ytLong, socialMix, mixedShorts] = await Promise.all([
+      const [localLong, ytLong, socialMix] = await Promise.all([
         api.getLongVideos(false).catch(() => ({ videos: initialLongVideos })),
-        api.getYouTubeFeed({ type: 'long', category: selectedCategory, page: 1, pageSize: 12 }).catch(() => ({ items: [] })),
-        api.getSocialMixedFeed(1, 15).catch(() => ({ posts: [] as Post[], creators: [], hasMore: false })),
-        api.getShorts(false, 1, 16).catch(() => ({ shorts: [] as ShortVideo[] })),
+        api
+          .getYouTubeFeed({
+            type: 'long',
+            bucket: 'video',
+            category: selectedCategory,
+            page: 1,
+            pageSize: 12,
+            minDurationSec: 121,
+          })
+          .catch(() => ({ items: [] })),
+        api
+          .getSocialMixedFeed(1, 20, undefined, {
+            bucket: 'video',
+            minDurationSec: 121,
+            excludeIds: excludeSet,
+            strictExclude: true,
+          })
+          .catch(() => ({ posts: [] as Post[], creators: [], hasMore: false })),
       ]);
       const catSocial = filterSocialForCategory(socialMix.posts || [], selectedCategory);
       const merged = interleaveAllPlatformVideos(
@@ -602,7 +569,7 @@ export const VideoSection: React.FC<VideoSectionProps> = ({
         selectedCategory === 'all' ? localLong.videos || [] : []
       );
       if (merged.length > 0) {
-        const cleaned = filterPlayableVideos(filterUnsuppressed(merged));
+        const cleaned = filterStrictLongVideos(merged);
         if (watchingVideo && !cleaned.some((v) => v.id === watchingVideo.id || (watchingVideo.youtubeId && v.youtubeId === watchingVideo.youtubeId))) {
           cleaned.unshift(watchingVideo);
         }
@@ -610,12 +577,6 @@ export const VideoSection: React.FC<VideoSectionProps> = ({
         setNextPageToken((ytLong as any).nextPageToken || null);
         setHasMoreVideos(Boolean((ytLong as any).nextPageToken) || (ytLong as any).hasMore !== false);
         recordShownFeedIds('video', cleaned.map((v) => v.youtubeId || v.id));
-      }
-      if (Array.isArray(mixedShorts.shorts) && mixedShorts.shorts.length > 0) {
-        const freshMixed = filterEligibleShorts(mixedShorts.shorts);
-        if (freshMixed.length > 0) {
-          setShortsCarousel(freshMixed);
-        }
       }
     } finally {
       setIsRefreshingFeed(false);
@@ -633,10 +594,9 @@ export const VideoSection: React.FC<VideoSectionProps> = ({
   useEffect(() => {
     if (isOnline) return;
     let active = true;
-    void Promise.all([getOfflineLongVideos(), getOfflineShorts()]).then(([offLong, offShorts]) => {
+    void getOfflineLongVideos().then((offLong) => {
       if (!active) return;
       if (offLong.length > 0) setLongVideosList(offLong);
-      if (offShorts.length > 0) setShortsCarousel(offShorts);
     });
     return () => {
       active = false;
@@ -663,16 +623,26 @@ export const VideoSection: React.FC<VideoSectionProps> = ({
       }
 
       try {
+        const excludeSet = getSectionExcludeIdsSet('video', true);
         const [longRes, socialRes] = await Promise.all([
           api
             .getYouTubeFeed({
               type: 'long',
+              bucket: 'video',
               category: 'all',
               page: 1,
               pageSize: 12,
+              minDurationSec: 121,
             })
             .catch(() => ({ items: [], nextPageToken: null, hasMore: true })),
-          api.getSocialMixedFeed(1, 15).catch(() => ({ posts: [] as Post[], creators: [], hasMore: false })),
+          api
+            .getSocialMixedFeed(1, 28, undefined, {
+              bucket: 'video',
+              minDurationSec: 121,
+              excludeIds: excludeSet,
+              strictExclude: false,
+            })
+            .catch(() => ({ posts: [] as Post[], creators: [], hasMore: false })),
         ]);
         if (mounted) {
           const combined = interleaveAllPlatformVideos(
@@ -681,7 +651,7 @@ export const VideoSection: React.FC<VideoSectionProps> = ({
             initialLongVideos
           );
           if (combined.length > 0) {
-            const filteredLong = filterPlayableVideos(filterUnsuppressed(combined));
+            const filteredLong = filterStrictLongVideos(combined);
             setLongVideosList(filteredLong);
             recordShownFeedIds('video', filteredLong.map((v) => v.youtubeId || v.id));
             setNextPageToken(longRes.nextPageToken || null);
@@ -699,23 +669,6 @@ export const VideoSection: React.FC<VideoSectionProps> = ({
         }
       } catch {
         // Keep initial MOTHERLAND videos
-      }
-
-      try {
-        const shortsRes = await api.getShorts(false, 1, 16);
-        if (mounted && Array.isArray(shortsRes.shorts) && shortsRes.shorts.length > 0) {
-          const freshShorts = filterEligibleShorts(shortsRes.shorts);
-          setShortsCarousel((prev) => {
-            if (freshShorts.length >= 6) return freshShorts;
-            const seen = new Set(freshShorts.map((s) => s.youtubeId || s.id));
-            return [
-              ...freshShorts,
-              ...filterEligibleShorts(prev).filter((s) => !seen.has(s.youtubeId || s.id)),
-            ];
-          });
-        }
-      } catch {
-        // Keep initial MOTHERLAND shorts
       }
     }
 
@@ -835,17 +788,27 @@ export const VideoSection: React.FC<VideoSectionProps> = ({
     if (isWatchPageOpen) onMinimizeWatch();
 
     try {
+      const excludeSet = getSectionExcludeIdsSet('video', true);
       const [feedRes, socialRes] = await Promise.all([
         api
           .getYouTubeFeed({
             type: 'long',
+            bucket: 'video',
             category: cat.id,
             page: 1,
             pageSize: 12,
             signal: controller.signal,
+            minDurationSec: 121,
           })
           .catch(() => ({ items: [], nextPageToken: null, hasMore: true })),
-        api.getSocialMixedFeed(1, 15, controller.signal).catch(() => ({ posts: [] as Post[], creators: [], hasMore: false })),
+        api
+          .getSocialMixedFeed(1, 20, controller.signal, {
+            bucket: 'video',
+            minDurationSec: 121,
+            excludeIds: excludeSet,
+            strictExclude: false,
+          })
+          .catch(() => ({ posts: [] as Post[], creators: [], hasMore: false })),
       ]);
       if (controller.signal.aborted) return;
 
@@ -856,7 +819,7 @@ export const VideoSection: React.FC<VideoSectionProps> = ({
         cat.id === 'all' ? initialLongVideos : []
       );
       if (combinedCat.length > 0) {
-        const filteredCat = filterPlayableVideos(filterUnsuppressed(combinedCat));
+        const filteredCat = filterStrictLongVideos(combinedCat);
         setLongVideosList(filteredCat);
         recordShownFeedIds('video', filteredCat.map((v) => v.youtubeId || v.id));
         setNextPageToken(feedRes.nextPageToken || null);
@@ -865,7 +828,7 @@ export const VideoSection: React.FC<VideoSectionProps> = ({
         );
         setLongPage(1);
       } else if (cat.id === 'all') {
-        setLongVideosList(filterPlayableVideos(filterUnsuppressed(initialLongVideos)));
+        setLongVideosList(filterStrictLongVideos(initialLongVideos));
         setHasMoreVideos(false);
       }
     } catch (err: any) {
@@ -883,6 +846,7 @@ export const VideoSection: React.FC<VideoSectionProps> = ({
     if (isLoadingMore || !hasMoreVideos) return;
     setIsLoadingMore(true);
     const controller = new AbortController();
+    const excludeSet = getSectionExcludeIdsSet('video', true);
     try {
       const nextPage = longPage + 1;
       if (searchQuery.trim()) {
@@ -893,7 +857,14 @@ export const VideoSection: React.FC<VideoSectionProps> = ({
               signal: controller.signal,
             })
             .catch(() => ({ items: [], nextPageToken: null })),
-          api.getSocialMixedFeed(nextPage, 9, controller.signal).catch(() => ({ posts: [] as Post[], creators: [], hasMore: false })),
+          api
+            .getSocialMixedFeed(nextPage, 12, controller.signal, {
+              bucket: 'video',
+              minDurationSec: 121,
+              excludeIds: excludeSet,
+              strictExclude: true,
+            })
+            .catch(() => ({ posts: [] as Post[], creators: [], hasMore: false })),
         ]);
         const ytItems: LongVideo[] = (ytRes.items || []).map((item: any) => ({
           id: item.id || `${item.youtubeId}_${Date.now()}`,
@@ -918,36 +889,64 @@ export const VideoSection: React.FC<VideoSectionProps> = ({
         setNextPageToken(ytRes.nextPageToken || null);
         setHasMoreVideos(Boolean(ytRes.nextPageToken) || Boolean(socialRes.hasMore));
       } else {
-        const [feedRes, socialRes] = await Promise.all([
-          api
-            .getYouTubeFeed({
-              type: 'long',
-              category: selectedCategory,
-              pageToken: nextPageToken || '',
-              page: nextPage,
-              pageSize: 10,
-              signal: controller.signal,
-            })
-            .catch(() => ({ items: [], nextPageToken: null, hasMore: false })),
-          api.getSocialMixedFeed(nextPage, 12, controller.signal).catch(() => ({ posts: [] as Post[], creators: [], hasMore: false })),
-        ]);
-        const catSocial = filterSocialForCategory(socialRes.posts || [], selectedCategory);
-        const batch = interleaveAllPlatformVideos(feedRes.items || [], catSocial);
-        if (batch.length > 0) {
-          setLongVideosList((prev) => {
-            const seen = new Set(prev.map((x) => x.youtubeId || x.id));
-            const unique = filterPlayableVideos(filterUnsuppressed(batch)).filter((x: LongVideo) => !seen.has(x.youtubeId || x.id));
-            recordShownFeedIds('video', unique.map((v: LongVideo) => v.youtubeId || v.id));
-            return [...prev, ...unique];
-          });
-          setNextPageToken(feedRes.nextPageToken || null);
-          setHasMoreVideos(
-            Boolean(feedRes.nextPageToken) || (feedRes as any).hasMore !== false || Boolean(socialRes.hasMore)
-          );
-          setLongPage(nextPage);
-        } else {
-          setHasMoreVideos(false);
+        let targetPage = longPage + 1;
+        let token = nextPageToken || '';
+        let appendedAny = false;
+
+        for (let attempt = 0; attempt < 2; attempt++) {
+          const [feedRes, socialRes] = await Promise.all([
+            api
+              .getYouTubeFeed({
+                type: 'long',
+                bucket: 'video',
+                category: selectedCategory,
+                pageToken: token,
+                page: targetPage,
+                pageSize: 12,
+                signal: controller.signal,
+                minDurationSec: 121,
+              })
+              .catch(() => ({ items: [], nextPageToken: null, hasMore: false })),
+            api
+              .getSocialMixedFeed(targetPage, 24, controller.signal, {
+                bucket: 'video',
+                minDurationSec: 121,
+                excludeIds: excludeSet,
+                strictExclude: false,
+              })
+              .catch(() => ({ posts: [] as Post[], creators: [], hasMore: false })),
+          ]);
+          const catSocial = filterSocialForCategory(socialRes.posts || [], selectedCategory);
+          const batch = filterStrictLongVideos(interleaveAllPlatformVideos(feedRes.items || [], catSocial));
+          token = feedRes.nextPageToken || '';
+
+          if (batch.length > 0) {
+            setLongVideosList((prev) => {
+              const seen = new Set(prev.map((x) => x.youtubeId || x.id));
+              let unique = batch.filter((x: LongVideo) => !seen.has(x.youtubeId || x.id));
+              // Endless scroll safety: if all items in this page were previously visited in this view, create rotated-cycle entries so feed never dead-ends
+              if (unique.length === 0 && attempt === 1) {
+                const cycle = Math.max(1, Math.floor(prev.length / Math.max(1, batch.length)));
+                unique = batch.map((x) => ({ ...x, id: `${x.id}__c${cycle}` }));
+              }
+              if (unique.length > 0) {
+                appendedAny = true;
+                recordShownFeedIds('video', unique.map((v: LongVideo) => v.youtubeId || v.id));
+              }
+              return [...prev, ...unique];
+            });
+          }
+
+          if (appendedAny) {
+            break;
+          }
+          rotateSessionSeed();
+          targetPage += 1;
         }
+
+        setNextPageToken(token || null);
+        setLongPage(targetPage);
+        setHasMoreVideos(true);
       }
     } catch {
       // Ignore silent pagination errors
@@ -956,7 +955,7 @@ export const VideoSection: React.FC<VideoSectionProps> = ({
     }
   }, [isLoadingMore, hasMoreVideos, searchQuery, nextPageToken, longPage, selectedCategory]);
 
-  // Infinite scroll on Video Homepage
+  // Proactive seamless infinite scroll well ahead of bottom
   useEffect(() => {
     if (!isVisible || isWatchPageOpen || isLiveViewOpen || !hasMoreVideos) return;
     const sentinel = sentinelRef.current;
@@ -967,7 +966,7 @@ export const VideoSection: React.FC<VideoSectionProps> = ({
           loadMoreVideos();
         }
       },
-      { threshold: 0.1, rootMargin: '350px' }
+      { threshold: 0.05, rootMargin: '1400px' }
     );
     observer.observe(sentinel);
     return () => observer.disconnect();
@@ -1121,6 +1120,18 @@ export const VideoSection: React.FC<VideoSectionProps> = ({
             <>
               <Globe className="w-3 h-3 text-blue-400" /> Facebook
             </>
+          ) : video.source === 'rednote' ? (
+            <>
+              <BookOpen className="w-3 h-3 text-rose-400" /> RedNote
+            </>
+          ) : video.source === 'bilibili' ? (
+            <>
+              <Tv className="w-3 h-3 text-sky-400" /> Bilibili
+            </>
+          ) : video.source === 'douyin' ? (
+            <>
+              <Flame className="w-3 h-3 text-cyan-300" /> Douyin
+            </>
           ) : (
             <>
               <Shield className="w-3 h-3 text-[#D0AF72]" /> MOTHERLAND
@@ -1150,6 +1161,7 @@ export const VideoSection: React.FC<VideoSectionProps> = ({
             <img
               src={video.channel.avatar}
               alt={video.channel.title}
+              referrerPolicy="no-referrer"
               className="w-8 h-8 rounded-full object-cover border border-[var(--border-subtle)] mt-0.5 hover:ring-2 hover:ring-[var(--accent-primary)] transition"
             />
           ) : (
@@ -1339,6 +1351,7 @@ export const VideoSection: React.FC<VideoSectionProps> = ({
                   <img
                     src={watchingVideo.channel.avatar}
                     alt={watchingVideo.channel.title}
+                    referrerPolicy="no-referrer"
                     className="w-10 h-10 rounded-full object-cover border border-[var(--border-subtle)] group-hover:ring-2 group-hover:ring-[var(--accent-primary)] transition"
                   />
                 ) : (
@@ -1421,6 +1434,18 @@ export const VideoSection: React.FC<VideoSectionProps> = ({
                   ) : watchingVideo.source === 'facebook' ? (
                     <>
                       <Globe className="w-3.5 h-3.5 text-blue-400" /> Facebook
+                    </>
+                  ) : watchingVideo.source === 'rednote' ? (
+                    <>
+                      <BookOpen className="w-3.5 h-3.5 text-rose-400" /> RedNote
+                    </>
+                  ) : watchingVideo.source === 'bilibili' ? (
+                    <>
+                      <Tv className="w-3.5 h-3.5 text-sky-400" /> Bilibili
+                    </>
+                  ) : watchingVideo.source === 'douyin' ? (
+                    <>
+                      <Flame className="w-3.5 h-3.5 text-cyan-300" /> Douyin
                     </>
                   ) : (
                     <>
@@ -1627,6 +1652,7 @@ export const VideoSection: React.FC<VideoSectionProps> = ({
                   <img
                     src={watchingVideo.channel.avatar}
                     alt={watchingVideo.channel.title}
+                    referrerPolicy="no-referrer"
                     className="w-10 h-10 rounded-full object-cover border border-[var(--border-subtle)]"
                   />
                 ) : (
@@ -1710,6 +1736,18 @@ export const VideoSection: React.FC<VideoSectionProps> = ({
                   ) : watchingVideo.source === 'facebook' ? (
                     <>
                       <Globe className="w-3.5 h-3.5 text-blue-400" /> Facebook
+                    </>
+                  ) : watchingVideo.source === 'rednote' ? (
+                    <>
+                      <BookOpen className="w-3.5 h-3.5 text-rose-400" /> RedNote
+                    </>
+                  ) : watchingVideo.source === 'bilibili' ? (
+                    <>
+                      <Tv className="w-3.5 h-3.5 text-sky-400" /> Bilibili
+                    </>
+                  ) : watchingVideo.source === 'douyin' ? (
+                    <>
+                      <Flame className="w-3.5 h-3.5 text-cyan-300" /> Douyin
                     </>
                   ) : (
                     <>
@@ -1892,7 +1930,7 @@ export const VideoSection: React.FC<VideoSectionProps> = ({
                 >
                   <div className="relative w-40 aspect-video rounded-xl overflow-hidden bg-black flex-shrink-0">
                     {video.thumbnailUrl ? (
-                      <img src={video.thumbnailUrl} alt={video.title} className="w-full h-full object-cover" />
+                      <img src={video.thumbnailUrl} alt={video.title} referrerPolicy="no-referrer" className="w-full h-full object-cover" />
                     ) : null}
                     <span className="absolute bottom-1 right-1 px-1.5 py-0.5 rounded bg-black/80 text-white text-[10px] font-mono tabular-nums">
                       {video.duration}
@@ -2046,29 +2084,13 @@ export const VideoSection: React.FC<VideoSectionProps> = ({
     );
   }
 
-  // Split Recommended Videos cleanly — when Offline, ONLY show genuinely playable cached MP4 videos first!
+  // Split Recommended Videos cleanly — strictly large >120s widescreen cards across all platforms
   const offlinePlayableLong = longVideosList.filter(isPlayableOffline);
   const displayedLongVideos = !isOnline
     ? offlinePlayableLong.length > 0
       ? offlinePlayableLong
       : longVideosList.filter((v) => v.source !== 'youtube' && Boolean(v.videoUrl))
     : longVideosList;
-  const offlinePlayableShorts = shortsCarousel.filter((s) =>
-    Boolean(s.videoUrl && offlineVault.playableBlobKeys.has(normalizeMediaKey(s.videoUrl)))
-  );
-  const longVideoDedupKeys = new Set<string>();
-  displayedLongVideos.forEach((v) => {
-    if (v.id) longVideoDedupKeys.add(v.id);
-    if (v.youtubeId) longVideoDedupKeys.add(v.youtubeId);
-  });
-  const baseDisplayedShorts = !isOnline
-    ? offlinePlayableShorts.length > 0
-      ? offlinePlayableShorts
-      : shortsCarousel.filter((s) => s.source !== 'youtube' && Boolean(s.videoUrl))
-    : shortsCarousel;
-  const displayedShorts = baseDisplayedShorts.filter(
-    (s) => !longVideoDedupKeys.has(s.id) && (!s.youtubeId || !longVideoDedupKeys.has(s.youtubeId))
-  );
   const topRecommended = displayedLongVideos.slice(0, 6);
   const moreRecommended = displayedLongVideos.slice(6);
 
@@ -2353,85 +2375,7 @@ export const VideoSection: React.FC<VideoSectionProps> = ({
         </div>
       </section>
 
-      {/* SECTION 5: Horizontal Small Video Discovery Carousel */}
-      {displayedShorts.length > 0 && (
-        <section className="space-y-2.5">
-          <div className="flex items-center justify-between">
-            <h2 className="text-sm font-extrabold text-[var(--text-primary)] flex items-center gap-2">
-              <Flame className="w-4 h-4 text-[var(--accent-gold)]" />
-              <span>Small Video</span>
-            </h2>
-            <button
-              type="button"
-              onClick={() => onOpenShortsPlayer(displayedShorts, 0)}
-              className="text-xs font-semibold text-[var(--accent-primary)] hover:underline"
-            >
-              Watch Full-Screen
-            </button>
-          </div>
-
-          <div className="flex gap-3 overflow-x-auto no-scrollbar touch-pan-xy pb-1">
-            {displayedShorts.slice(0, 14).map((short, idx) => (
-              <div
-                key={short.id}
-                onClick={() => onOpenShortsPlayer(displayedShorts, idx)}
-                className="w-36 sm:w-40 flex-shrink-0 cursor-pointer group"
-              >
-                <div className="relative aspect-[9/16] rounded-2xl overflow-hidden bg-black border border-[var(--border-subtle)] shadow-sm">
-                  {short.thumbnailUrl ? (
-                    <OfflineMediaImage
-                      src={short.thumbnailUrl}
-                      alt={short.title}
-                      className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
-                      loading="lazy"
-                    />
-                  ) : null}
-                  <span className="absolute top-2 right-2 px-1.5 py-0.5 rounded-md bg-black/65 backdrop-blur-md border border-white/15 text-white text-[9px] font-semibold inline-flex items-center gap-1">
-                    {short.source === 'youtube' ? (
-                      <>
-                        <Youtube className="w-2.5 h-2.5 text-red-400" /> YouTube
-                      </>
-                    ) : short.source === 'tiktok' ? (
-                      <>
-                        <Music2 className="w-2.5 h-2.5 text-pink-400" /> TikTok
-                      </>
-                    ) : short.source === 'instagram' ? (
-                      <>
-                        <Camera className="w-2.5 h-2.5 text-amber-400" /> Instagram
-                      </>
-                    ) : short.source === 'facebook' ? (
-                      <>
-                        <Globe className="w-2.5 h-2.5 text-blue-400" /> Facebook
-                      </>
-                    ) : (
-                      <>
-                        <Shield className="w-2.5 h-2.5 text-[#D0AF72]" /> MOTHERLAND
-                      </>
-                    )}
-                  </span>
-                  {short.source !== 'youtube' &&
-                    short.videoUrl &&
-                    offlineVault.playableBlobKeys.has(normalizeMediaKey(short.videoUrl)) && (
-                      <span className="absolute top-2 left-2 px-1.5 py-0.5 rounded-md bg-emerald-600/90 text-white text-[9px] font-bold">
-                        অফলাইন ✓
-                      </span>
-                    )}
-                  <div className="absolute inset-x-0 bottom-0 p-2.5 bg-gradient-to-t from-black/90 via-black/45 to-transparent">
-                    <p className="text-[11px] font-bold text-white line-clamp-2 leading-snug">
-                      {short.title}
-                    </p>
-                    <p className="text-[10px] text-white/75 mt-0.5 tabular-nums">
-                      {short.stats.views.toLocaleString()} views
-                    </p>
-                  </div>
-                </div>
-              </div>
-            ))}
-          </div>
-        </section>
-      )}
-
-      {/* SECTION 6: More Recommended Videos & Infinite Pagination */}
+      {/* SECTION 5: More Recommended Videos & Infinite Pagination (All Large >2 Min Videos) */}
       <section className="space-y-3">
         {moreRecommended.length > 0 && (
           <>
@@ -2444,25 +2388,7 @@ export const VideoSection: React.FC<VideoSectionProps> = ({
           </>
         )}
 
-        <div ref={sentinelRef} className="text-center py-4">
-          {isLoadingMore ? (
-            <div className="inline-flex items-center gap-2 text-xs text-[var(--accent-primary)] font-semibold">
-              <Loader2 className="w-4 h-4 animate-spin" />
-              <span>Loading more videos...</span>
-            </div>
-          ) : hasMoreVideos ? (
-            <button
-              type="button"
-              onClick={loadMoreVideos}
-              className="px-4 py-2 rounded-xl ml-glass text-xs font-semibold text-[var(--text-secondary)] hover:text-[var(--text-primary)] inline-flex items-center gap-1.5"
-            >
-              <RefreshCw className="w-3.5 h-3.5" />
-              <span>Load More Videos</span>
-            </button>
-          ) : longVideosList.length > 0 ? (
-            <p className="text-xs text-[var(--text-muted)]">You have reached the end of available videos</p>
-          ) : null}
-        </div>
+        <div ref={sentinelRef} className="h-10" aria-hidden="true" />
       </section>
     </div>
   );

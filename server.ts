@@ -113,6 +113,7 @@ import {
   searchHelperBdCatalog,
   resolveSocialMediaVideo,
   proxyHelperBdStream,
+  proxyHelperBdImage,
   streamResolvedSocialVideo,
   looksLikeUrl,
   isSafeExternalMediaUrl,
@@ -125,8 +126,27 @@ import {
   findSocialPostById,
   isServerNonPlayableMediaUrl,
   purgeDeadMediaUrlFromSocialCaches,
+  isAuthenticSocialPost,
+  getSocialPostDurationSeconds,
   type SocialDiscoveryCreator,
 } from './src/server/helperBdEngine.ts';
+import {
+  getQuranSurahs,
+  getQuranSurah,
+} from './src/server/quranEngine.ts';
+import {
+  getBooksCatalog,
+  getBookReaderContent,
+  getMoviesCatalog,
+  getMovieDetailWithEpisodes,
+  type BookCatalogItem,
+  type BookCategory,
+  type EducationCountry,
+  type EducationClassLevel,
+  type MovieRegion,
+  type MovieGenre,
+  type MovieFormatType,
+} from './src/server/booksAndMoviesEngine.ts';
 
 dotenv.config();
 
@@ -409,6 +429,16 @@ function getSeedFromReq(req: Request): string {
   return raw || String(Math.floor(Date.now() / 60000));
 }
 
+function addTokenVariantsToSet(set: Set<string>, raw: string): void {
+  const clean = raw.trim();
+  if (!clean) return;
+  set.add(clean);
+  const norm = normalizeSuppressToken(clean);
+  if (norm) set.add(norm);
+  const stripped = clean.replace(/^(?:yt_feed_|yt_|tk_|ig_|fb_)/i, '');
+  if (stripped) set.add(stripped);
+}
+
 function getExcludeSetFromReq(req: Request): Set<string> {
   const set = new Set<string>();
   const raw = [req.query.excludeIds, req.headers['x-exclude-ids']]
@@ -417,14 +447,50 @@ function getExcludeSetFromReq(req: Request): Set<string> {
     .join(',');
   if (!raw) return set;
   for (const part of raw.split(',')) {
-    const clean = part.trim();
-    if (clean) {
-      set.add(clean);
-      const norm = normalizeSuppressToken(clean);
-      if (norm) set.add(norm);
-    }
+    addTokenVariantsToSet(set, part);
   }
   return set;
+}
+
+function getCrossExcludeSetFromReq(req: Request): Set<string> {
+  const set = new Set<string>();
+  const raw = [req.query.crossExcludeIds, req.headers['x-cross-exclude-ids']]
+    .filter(Boolean)
+    .map(String)
+    .join(',');
+  if (!raw) return set;
+  for (const part of raw.split(',')) {
+    addTokenVariantsToSet(set, part);
+  }
+  return set;
+}
+
+function matchesIdSet(set: Set<string>, id?: string | null, secondaryId?: string | null): boolean {
+  if (!set || set.size === 0) return false;
+  const checkOne = (raw?: string | null): boolean => {
+    const clean = String(raw || '').trim();
+    if (!clean) return false;
+    if (set.has(clean)) return true;
+    const norm = normalizeSuppressToken(clean);
+    if (norm && set.has(norm)) return true;
+    const stripped = clean.replace(/^(?:yt_feed_|yt_|tk_|ig_|fb_)/i, '');
+    return Boolean(stripped && set.has(stripped));
+  };
+  return checkOne(id) || checkOne(secondaryId);
+}
+
+function parseServerDurationSeconds(rawDuration?: string | number | null): number {
+  if (typeof rawDuration === 'number') {
+    return Number.isFinite(rawDuration) && rawDuration > 0 ? Math.round(rawDuration) : 0;
+  }
+  const clean = String(rawDuration || '').trim();
+  if (!clean) return 0;
+  if (/^\d+$/.test(clean)) return parseInt(clean, 10);
+  const parts = clean.split(':').map((p) => Number(p.trim()));
+  if (parts.some((n) => !Number.isFinite(n))) return 0;
+  if (parts.length === 2) return parts[0] * 60 + parts[1];
+  if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
+  return 0;
 }
 
 function hashSeedNumber(seed: string): number {
@@ -625,6 +691,18 @@ function parseIsoDurationToSeconds(isoDuration: string): number {
 // ==========================================
 
 let lastGeminiStatus = 'untested';
+let geminiPermissionCooldownUntil = 0;
+const GEMINI_PERMISSION_COOLDOWN_MS = 10 * 60 * 1000;
+
+function isGeminiAuthOrPermissionError(err: any): boolean {
+  const status = Number(err?.status || err?.code || 0);
+  const msg = String(err?.message || err || '');
+  return (
+    status === 401 ||
+    status === 403 ||
+    /permission_denied|does not have permission|api_key_invalid|api key expired|unauthorized|forbidden/i.test(msg)
+  );
+}
 
 // Health & System Information
 app.get('/api/health', ah(async (req: Request, res: Response) => {
@@ -2149,8 +2227,9 @@ app.get('/api/search/all', ah(async (req: Request, res: Response) => {
     if (matchedNativePosts.length >= 16) break;
   }
 
-  // Interleave ALL platforms cleanly in videos: MOTHERLAND -> YouTube -> TikTok -> Instagram -> Facebook
+  // Interleave ALL platforms cleanly in exact sequence: YouTube -> Bilibili -> TikTok -> Instagram -> Facebook (+ intermittent MOTHERLAND)
   const ytBucket = ytVideos.slice(0, 12);
+  const bbVideoBucket = socialLongMatches.filter((v) => v.source === 'bilibili');
   const tkVideoBucket = socialLongMatches.filter((v) => v.source === 'tiktok');
   const igVideoBucket = socialLongMatches.filter((v) => v.source === 'instagram');
   const fbVideoBucket = socialLongMatches.filter((v) => v.source === 'facebook');
@@ -2165,6 +2244,7 @@ app.get('/api/search/all', ah(async (req: Request, res: Response) => {
   };
   const maxVideoRounds = Math.max(
     ytBucket.length,
+    bbVideoBucket.length,
     tkVideoBucket.length,
     igVideoBucket.length,
     fbVideoBucket.length,
@@ -2173,6 +2253,7 @@ app.get('/api/search/all', ah(async (req: Request, res: Response) => {
   let mlVidIdx = 0;
   for (let i = 0; i < maxVideoRounds && mixedVideos.length < 36; i++) {
     if (i < ytBucket.length) pushVid(ytBucket[i]);
+    if (i < bbVideoBucket.length) pushVid(bbVideoBucket[i]);
     if (i < tkVideoBucket.length) pushVid(tkVideoBucket[i]);
     if (i < igVideoBucket.length) pushVid(igVideoBucket[i]);
     if (i < fbVideoBucket.length) pushVid(fbVideoBucket[i]);
@@ -2184,7 +2265,7 @@ app.get('/api/search/all', ah(async (req: Request, res: Response) => {
     pushVid(mlVideoBucket[mlVidIdx++]);
   }
 
-  // Also include YouTube Shorts inside Shorts alongside TikTok / Instagram / Facebook / MOTHERLAND
+  // Also include YouTube Shorts inside Shorts alongside Bilibili / TikTok / Instagram / Facebook / MOTHERLAND
   const ytShortItems: ShortVideo[] = ytVideos
     .filter((v: any) => {
       const dur = Number(v.durationSeconds || parseDurationTextSeconds(v.duration) || 0);
@@ -2218,6 +2299,7 @@ app.get('/api/search/all', ah(async (req: Request, res: Response) => {
       createdAt: v.publishedAt || new Date().toISOString(),
     }));
 
+  const bbShorts = socialShortMatches.filter((s) => s.source === 'bilibili');
   const tkShorts = socialShortMatches.filter((s) => s.source === 'tiktok');
   const igShorts = socialShortMatches.filter((s) => s.source === 'instagram');
   const fbShorts = socialShortMatches.filter((s) => s.source === 'facebook');
@@ -2230,6 +2312,7 @@ app.get('/api/search/all', ah(async (req: Request, res: Response) => {
   };
   const maxShortRounds = Math.max(
     ytShortItems.length,
+    bbShorts.length,
     tkShorts.length,
     igShorts.length,
     fbShorts.length,
@@ -2238,6 +2321,7 @@ app.get('/api/search/all', ah(async (req: Request, res: Response) => {
   let mlShortIdx = 0;
   for (let i = 0; i < maxShortRounds && mixedShorts.length < 30; i++) {
     if (i < ytShortItems.length) pushShort(ytShortItems[i]);
+    if (i < bbShorts.length) pushShort(bbShorts[i]);
     if (i < tkShorts.length) pushShort(tkShorts[i]);
     if (i < igShorts.length) pushShort(igShorts[i]);
     if (i < fbShorts.length) pushShort(fbShorts[i]);
@@ -2249,7 +2333,7 @@ app.get('/api/search/all', ah(async (req: Request, res: Response) => {
     pushShort(matchedNativeShorts[mlShortIdx++]);
   }
 
-  // Unified Multi-Platform Account Results (MOTHERLAND + YouTube + TikTok + Instagram + Facebook)
+  // Unified Multi-Platform Account Results (MOTHERLAND + YouTube + TikTok + Instagram + Facebook + RedNote + Bilibili + Douyin)
   const matchingUsers: UserAccount[] = [];
   for (const u of allUsers) {
     const sc = scoreText(`${u.displayName} ${u.username} ${u.bio || ''}`);
@@ -2303,6 +2387,9 @@ app.get('/api/search/all', ah(async (req: Request, res: Response) => {
   const tkAccountBucket = liveSocial.creators.filter((c) => c.source === 'tiktok');
   const igAccountBucket = liveSocial.creators.filter((c) => c.source === 'instagram');
   const fbAccountBucket = liveSocial.creators.filter((c) => c.source === 'facebook');
+  const rnAccountBucket = liveSocial.creators.filter((c) => c.source === 'rednote');
+  const bbAccountBucket = liveSocial.creators.filter((c) => c.source === 'bilibili');
+  const dyAccountBucket = liveSocial.creators.filter((c) => c.source === 'douyin');
 
   const accounts: any[] = [];
   const seenAccKey = new Set<string>();
@@ -2318,14 +2405,20 @@ app.get('/api/search/all', ah(async (req: Request, res: Response) => {
     ytAccountBucket.length,
     tkAccountBucket.length,
     igAccountBucket.length,
-    fbAccountBucket.length
+    fbAccountBucket.length,
+    rnAccountBucket.length,
+    bbAccountBucket.length,
+    dyAccountBucket.length
   );
-  for (let i = 0; i < maxAccRounds && accounts.length < 32; i++) {
-    if (i < mlAccountBucket.length) pushAccount(mlAccountBucket[i]);
+  for (let i = 0; i < maxAccRounds && accounts.length < 36; i++) {
     if (i < ytAccountBucket.length) pushAccount(ytAccountBucket[i]);
     if (i < tkAccountBucket.length) pushAccount(tkAccountBucket[i]);
     if (i < igAccountBucket.length) pushAccount(igAccountBucket[i]);
     if (i < fbAccountBucket.length) pushAccount(fbAccountBucket[i]);
+    if (i < rnAccountBucket.length) pushAccount(rnAccountBucket[i]);
+    if (i < bbAccountBucket.length) pushAccount(bbAccountBucket[i]);
+    if (i < dyAccountBucket.length) pushAccount(dyAccountBucket[i]);
+    if (i < mlAccountBucket.length) pushAccount(mlAccountBucket[i]);
   }
 
   const countBySource = <T extends { source?: string }>(arr: T[]) => ({
@@ -2334,6 +2427,9 @@ app.get('/api/search/all', ah(async (req: Request, res: Response) => {
     tiktok: arr.filter((x) => x.source === 'tiktok').length,
     instagram: arr.filter((x) => x.source === 'instagram').length,
     facebook: arr.filter((x) => x.source === 'facebook').length,
+    rednote: arr.filter((x) => x.source === 'rednote').length,
+    bilibili: arr.filter((x) => x.source === 'bilibili').length,
+    douyin: arr.filter((x) => x.source === 'douyin').length,
   });
 
   const hasExactAccountMatch = accounts.some((a) => {
@@ -2385,7 +2481,9 @@ app.get('/api/youtube/feed', async (req: Request, res: Response) => {
   const suppressedIds = await getSuppressedSetFromReq(req);
   const seed = getSeedFromReq(req);
   const excludeIds = getExcludeSetFromReq(req);
-  const fetchSize = suppressedIds.size > 0 || excludeIds.size > 0 ? Math.min(25, pageSize + 10) : pageSize;
+  const crossExcludeIds = getCrossExcludeSetFromReq(req);
+  const strictExclude = req.query.strictExclude === '1' || type === 'shorts';
+  const fetchSize = suppressedIds.size > 0 || excludeIds.size > 0 || crossExcludeIds.size > 0 ? Math.min(25, pageSize + 12) : pageSize;
 
   const baseQueryList =
     type === 'shorts'
@@ -2434,11 +2532,15 @@ app.get('/api/youtube/feed', async (req: Request, res: Response) => {
       if (!isServerYouTubeRawPlayable(rawItem, userCountry)) return;
       const mapped = mapYouTubeVideoDetailsToItem(rawItem);
       if (suppressedIds.has(mapped.id) || suppressedIds.has(mapped.youtubeId)) return;
+      if (matchesIdSet(crossExcludeIds, mapped.id, mapped.youtubeId)) return;
       if (seenVideoIds.has(mapped.id)) return;
+      const dur = Number(mapped.durationSeconds || 0);
       // Strict <= 180s (3 min) verification for Shorts feed
       if (type === 'shorts') {
-        const dur = Number(mapped.durationSeconds || 0);
         if (!Number.isFinite(dur) || dur <= 0 || dur > 180) return;
+      } else if (type === 'long' && rawItem?.snippet?.liveBroadcastContent !== 'live') {
+        // Strict > 120s (2 min+) for Long Video Section
+        if (!Number.isFinite(dur) || dur <= 120) return;
       }
       const cls = classifyVideoContent({
         title: mapped.title,
@@ -2452,8 +2554,8 @@ app.get('/api/youtube/feed', async (req: Request, res: Response) => {
         categoryId: cls.categoryId,
         categoryLabel: cls.categoryLabel,
       };
-      if (excludeIds.has(mapped.id) || excludeIds.has(mapped.youtubeId)) {
-        if (!deferredVideoIds.has(mapped.id)) {
+      if (matchesIdSet(excludeIds, mapped.id, mapped.youtubeId)) {
+        if (!strictExclude && !deferredVideoIds.has(mapped.id)) {
           deferredVideoIds.add(mapped.id);
           deferredItems.push(enrichedItem);
         }
@@ -2713,13 +2815,15 @@ app.get('/api/youtube/feed', async (req: Request, res: Response) => {
             poolKey === 'shorts'
               ? REAL_YOUTUBE_CATALOG.shorts
               : REAL_YOUTUBE_CATALOG[poolKey] || REAL_YOUTUBE_CATALOG.default
-          )).filter((vid) => !suppressedIds.has(vid) && !seenVideoIds.has(vid)),
+          )).filter((vid) => !suppressedIds.has(vid) && !seenVideoIds.has(vid) && !matchesIdSet(crossExcludeIds, vid)),
           `${seed}_${poolKey}`
         );
-        const deprioritized = [
-          ...basePool.filter((vid) => !excludeIds.has(vid)),
-          ...basePool.filter((vid) => excludeIds.has(vid)),
-        ];
+        const deprioritized = strictExclude
+          ? basePool.filter((vid) => !matchesIdSet(excludeIds, vid))
+          : [
+              ...basePool.filter((vid) => !excludeIds.has(vid)),
+              ...basePool.filter((vid) => excludeIds.has(vid)),
+            ];
         const startIdx = (poolPageNum - 1) * fetchSize;
         const unseenIds = deprioritized.slice(startIdx, startIdx + fetchSize);
         const hasMoreCatalog = startIdx + unseenIds.length < deprioritized.length;
@@ -2773,10 +2877,11 @@ app.get('/api/youtube/feed', async (req: Request, res: Response) => {
       cursor = nextCursor;
     }
 
-    if (items.length === 0 && deferredItems.length > 0 && (!rawToken || page === 1)) {
+    if (!strictExclude && items.length === 0 && deferredItems.length > 0 && (!rawToken || page === 1)) {
       for (const fallbackItem of deferredItems) {
         if (items.length >= pageSize) break;
         if (suppressedIds.has(fallbackItem.id) || suppressedIds.has(fallbackItem.youtubeId)) continue;
+        if (matchesIdSet(crossExcludeIds, fallbackItem.id, fallbackItem.youtubeId)) continue;
         if (!seenVideoIds.has(fallbackItem.id)) {
           seenVideoIds.add(fallbackItem.id);
           items.push(fallbackItem);
@@ -6530,7 +6635,7 @@ async function translateSingleText(
 
   // 2. Gemini translation fallback if Google Translate was unavailable
   const geminiKey = (process.env.GEMINI_API_KEY || '').trim();
-  if (geminiKey) {
+  if (geminiKey && Date.now() >= geminiPermissionCooldownUntil) {
     try {
       const ai = new GoogleGenAI({
         apiKey: geminiKey,
@@ -6550,7 +6655,7 @@ async function translateSingleText(
         fr: 'French',
       };
       const resp = await ai.models.generateContent({
-        model: 'gemini-3.1-flash-lite',
+        model: 'gemini-4-hydrogen',
         contents: `Translate the following social/video text naturally into ${langNames[tl] || tl}. Preserve hashtags, handles (@...), URLs, and line breaks. Output ONLY the translated text without quotes or explanations.\n\n${bounded}`,
       });
       const outText = String(resp?.text || '').trim();
@@ -6562,8 +6667,12 @@ async function translateSingleText(
         return result;
       }
     } catch (err: any) {
-      lastGeminiStatus = `error:${String(err?.status || '')}:${String(err?.message || err).slice(0, 180)}`;
-      console.warn('[Gemini translate fallback]', lastGeminiStatus);
+      if (isGeminiAuthOrPermissionError(err)) {
+        geminiPermissionCooldownUntil = Date.now() + GEMINI_PERMISSION_COOLDOWN_MS;
+        lastGeminiStatus = 'fallback_active';
+      } else {
+        lastGeminiStatus = `unavailable:${String(err?.status || '')}`;
+      }
     }
   }
 
@@ -8521,6 +8630,7 @@ app.get('/api/video/audio-stream/:youtubeId', ah(async (req: Request, res: Respo
 }));
 
 function getSharedGeminiClient(): GoogleGenAI | null {
+  if (Date.now() < geminiPermissionCooldownUntil) return null;
   const key = (process.env.GEMINI_API_KEY || '').trim();
   if (!key) return null;
   return new GoogleGenAI({
@@ -8531,6 +8641,272 @@ function getSharedGeminiClient(): GoogleGenAI | null {
       },
     },
   });
+}
+
+// speechMetadata and speechConfig require v1beta (@google/genai >= 3.0 defaults to v1).
+const ttsGeminiKey = (process.env.GEMINI_API_KEY || '').trim();
+const ttsAi: GoogleGenAI | null = ttsGeminiKey
+  ? new GoogleGenAI({
+      apiKey: ttsGeminiKey,
+      apiVersion: 'v1beta',
+      httpOptions: {
+        headers: {
+          'User-Agent': 'aistudio-build',
+        },
+      },
+    })
+  : null;
+
+const ttsAudioMemoryCache = new Map<string, { buf: Buffer; mime: string }>();
+
+function cacheTtsAudio(key: string, entry: { buf: Buffer; mime: string }): void {
+  if (ttsAudioMemoryCache.size > 200) {
+    const oldest = ttsAudioMemoryCache.keys().next().value;
+    if (oldest) ttsAudioMemoryCache.delete(oldest);
+  }
+  ttsAudioMemoryCache.set(key, entry);
+}
+
+function normalizeBengaliDigitsAndSpeechText(input: string): string {
+  const bnDigits = ['০', '১', '২', '৩', '৪', '৫', '৬', '৭', '৮', '৯'];
+  return String(input || '')
+    .replace(/\((?:\d+|[০-৯]+)\)/g, ' ')
+    .replace(/\[[^\]]*\]/g, ' ')
+    .replace(/\d/g, (d) => bnDigits[Number(d)] || d)
+    .replace(/[A-Za-z]+/g, ' ')
+    .replace(/[(){}\[\]«»""'']/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+async function streamEdgeTtsMp3(params: {
+  text: string;
+  voice: string;
+  lang: string;
+  rate?: string;
+  pitch?: string;
+  volume?: string;
+  timeout?: number;
+}): Promise<Buffer | null> {
+  const txt = params.text.trim();
+  if (!txt) return null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const tts = new EdgeTTS({
+        voice: params.voice,
+        lang: params.lang,
+        outputFormat: 'audio-24khz-96kbitrate-mono-mp3',
+        rate: params.rate || 'default',
+        pitch: params.pitch || 'default',
+        volume: params.volume || 'default',
+        timeout: params.timeout || 12000,
+      });
+      const chunks: Buffer[] = [];
+      for await (const chunk of tts.streamAudio(txt)) {
+        if (Buffer.isBuffer(chunk)) chunks.push(chunk);
+      }
+      const buf = Buffer.concat(chunks);
+      if (buf.length > 128) return buf;
+    } catch {
+      if (attempt === 0) {
+        await new Promise((r) => setTimeout(r, 180));
+      }
+    }
+  }
+  return null;
+}
+
+function splitExpressiveSentences(text: string): string[] {
+  const rawParts = text
+    .split(/(?<=[।!?\n]|(?<!\d)\.(?!\d))\s+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (rawParts.length === 0) return [text];
+
+  // Merge tiny fragments so each utterance has strong prosodic rhythm
+  const grouped: string[] = [];
+  for (const part of rawParts) {
+    if (grouped.length > 0 && grouped[grouped.length - 1].length < 48 && !/[!?]$/.test(grouped[grouped.length - 1])) {
+      grouped[grouped.length - 1] = `${grouped[grouped.length - 1]} ${part}`;
+    } else {
+      grouped.push(part);
+    }
+  }
+  return grouped.slice(0, 12);
+}
+
+async function synthesizePleasantVoice(
+  rawText: string,
+  options: { lang?: string; style?: string; mode?: string } = {}
+): Promise<{ buf: Buffer; mime: string } | null> {
+  const mode = String(options.mode || 'default');
+  const rawClean = String(rawText || '').replace(/\s+/g, ' ').trim().slice(0, 1300);
+  if (!rawClean) return null;
+
+  // MODE 1: HOLY QURAN BENGALI — strictly locked to consistent Bangladeshi Male Neural Voice (never swaps speaker/gender/language)
+  if (mode === 'quran-male-bn') {
+    const pureBengali = normalizeBengaliDigitsAndSpeechText(rawClean) || rawClean;
+    const cacheKey = `v2:quran-male-bn:${pureBengali}`;
+    const hit = ttsAudioMemoryCache.get(cacheKey);
+    if (hit) return hit;
+
+    const maleMp3 = await streamEdgeTtsMp3({
+      text: pureBengali,
+      voice: 'bn-BD-PradeepNeural',
+      lang: 'bn-BD',
+      rate: '-4%',
+      pitch: '-3Hz',
+      volume: '+8%',
+      timeout: 12000,
+    });
+    if (maleMp3) {
+      const entry = { buf: maleMp3, mime: 'audio/mpeg' };
+      cacheTtsAudio(cacheKey, entry);
+      return entry;
+    }
+    return null;
+  }
+
+  const isBangla = options.lang === 'bn' || /[\u0980-\u09FF]/.test(rawClean);
+  const voiceKey = `v2:${mode}:${isBangla ? 'bn' : 'en'}:${options.style || 'default'}:${rawClean}`;
+  const hit = ttsAudioMemoryCache.get(voiceKey);
+  if (hit) return hit;
+
+  const isExpressiveBook = mode === 'book-expressive';
+
+  // MODE 2: EXPRESSIVE BOOKS — primary flagship Gemini 3.8 Flash TTS (with Voice Design & emotional emphasis)
+  if (ttsAi && Date.now() >= geminiPermissionCooldownUntil) {
+    const modelsToTry = isExpressiveBook
+      ? ['gemini-3.8-flash-tts', 'gemini-3.8-flash-lite-tts']
+      : ['gemini-3.8-flash-lite-tts'];
+
+    const stylePrompt = isExpressiveBook
+      ? isBangla
+        ? 'Expressive, passionate, deeply evocative Bangladeshi audiobook narrator speaking with real human feelings, dramatic vocal emphasis on strong words, natural conviction, rich weight, rising and falling emotion, and vivid dramatic pauses'
+        : 'Expressive, passionate, deeply engaging literary audiobook narrator speaking with real emotion, natural vocal emphasis on key words, strong conviction, dramatic inflection, and vivid pauses'
+      : options.style ||
+        (isBangla
+          ? 'Clear, natural Bengali narrator voice with expressive pauses'
+          : 'Clear, articulate natural narrator voice');
+
+    // Add natural breath pause cues on dramatic dashes/exclamations for flagship Gemini Flash TTS
+    const geminiText = isExpressiveBook
+      ? rawClean.replace(/!\s+/g, '! <breath> ').replace(/—\s*/g, ' — <breath> ')
+      : rawClean;
+
+    for (const modelName of modelsToTry) {
+      try {
+        const response = await ttsAi.models.generateContent({
+          model: modelName,
+          contents: [
+            {
+              role: 'user',
+              parts: [
+                {
+                  text: geminiText,
+                  speechMetadata: {
+                    style: stylePrompt,
+                  },
+                },
+              ],
+            },
+          ],
+          config: {
+            responseModalities: ['AUDIO'],
+            speechConfig: {
+              voiceConfig: {
+                prebuiltVoiceConfig: { voiceName: isExpressiveBook ? 'Charon' : 'Puck' },
+              },
+            },
+          },
+        });
+        const base64Audio = response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
+        if (base64Audio) {
+          const wavBuf = Buffer.from(base64Audio, 'base64');
+          if (wavBuf.length > 256) {
+            const entry = { buf: wavBuf, mime: 'audio/wav' };
+            cacheTtsAudio(voiceKey, entry);
+            return entry;
+          }
+        }
+      } catch (err: any) {
+        if (isGeminiAuthOrPermissionError(err)) {
+          geminiPermissionCooldownUntil = Date.now() + GEMINI_PERMISSION_COOLDOWN_MS;
+          break;
+        }
+      }
+    }
+  }
+
+  // Neural EdgeTTS Fallback: for Books, dynamically modulate pitch, rate & volume per sentence so it reads with emphasis & feeling!
+  const edgeVoice = isBangla ? 'bn-BD-PradeepNeural' : 'en-US-AndrewMultilingualNeural';
+  const edgeLang = isBangla ? 'bn-BD' : 'en-US';
+
+  if (isExpressiveBook) {
+    const sentences = splitExpressiveSentences(rawClean);
+    const segmentBuffers = await Promise.all(
+      sentences.map(async (sentence, idx) => {
+        const isExclaim = /[!！]/.test(sentence);
+        const isQuestion = /[?？]/.test(sentence);
+        const isQuoteOrDialogue = /[“”"'‘’—:]/.test(sentence);
+
+        let rate = '+2%';
+        let pitch = '+1Hz';
+        let volume = '+14%';
+        if (isExclaim) {
+          rate = '+6%';
+          pitch = '+5Hz';
+          volume = '+22%';
+        } else if (isQuestion) {
+          rate = '+1%';
+          pitch = '+6Hz';
+          volume = '+15%';
+        } else if (isQuoteOrDialogue) {
+          rate = '-3%';
+          pitch = idx % 2 === 0 ? '+3Hz' : '-2Hz';
+          volume = '+18%';
+        } else if (sentence.length > 120) {
+          rate = '+4%';
+          pitch = '+0Hz';
+          volume = '+14%';
+        }
+
+        return streamEdgeTtsMp3({
+          text: sentence,
+          voice: edgeVoice,
+          lang: edgeLang,
+          rate,
+          pitch,
+          volume,
+          timeout: 11000,
+        });
+      })
+    );
+    const validSegs = segmentBuffers.filter((b): b is Buffer => Boolean(b && b.length > 64));
+    if (validSegs.length > 0) {
+      const merged = Buffer.concat(validSegs);
+      const entry = { buf: merged, mime: 'audio/mpeg' };
+      cacheTtsAudio(voiceKey, entry);
+      return entry;
+    }
+  }
+
+  const singleBuf = await streamEdgeTtsMp3({
+    text: rawClean,
+    voice: edgeVoice,
+    lang: edgeLang,
+    rate: '0%',
+    pitch: '0Hz',
+    volume: '+10%',
+    timeout: 11000,
+  });
+  if (singleBuf) {
+    const entry = { buf: singleBuf, mime: 'audio/mpeg' };
+    cacheTtsAudio(voiceKey, entry);
+    return entry;
+  }
+
+  return null;
 }
 
 function httpsGetTextWithLargeHeaders(url: string, headers: Record<string, string> = {}, timeoutMs = 4200): Promise<{ ok: boolean; status: number; text: string }> {
@@ -8911,10 +9287,11 @@ async function analyzeVideoChunkWithGemini(opts: {
   ].join('\n');
 
   const modelCandidates = opts.youtubeId
-    ? ['gemini-3.1-flash-lite', 'gemini-4-hydrogen']
-    : ['gemini-3.5-transcribe', 'gemini-3.1-flash-lite', 'gemini-4-hydrogen'];
+    ? ['gemini-4-hydrogen']
+    : ['gemini-3.5-transcribe', 'gemini-4-hydrogen'];
 
   for (const modelName of modelCandidates) {
+    if (Date.now() < geminiPermissionCooldownUntil) return null;
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
         const parts: any[] = opts.youtubeId
@@ -8983,9 +9360,13 @@ async function analyzeVideoChunkWithGemini(opts: {
           segments,
         };
       } catch (err: any) {
-        lastGeminiStatus = `error:${String(err?.status || '')}:${String(err?.message || err).slice(0, 180)}`;
-        console.warn(`[Gemini video analysis fallback ${modelName} attempt ${attempt + 1}]`, lastGeminiStatus);
-        if (attempt === 0) await new Promise((r) => setTimeout(r, 300));
+        if (isGeminiAuthOrPermissionError(err)) {
+          geminiPermissionCooldownUntil = Date.now() + GEMINI_PERMISSION_COOLDOWN_MS;
+          lastGeminiStatus = 'fallback_active';
+          return null;
+        }
+        lastGeminiStatus = `unavailable:${String(err?.status || '')}`;
+        if (attempt === 0) await new Promise((r) => setTimeout(r, 250));
       }
     }
   }
@@ -10001,6 +10382,7 @@ async function getUnifiedFeedYouTubePosts(
       const vid = String(rawItem?.id || '').trim();
       if (!vid) continue;
       if (suppressedIds.has(vid) || suppressedIds.has(`yt_feed_${vid}`)) continue;
+      if (matchesIdSet(excludeIds, vid, `yt_feed_${vid}`)) continue;
       if (notInterested.has(vid) || notInterested.has(`yt_feed_${vid}`)) continue;
       const channelId = String(rawItem?.snippet?.channelId || '');
       if (channelId && hiddenCreators.has(channelId)) continue;
@@ -10367,6 +10749,156 @@ async function getUnifiedFeedYouTubePosts(
   };
 }
 
+// ==========================================
+// BOOKS & EDUCATION HUB + MOVIES & DRAMA HUB
+// ==========================================
+
+app.get('/api/books/catalog', ah(async (req: Request, res: Response) => {
+  const category = String(req.query.category || 'all').trim() as BookCategory;
+  const country = String(req.query.country || 'all').trim() as EducationCountry;
+  const classLevel = String(req.query.classLevel || 'all').trim() as EducationClassLevel;
+  const q = String(req.query.q || '').trim();
+  const page = Math.max(1, parseInt(String(req.query.page || '1'), 10) || 1);
+  const suggestSeed = Math.max(0, parseInt(String(req.query.suggestSeed || '0'), 10) || 0);
+
+  const result = await getBooksCatalog({
+    category,
+    country,
+    classLevel,
+    q,
+    page,
+    suggestSeed,
+  });
+  res.json(result);
+}));
+
+app.get('/api/books/read', ah(async (req: Request, res: Response) => {
+  const id = String(req.query.id || '').trim();
+  const source = String(req.query.source || 'wikisource').trim() as BookCatalogItem['source'];
+  const title = String(req.query.title || '').trim();
+  const pageTitle = String(req.query.pageTitle || '').trim() || undefined;
+  const chapterTitle = String(req.query.chapterTitle || '').trim() || undefined;
+  const chapterOffset = Math.max(0, parseInt(String(req.query.chapterOffset || '0'), 10) || 0);
+  const workKey = String(req.query.workKey || '').trim() || undefined;
+  const archiveId = String(req.query.archiveId || '').trim() || undefined;
+  const textUrl = String(req.query.textUrl || '').trim() || undefined;
+  const author = String(req.query.author || '').trim() || undefined;
+  const externalUrl = String(req.query.externalUrl || '').trim() || undefined;
+
+  if (!id && !title && !pageTitle && !archiveId) {
+    return res.status(400).json({ error: 'MISSING_BOOK', message: 'Book identifier or title is required.' });
+  }
+
+  const content = await getBookReaderContent({
+    id,
+    source,
+    title,
+    pageTitle,
+    chapterTitle,
+    chapterOffset,
+    workKey,
+    archiveId,
+    textUrl,
+    author,
+    externalUrl,
+  });
+  res.json(content);
+}));
+
+app.get('/api/quran/surahs', ah(async (_req: Request, res: Response) => {
+  const surahs = await getQuranSurahs();
+  res.json({ surahs });
+}));
+
+app.get('/api/quran/surah/:number', ah(async (req: Request, res: Response) => {
+  const num = Math.min(114, Math.max(1, parseInt(String(req.params.number || '1'), 10) || 1));
+  const data = await getQuranSurah(num);
+  if (!data) {
+    return res.status(502).json({ error: 'QURAN_FETCH_FAILED', message: 'Could not load Surah from verified Quran source.' });
+  }
+  res.json(data);
+}));
+
+app.post('/api/tts/speak', ah(async (req: Request, res: Response) => {
+  const text = String(req.body?.text || '').trim();
+  const lang = req.body?.lang ? String(req.body.lang) : undefined;
+  const style = req.body?.style ? String(req.body.style) : undefined;
+  const mode = req.body?.mode ? String(req.body.mode) : undefined;
+  if (!text) {
+    return res.status(400).json({ error: 'MISSING_TEXT' });
+  }
+  const result = await synthesizePleasantVoice(text, { lang, style, mode });
+  if (!result) {
+    return res.status(503).json({ error: 'TTS_UNAVAILABLE' });
+  }
+  res.setHeader('Content-Type', result.mime);
+  res.setHeader('Cache-Control', 'public, max-age=86400');
+  res.send(result.buf);
+}));
+
+app.get('/api/tts/speak', ah(async (req: Request, res: Response) => {
+  const text = String(req.query.text || '').trim();
+  const lang = req.query.lang ? String(req.query.lang) : undefined;
+  const style = req.query.style ? String(req.query.style) : undefined;
+  const mode = req.query.mode ? String(req.query.mode) : undefined;
+  if (!text) {
+    return res.status(400).json({ error: 'MISSING_TEXT' });
+  }
+  const result = await synthesizePleasantVoice(text, { lang, style, mode });
+  if (!result) {
+    return res.status(503).json({ error: 'TTS_UNAVAILABLE' });
+  }
+  res.setHeader('Content-Type', result.mime);
+  res.setHeader('Cache-Control', 'public, max-age=86400');
+  res.send(result.buf);
+}));
+
+app.get('/api/movies/catalog', ah(async (req: Request, res: Response) => {
+  const region = String(req.query.region || 'all').trim() as MovieRegion;
+  const type = String(req.query.type || 'all').trim() as MovieFormatType;
+  const genre = String(req.query.genre || 'all').trim() as MovieGenre;
+  const q = String(req.query.q || '').trim();
+  const page = Math.max(1, parseInt(String(req.query.page || '1'), 10) || 1);
+
+  const result = await getMoviesCatalog(
+    { region, type, genre, q, page },
+    { searchYouTubeWebRich, fetchFromYouTubeApi }
+  );
+  res.json(result);
+}));
+
+app.get('/api/movies/detail', ah(async (req: Request, res: Response) => {
+  const id = String(req.query.id || '').trim();
+  const title = String(req.query.title || '').trim();
+  const rawSource = String(req.query.source || 'youtube').trim();
+  const source = (
+    rawSource === 'archive' || rawSource === 'dailymotion' || rawSource === 'bilibili' || rawSource === 'rutube'
+      ? rawSource
+      : 'youtube'
+  ) as 'youtube' | 'dailymotion' | 'archive' | 'bilibili' | 'rutube';
+  const region = (String(req.query.region || 'bangla_bd').trim() || 'bangla_bd') as Exclude<
+    MovieRegion,
+    'all' | 'kolkata_bn' | 'hindi_dub'
+  >;
+  const genre = (String(req.query.genre || 'drama').trim() || 'drama') as Exclude<MovieGenre, 'all'>;
+  const contentType = String(req.query.contentType || 'movie').trim() as 'movie' | 'drama' | 'series';
+  const channelTitle = String(req.query.channelTitle || '').trim() || undefined;
+  const thumbnailUrl = String(req.query.thumbnailUrl || '').trim() || undefined;
+  const youtubeId = String(req.query.youtubeId || '').trim() || undefined;
+  const embedUrl = String(req.query.embedUrl || '').trim() || undefined;
+  const videoUrl = String(req.query.videoUrl || '').trim() || undefined;
+
+  if (!title && !id) {
+    return res.status(400).json({ error: 'MISSING_MOVIE', message: 'Movie id or title is required.' });
+  }
+
+  const result = await getMovieDetailWithEpisodes(
+    { id, title, source, region, genre, contentType, channelTitle, thumbnailUrl, youtubeId, embedUrl, videoUrl },
+    { searchYouTubeWebRich }
+  );
+  res.json(result);
+}));
+
 // Mixed Social Discovery Feed (Real Multi-Region TikTok, Instagram Reels, Facebook Watch & Creators)
 app.get('/api/social/mixed', ah(async (req: Request, res: Response) => {
   const currentUserId = (req as any).userId as string | undefined;
@@ -10374,6 +10906,11 @@ app.get('/api/social/mixed', ah(async (req: Request, res: Response) => {
   const pageSize = Math.min(30, Math.max(3, parseInt((req.query.pageSize as string) || '12', 10) || 12));
   const suppressedIds = await getSuppressedSetFromReq(req);
   const excludeIds = getExcludeSetFromReq(req);
+  const crossExcludeIds = getCrossExcludeSetFromReq(req);
+  const strictExclude = req.query.strictExclude === '1';
+  const minDurationSec = Math.max(0, parseInt(String(req.query.minDuration || '0'), 10) || 0);
+  const maxDurationSec = Math.max(0, parseInt(String(req.query.maxDuration || '0'), 10) || 0);
+  const bucket = String(req.query.bucket || '').trim().toLowerCase();
   const seed = getSeedFromReq(req);
   const userCountry = getUserCountryFromReq(req);
   const profile = currentUserId ? await db.getRecommendationProfile(currentUserId) : null;
@@ -10385,39 +10922,81 @@ app.get('/api/social/mixed', ah(async (req: Request, res: Response) => {
     void expandMixedSocialDiscoveryPool().catch(() => undefined);
   }
 
-  const [{ posts: rawSocialPosts, creators: socialCreators }, allUsers] = await Promise.all([
+  let [{ posts: rawSocialPosts, creators: socialCreators }, allUsers] = await Promise.all([
     fetchMixedSocialDiscoveryFeed(userCountry),
     db.getAllUsers().catch(() => []),
   ]);
 
+  if (minDurationSec > 120) {
+    const longSocialCount = rawSocialPosts.filter(
+      (p) => isAuthenticSocialPost(p) && getSocialPostDurationSeconds(p) >= minDurationSec
+    ).length;
+    if (longSocialCount < 4) {
+      // Expand asynchronously so /api/social/mixed stays <20ms and never triggers client 4500ms timeout
+      void expandMixedSocialDiscoveryPool().catch(() => undefined);
+    }
+  }
+
   const filterSocial = (list: Post[], useExclude: boolean) =>
     list.filter((p) => {
+      if (!isAuthenticSocialPost(p)) return false;
       if (!isServerMediaPostPlayable(p)) return false;
       const ext = p.externalId || '';
       if (suppressedIds.has(p.id) || (ext && suppressedIds.has(ext))) return false;
-      if (useExclude && (excludeIds.has(p.id) || (ext && excludeIds.has(ext)))) return false;
+      if (matchesIdSet(crossExcludeIds, p.id, ext)) return false;
+      if (useExclude && matchesIdSet(excludeIds, p.id, ext)) return false;
       if (notInterestedIds.has(p.id) || (ext && notInterestedIds.has(ext))) return false;
       if (hiddenCreators.has(p.author.id)) return false;
+      const durSec = getSocialPostDurationSeconds(p);
+      if (minDurationSec > 0 && durSec < minDurationSec) return false;
+      if (maxDurationSec > 0 && durSec > maxDurationSec) return false;
+      // Reserve >120s social videos strictly for the large Video Section bucket
+      if ((bucket === 'home' || bucket === 'shorts') && durSec > 120) return false;
       return true;
     });
 
   const unseenPool = filterSocial(rawSocialPosts, true);
-  const fullPool = filterSocial(rawSocialPosts, false);
+  // Strict cross-section guarantee: fullPool NEVER admits crossExcludeIds (and when strictExclude=1, NEVER re-admits excludeIds)
+  const fullPool = strictExclude ? unseenPool : filterSocial(rawSocialPosts, false);
 
   const seedHash = Array.from(seed || 'ml').reduce((acc, ch) => (acc * 31 + ch.charCodeAt(0)) >>> 0, 7);
   const rotateList = <T,>(arr: T[], step: number) =>
     arr.length > 1 ? arr.map((_, i) => arr[(i + (step % arr.length)) % arr.length]) : arr;
 
-  const unseenTk = rotateList(unseenPool.filter((p) => p.source === 'tiktok'), seedHash);
-  const unseenIg = rotateList(unseenPool.filter((p) => p.source === 'instagram'), seedHash);
-  const unseenFb = rotateList(unseenPool.filter((p) => p.source === 'facebook'), seedHash);
+  // Deterministic disjoint lane partition between Home ('home', parity 0) and Shorts ('shorts', parity 1)
+  const partitionByLane = (arr: Post[]) => {
+    if (bucket !== 'home' && bucket !== 'shorts') return arr;
+    const wantParity = bucket === 'home' ? 0 : 1;
+    return arr.filter((p) => {
+      const s = String(p.externalId || p.id);
+      let h = 2166136261;
+      for (let i = 0; i < s.length; i++) {
+        h ^= s.charCodeAt(i);
+        h = Math.imul(h, 16777619);
+      }
+      return (h >>> 0) % 2 === wantParity;
+    });
+  };
 
-  const allTk = rotateList(fullPool.filter((p) => p.source === 'tiktok'), seedHash);
-  const allIg = rotateList(fullPool.filter((p) => p.source === 'instagram'), seedHash);
-  const allFb = rotateList(fullPool.filter((p) => p.source === 'facebook'), seedHash);
+  const unseenBb = rotateList(partitionByLane(unseenPool.filter((p) => p.source === 'bilibili')), seedHash);
+  const unseenTk = rotateList(partitionByLane(unseenPool.filter((p) => p.source === 'tiktok')), seedHash);
+  const unseenIg = rotateList(partitionByLane(unseenPool.filter((p) => p.source === 'instagram')), seedHash);
+  const unseenFb = rotateList(partitionByLane(unseenPool.filter((p) => p.source === 'facebook')), seedHash);
 
-  // Pick perPlatform items cleanly per platform: unseen first, then modular wrap from fullPool so deep scroll never collapses to YouTube-only
-  const perPlatform = Math.max(1, Math.ceil(pageSize / 3));
+  const allBb = rotateList(partitionByLane(fullPool.filter((p) => p.source === 'bilibili')), seedHash);
+  const allTk = rotateList(partitionByLane(fullPool.filter((p) => p.source === 'tiktok')), seedHash);
+  const allIg = rotateList(partitionByLane(fullPool.filter((p) => p.source === 'instagram')), seedHash);
+  const allFb = rotateList(partitionByLane(fullPool.filter((p) => p.source === 'facebook')), seedHash);
+
+  if (unseenBb.length + unseenTk.length + unseenIg.length + unseenFb.length < pageSize * 2) {
+    void expandMixedSocialDiscoveryPool().catch(() => undefined);
+  }
+
+  const activePlatformCount = Math.max(
+    1,
+    [allBb, allTk, allIg, allFb].filter((arr) => arr.length > 0).length
+  );
+  const perPlatform = Math.max(1, Math.ceil(pageSize / activePlatformCount));
   const platformOffset = (page - 1) * perPlatform;
 
   const takePlatformItems = (unseen: Post[], all: Post[]): Post[] => {
@@ -10430,6 +11009,7 @@ app.get('/api/social/mixed', ah(async (req: Request, res: Response) => {
         picked.push(candidate);
       }
     }
+    // Always preserve equal 4-platform rhythm across endless scroll when unseen for a bucket depletes
     if (picked.length < perPlatform && all.length > 0) {
       const start = platformOffset % all.length;
       for (let step = 0; step < all.length && picked.length < perPlatform; step++) {
@@ -10443,6 +11023,7 @@ app.get('/api/social/mixed', ah(async (req: Request, res: Response) => {
     return picked;
   };
 
+  const pBb = takePlatformItems(unseenBb, allBb);
   const pTk = takePlatformItems(unseenTk, allTk);
   const pIg = takePlatformItems(unseenIg, allIg);
   const pFb = takePlatformItems(unseenFb, allFb);
@@ -10455,13 +11036,29 @@ app.get('/api/social/mixed', ah(async (req: Request, res: Response) => {
     slice.push(p);
   };
 
-  for (let i = 0; i < perPlatform && slice.length < pageSize; i++) {
+  // Exact platform rotation: Bilibili -> TikTok -> Instagram -> Facebook
+  const maxPickLen = Math.max(pBb.length, pTk.length, pIg.length, pFb.length, 1);
+  for (let i = 0; i < maxPickLen && slice.length < pageSize; i++) {
+    if (i < pBb.length && slice.length < pageSize) pushUniquePage(pBb[i]);
     if (i < pTk.length && slice.length < pageSize) pushUniquePage(pTk[i]);
     if (i < pIg.length && slice.length < pageSize) pushUniquePage(pIg[i]);
     if (i < pFb.length && slice.length < pageSize) pushUniquePage(pFb[i]);
   }
 
-  const hasMore = allTk.length > 0 || allIg.length > 0 || allFb.length > 0;
+  // If fewer platforms have matching items, top up cleanly in Bilibili -> TikTok -> Instagram -> Facebook order
+  if (slice.length < pageSize) {
+    const buckets = [allBb, allTk, allIg, allFb];
+    const maxRem = Math.max(...buckets.map((b) => b.length), 0);
+    for (let i = 0; i < maxRem && slice.length < pageSize; i++) {
+      for (const b of buckets) {
+        if (i < b.length && slice.length < pageSize) pushUniquePage(b[i]);
+      }
+    }
+  }
+
+  const hasMore =
+    allBb.length + allTk.length + allIg.length + allFb.length > 0 ||
+    unseenBb.length + unseenTk.length + unseenIg.length + unseenFb.length > 0;
 
   const creators: SocialDiscoveryCreator[] = [];
   const seenCreators = new Set<string>();
@@ -10499,15 +11096,25 @@ app.get('/api/social/mixed', ah(async (req: Request, res: Response) => {
     creators,
     page,
     hasMore,
-    total: allTk.length + allIg.length + allFb.length,
+    total: allBb.length + allTk.length + allIg.length + allFb.length,
   });
 }));
 
-// Creator Profile & Full Video List (TikTok, Instagram, Facebook)
+// Creator Profile & Full Video List (TikTok, Instagram, Facebook, RedNote, Bilibili, Douyin)
 app.get('/api/social/creator', ah(async (req: Request, res: Response) => {
   const rawSource = String(req.query.source || 'tiktok').toLowerCase().trim();
-  const source: 'tiktok' | 'instagram' | 'facebook' =
-    rawSource === 'instagram' ? 'instagram' : rawSource === 'facebook' ? 'facebook' : 'tiktok';
+  const source: 'tiktok' | 'instagram' | 'facebook' | 'rednote' | 'bilibili' | 'douyin' =
+    rawSource === 'instagram'
+      ? 'instagram'
+      : rawSource === 'facebook'
+        ? 'facebook'
+        : rawSource === 'rednote'
+          ? 'rednote'
+          : rawSource === 'bilibili'
+            ? 'bilibili'
+            : rawSource === 'douyin'
+              ? 'douyin'
+              : 'tiktok';
   const username = String(req.query.username || '').trim();
   const userId = String(req.query.userId || '').trim();
   const displayName = String(req.query.displayName || '').trim();
@@ -10540,6 +11147,8 @@ app.get('/api/posts', ah(async (req: Request, res: Response) => {
   const suppressedIds = await getSuppressedSetFromReq(req);
   const seed = getSeedFromReq(req);
   const excludeIds = getExcludeSetFromReq(req);
+  const crossExcludeIds = getCrossExcludeSetFromReq(req);
+  const allForbiddenIds = new Set<string>([...excludeIds, ...crossExcludeIds]);
 
   const rawPosts = await db.getAllPosts();
   const profile = currentUserId ? await db.getRecommendationProfile(currentUserId) : null;
@@ -10580,6 +11189,8 @@ app.get('/api/posts', ah(async (req: Request, res: Response) => {
         isServerMediaPostPlayable(p) &&
         !hiddenCreators.has(p.author.id) &&
         !notInterestedIds.has(p.id) &&
+        !matchesIdSet(crossExcludeIds, p.id, p.externalId) &&
+        !matchesIdSet(excludeIds, p.id, p.externalId) &&
         (await db.canViewerSeePost(currentUserId, p))
       ) {
         motherlandPosts.push(p);
@@ -10606,6 +11217,8 @@ app.get('/api/posts', ah(async (req: Request, res: Response) => {
         isServerMediaPostPlayable(p) &&
         !hiddenCreators.has(p.author.id) &&
         !notInterestedIds.has(p.id) &&
+        !matchesIdSet(crossExcludeIds, p.id, p.externalId) &&
+        !matchesIdSet(excludeIds, p.id, p.externalId) &&
         !(p.mediaType === 'video' && (suppressedIds.has(p.id) || (p.externalId && suppressedIds.has(p.externalId))))
     );
     const mlBatchLimit = Math.max(2, Math.floor(pageSize / 2));
@@ -10617,19 +11230,21 @@ app.get('/api/posts', ah(async (req: Request, res: Response) => {
       ytTarget,
       suppressedIds,
       seed,
-      excludeIds,
+      allForbiddenIds,
       rawYtCursor,
       currentUserId,
       { feedMode: 'for_you', refreshGen, refreshMode, profile, userCountry: getUserCountryFromReq(req) }
     );
 
-    const hydratedYt = await db.hydratePostsForUserBatch(ytRes.posts, currentUserId);
+    const hydratedYt = (await db.hydratePostsForUserBatch(ytRes.posts, currentUserId)).filter(
+      (p) => !matchesIdSet(allForbiddenIds, p.id, p.externalId)
+    );
     const distributed = scoreAndDistributeFeedPosts([...mlSlice, ...hydratedYt], {
       mode: 'for_you',
       profile,
       friendIds,
       followedIds,
-      excludeIds,
+      excludeIds: allForbiddenIds,
       seed,
       refreshGen,
       limit: pageSize,
@@ -10657,6 +11272,8 @@ app.get('/api/posts', ah(async (req: Request, res: Response) => {
         isServerMediaPostPlayable(p) &&
         !hiddenCreators.has(p.author.id) &&
         !notInterestedIds.has(p.id) &&
+        !matchesIdSet(crossExcludeIds, p.id, p.externalId) &&
+        !matchesIdSet(excludeIds, p.id, p.externalId) &&
         !(p.mediaType === 'video' && (suppressedIds.has(p.id) || (p.externalId && suppressedIds.has(p.externalId)))) &&
         (await db.canViewerSeePost(currentUserId, p))
       ) {
@@ -10678,19 +11295,21 @@ app.get('/api/posts', ah(async (req: Request, res: Response) => {
       ytTargetCount,
       suppressedIds,
       seed,
-      excludeIds,
+      allForbiddenIds,
       rawYtCursor,
       currentUserId,
       { feedMode: 'all', refreshGen, refreshMode, profile, userCountry: getUserCountryFromReq(req) }
     );
 
-    const hydratedYt = await db.hydratePostsForUserBatch(ytRes.posts, currentUserId);
+    const hydratedYt = (await db.hydratePostsForUserBatch(ytRes.posts, currentUserId)).filter(
+      (p) => !matchesIdSet(allForbiddenIds, p.id, p.externalId)
+    );
     const unifiedPosts = scoreAndDistributeFeedPosts([...hydratedMotherland, ...hydratedYt], {
       mode: 'all',
       profile,
       friendIds,
       followedIds,
-      excludeIds,
+      excludeIds: allForbiddenIds,
       seed,
       refreshGen,
       limit: pageSize,
@@ -11392,10 +12011,18 @@ app.get('/api/videos/shorts', ah(async (req: Request, res: Response) => {
   const suppressed = includeWatched ? new Set<string>() : await getSuppressedSetFromReq(req);
   const seed = getSeedFromReq(req);
   const excludeIds = getExcludeSetFromReq(req);
+  const crossExcludeIds = getCrossExcludeSetFromReq(req);
+  const strictExclude = req.query.strictExclude !== '0';
 
   const currentUserId = (req as any).userId as string | undefined;
   const filteredLocal = prioritizeFreshItems(
-    allLocal.filter((s) => !suppressed.has(s.id) && !(s.youtubeId && suppressed.has(s.youtubeId))),
+    allLocal.filter(
+      (s) =>
+        !suppressed.has(s.id) &&
+        !(s.youtubeId && suppressed.has(s.youtubeId)) &&
+        !matchesIdSet(crossExcludeIds, s.id, s.youtubeId) &&
+        (!strictExclude || !matchesIdSet(excludeIds, s.id, s.youtubeId))
+    ),
     excludeIds,
     `${seed}_local_shorts`
   );
@@ -11532,12 +12159,13 @@ app.get('/api/videos/shorts', ah(async (req: Request, res: Response) => {
           );
           for (const item of statsData.items || []) {
             if (seenYtIds.has(item.id) || suppressed.has(item.id)) continue;
+            if (matchesIdSet(crossExcludeIds, item.id)) continue;
             if (!isServerYouTubeRawPlayable(item, userCountry)) continue;
             const dur = parseIsoDurationToSeconds(item.contentDetails?.duration);
             if (!Number.isFinite(dur) || dur <= 0 || dur > 180) continue;
             const mappedShort = mapRawShort(item, dur, channelMetaMap);
-            if (excludeIds.has(item.id)) {
-              if (!deferredYtIds.has(item.id)) {
+            if (matchesIdSet(excludeIds, item.id)) {
+              if (!strictExclude && !deferredYtIds.has(item.id)) {
                 deferredYtIds.add(item.id);
                 deferredYtShorts.push(mappedShort);
               }
@@ -11596,12 +12224,13 @@ app.get('/api/videos/shorts', ah(async (req: Request, res: Response) => {
         );
         for (const item of rawCombined) {
           if (seenYtIds.has(item.id) || suppressed.has(item.id)) continue;
+          if (matchesIdSet(crossExcludeIds, item.id)) continue;
           if (!isServerYouTubeRawPlayable(item, userCountry)) continue;
           const dur = parseIsoDurationToSeconds(item.contentDetails?.duration);
           if (!Number.isFinite(dur) || dur <= 0 || dur > 180) continue;
           const mappedShort = mapRawShort(item, dur, channelMetaMap);
-          if (excludeIds.has(item.id)) {
-            if (!deferredYtIds.has(item.id)) {
+          if (matchesIdSet(excludeIds, item.id)) {
+            if (!strictExclude && !deferredYtIds.has(item.id)) {
               deferredYtIds.add(item.id);
               deferredYtShorts.push(mappedShort);
             }
@@ -11627,10 +12256,10 @@ app.get('/api/videos/shorts', ah(async (req: Request, res: Response) => {
       }
     } else {
       const baseCatalog = Array.from(new Set(REAL_YOUTUBE_CATALOG.shorts)).filter(
-        (vid) => !suppressed.has(vid) && !seenYtIds.has(vid)
+        (vid) => !suppressed.has(vid) && !seenYtIds.has(vid) && !matchesIdSet(crossExcludeIds, vid)
       );
-      const freshCatalog = seededShuffle(baseCatalog.filter((vid) => !excludeIds.has(vid)), `${seed}_yt_shorts`);
-      const excludedCatalog = seededShuffle(baseCatalog.filter((vid) => excludeIds.has(vid)), `${seed}_yt_shorts_fb`);
+      const freshCatalog = seededShuffle(baseCatalog.filter((vid) => !matchesIdSet(excludeIds, vid)), `${seed}_yt_shorts`);
+      const excludedCatalog = strictExclude ? [] : seededShuffle(baseCatalog.filter((vid) => excludeIds.has(vid)), `${seed}_yt_shorts_fb`);
       const fallbackPool = [...freshCatalog, ...excludedCatalog];
       const sliceIds = fallbackPool.slice(cursor.offset, cursor.offset + pageSize);
       if (sliceIds.length > 0) {
@@ -11645,12 +12274,13 @@ app.get('/api/videos/shorts', ah(async (req: Request, res: Response) => {
           );
           for (const item of statsData.items || []) {
             if (seenYtIds.has(item.id) || suppressed.has(item.id)) continue;
+            if (matchesIdSet(crossExcludeIds, item.id)) continue;
             if (!isServerYouTubeRawPlayable(item, userCountry)) continue;
             const dur = parseIsoDurationToSeconds(item.contentDetails?.duration);
             if (!Number.isFinite(dur) || dur <= 0 || dur > 180) continue;
             const mappedShort = mapRawShort(item, dur, channelMetaMap);
-            if (excludeIds.has(item.id)) {
-              if (!deferredYtIds.has(item.id)) {
+            if (matchesIdSet(excludeIds, item.id)) {
+              if (!strictExclude && !deferredYtIds.has(item.id)) {
                 deferredYtIds.add(item.id);
                 deferredYtShorts.push(mappedShort);
               }
@@ -11688,11 +12318,12 @@ app.get('/api/videos/shorts', ah(async (req: Request, res: Response) => {
     cursor = nextCursor;
   }
 
-  // Graceful non-suppressed top-up so repeated Home/Shorts visits never starve to empty
-  if (localSlice.length + ytShorts.length < pageSize && deferredYtShorts.length > 0 && (!rawToken || page === 1 || localSlice.length + ytShorts.length === 0)) {
+  // Graceful top-up only when strictExclude is off (NEVER repeat exited/consumed Shorts!)
+  if (!strictExclude && localSlice.length + ytShorts.length < pageSize && deferredYtShorts.length > 0 && (!rawToken || page === 1 || localSlice.length + ytShorts.length === 0)) {
     for (const s of deferredYtShorts) {
       if (localSlice.length + ytShorts.length >= pageSize) break;
       if (suppressed.has(s.id) || (s.youtubeId && suppressed.has(s.youtubeId))) continue;
+      if (matchesIdSet(crossExcludeIds, s.id, s.youtubeId)) continue;
       if (!seenYtIds.has(s.id)) {
         seenYtIds.add(s.id);
         ytShorts.push(s);
@@ -11783,14 +12414,22 @@ app.post('/api/videos/shorts', ah(async (req: Request, res: Response) => {
 }));
 
 app.get('/api/videos/long', ah(async (req: Request, res: Response) => {
-  const all = (await db.getLongVideos()).filter((v) => isServerMediaPostPlayable(v));
+  const all = (await db.getLongVideos()).filter(
+    (v) =>
+      isServerMediaPostPlayable(v) &&
+      (Boolean(v.isLive) || parseServerDurationSeconds(v.duration) > 120)
+  );
   const suppressed = await getSuppressedSetFromReq(req);
   const seed = getSeedFromReq(req);
   const excludeIds = getExcludeSetFromReq(req);
-  const visible =
-    req.query.includeWatched === '1' || suppressed.size === 0
-      ? all
-      : all.filter((v) => !suppressed.has(v.id) && !(v.youtubeId && suppressed.has(v.youtubeId)));
+  const crossExcludeIds = getCrossExcludeSetFromReq(req);
+  const visible = all.filter((v) => {
+    if (req.query.includeWatched !== '1' && suppressed.size > 0) {
+      if (suppressed.has(v.id) || (v.youtubeId && suppressed.has(v.youtubeId))) return false;
+    }
+    if (matchesIdSet(crossExcludeIds, v.id, v.youtubeId)) return false;
+    return true;
+  });
   res.json({
     videos: prioritizeFreshItems(visible, excludeIds, `${seed}_long`),
   });
@@ -11911,6 +12550,10 @@ app.post('/api/helper-bd/resolve', ah(async (req: Request, res: Response) => {
 
 app.get('/api/helper-bd/stream', ah(async (req: Request, res: Response) => {
   await proxyHelperBdStream(req, res);
+}));
+
+app.get('/api/helper-bd/image', ah(async (req: Request, res: Response) => {
+  await proxyHelperBdImage(req, res);
 }));
 
 app.get('/api/helper-bd/resolve-stream', ah(async (req: Request, res: Response) => {

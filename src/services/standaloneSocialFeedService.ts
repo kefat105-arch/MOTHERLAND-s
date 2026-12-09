@@ -1,5 +1,5 @@
 /**
- * Standalone Browser-Direct Multi-Platform Social Service (TikTok / Instagram / Facebook)
+ * Standalone Browser-Direct Multi-Platform Social Service (TikTok / Instagram / Facebook / RedNote / Bilibili / Douyin)
  * Runs completely independently of the MOTHERLAND backend server so Reels, Videos,
  * Stories, and Multi-Platform Search appear immediately at 0ms while any backend
  * wakes up silently in the background.
@@ -8,6 +8,7 @@
 import type { PlatformSource, Post, SearchAccountResult, Story } from '../types';
 import { directMetaSocialService } from './directMetaSocialService';
 import { directTikTokService } from './directTikTokService';
+import { directChineseSocialService } from './directChineseSocialService';
 import { isAppOnline, isMotherlandServerAvailable } from './offlineVideoEngine';
 import {
   filterPlayableVideos,
@@ -27,12 +28,19 @@ export interface StandaloneSocialCreator {
 
 export function unwrapDirectMediaUrl(rawUrl?: string): string {
   if (!rawUrl || typeof rawUrl !== 'string') return '';
-  if (rawUrl.startsWith('/api/helper-bd/stream?')) {
+  if (rawUrl.startsWith('/api/helper-bd/stream?') || rawUrl.startsWith('/api/helper-bd/image?')) {
+    // Bilibili CDNs strictly require server-side Referer: https://www.bilibili.com/ header; never unwrap them
+    if (/(bilivideo|hdslb|bilibili)/i.test(rawUrl)) {
+      return rawUrl;
+    }
     if (isMotherlandServerAvailable()) return rawUrl;
     try {
       const qs = rawUrl.split('?')[1] || '';
       const target = new URLSearchParams(qs).get('url');
       if (target && /^https?:\/\//i.test(target)) {
+        if (/(bilivideo|hdslb|bilibili)/i.test(target)) {
+          return rawUrl;
+        }
         return target;
       }
     } catch {
@@ -56,6 +64,9 @@ function interleaveSocialBuckets(
   tkList: Post[],
   igList: Post[],
   fbList: Post[],
+  _rnList: Post[],
+  bbList: Post[],
+  _dyList: Post[],
   limit: number
 ): Post[] {
   const merged: Post[] = [];
@@ -66,8 +77,10 @@ function interleaveSocialBuckets(
     merged.push(post);
   };
 
-  const maxLen = Math.max(tkList.length, igList.length, fbList.length);
+  // Exact platform sequence after YouTube: Bilibili -> TikTok -> Instagram -> Facebook
+  const maxLen = Math.max(bbList.length, tkList.length, igList.length, fbList.length);
   for (let i = 0; i < maxLen && merged.length < limit; i++) {
+    if (i < bbList.length && merged.length < limit) pushUnique(bbList[i]);
     if (i < tkList.length && merged.length < limit) pushUnique(tkList[i]);
     if (i < igList.length && merged.length < limit) pushUnique(igList[i]);
     if (i < fbList.length && merged.length < limit) pushUnique(fbList[i]);
@@ -81,6 +94,7 @@ export const standaloneSocialFeedService = {
     pageSize = 15,
     signal?: AbortSignal,
     options?: {
+      bucket?: 'home' | 'shorts' | 'video';
       excludeIds?: Set<string>;
       minDurationSec?: number;
       maxDurationSec?: number;
@@ -94,7 +108,9 @@ export const standaloneSocialFeedService = {
       return { posts: [], creators: [], hasMore: false };
     }
 
-    const [tkRes, metaRes] = await Promise.all([
+    const bucket = options?.bucket;
+    const maxDurOpt = options?.maxDurationSec ?? (bucket === 'home' || bucket === 'shorts' ? 120 : undefined);
+    const [tkRes, metaRes, cnRes] = await Promise.all([
       directTikTokService
         .getDirectTikTokMixedFeed({
           page,
@@ -102,7 +118,7 @@ export const standaloneSocialFeedService = {
           signal,
           excludeIds: options?.excludeIds,
           minDurationSec: options?.minDurationSec,
-          maxDurationSec: options?.maxDurationSec,
+          maxDurationSec: maxDurOpt,
         })
         .catch(() => ({ posts: [] as Post[], creators: [], hasMore: false })),
       directMetaSocialService
@@ -111,23 +127,67 @@ export const standaloneSocialFeedService = {
           pageSize: Math.max(10, Math.ceil(pageSize * 0.85)),
           excludeIds: options?.excludeIds,
           minDurationSec: options?.minDurationSec,
-          maxDurationSec: options?.maxDurationSec,
+          maxDurationSec: maxDurOpt,
+        })
+        .catch(() => ({ posts: [] as Post[], creators: [], hasMore: false })),
+      directChineseSocialService
+        .getCachedMixedFeed({
+          page,
+          pageSize: Math.max(8, Math.ceil(pageSize * 0.75)),
+          excludeIds: options?.excludeIds,
+          minDurationSec: options?.minDurationSec,
+          maxDurationSec: maxDurOpt,
         })
         .catch(() => ({ posts: [] as Post[], creators: [], hasMore: false })),
     ]);
 
-    const tkList = filterPlayableVideos((tkRes.posts || []).map(normalizePostForBrowser));
-    const igList = filterPlayableVideos(
-      (metaRes.posts || []).filter((p) => p.source === 'instagram').map(normalizePostForBrowser)
+    const filterLane = (list: Post[]) => {
+      if (bucket !== 'home' && bucket !== 'shorts') return list;
+      const want = bucket === 'home' ? 0 : 1;
+      return list.filter((p) => {
+        const s = String(p.externalId || p.id);
+        let h = 2166136261;
+        for (let i = 0; i < s.length; i++) {
+          h ^= s.charCodeAt(i);
+          h = Math.imul(h, 16777619);
+        }
+        return (h >>> 0) % 2 === want;
+      });
+    };
+
+    const tkList = filterLane(filterPlayableVideos((tkRes.posts || []).map(normalizePostForBrowser)));
+    const igList = filterLane(
+      filterPlayableVideos(
+        (metaRes.posts || []).filter((p) => p.source === 'instagram').map(normalizePostForBrowser)
+      )
     );
-    const fbList = filterPlayableVideos(
-      (metaRes.posts || []).filter((p) => p.source === 'facebook').map(normalizePostForBrowser)
+    const fbList = filterLane(
+      filterPlayableVideos(
+        (metaRes.posts || []).filter((p) => p.source === 'facebook').map(normalizePostForBrowser)
+      )
+    );
+    const rnList = filterLane(
+      filterPlayableVideos(
+        (cnRes.posts || []).filter((p) => p.source === 'rednote').map(normalizePostForBrowser)
+      )
+    );
+    const bbList = filterLane(
+      filterPlayableVideos(
+        (cnRes.posts || []).filter((p) => p.source === 'bilibili').map(normalizePostForBrowser)
+      )
+    );
+    const dyList = filterLane(
+      filterPlayableVideos(
+        (cnRes.posts || []).filter((p) => p.source === 'douyin').map(normalizePostForBrowser)
+      )
     );
 
-    const posts = filterPlayableVideos(interleaveSocialBuckets(tkList, igList, fbList, pageSize));
+    const posts = filterPlayableVideos(
+      interleaveSocialBuckets(tkList, igList, fbList, rnList, bbList, dyList, pageSize)
+    );
 
     const creatorMap = new Map<string, StandaloneSocialCreator>();
-    for (const c of [...(tkRes.creators || []), ...(metaRes.creators || [])]) {
+    for (const c of [...(tkRes.creators || []), ...(metaRes.creators || []), ...(cnRes.creators || [])]) {
       const k = `${c.source}:${(c.username || c.id).toLowerCase()}`;
       if (!creatorMap.has(k)) creatorMap.set(k, c);
     }
@@ -148,8 +208,8 @@ export const standaloneSocialFeedService = {
 
     return {
       posts,
-      creators: Array.from(creatorMap.values()).slice(0, 18),
-      hasMore: Boolean(tkRes.hasMore || metaRes.hasMore || posts.length > 0),
+      creators: Array.from(creatorMap.values()).slice(0, 24),
+      hasMore: Boolean(tkRes.hasMore || metaRes.hasMore || cnRes.hasMore || posts.length > 0),
     };
   },
 
@@ -174,7 +234,7 @@ export const standaloneSocialFeedService = {
         userId: p.author?.id || `${p.source}_creator`,
         userDisplayName: p.author?.displayName || p.source,
         userUsername: p.author?.username || p.source,
-        userAvatar: p.author?.avatar || p.thumbnailUrl || '',
+        userAvatar: unwrapDirectMediaUrl(p.author?.avatar) || unwrapDirectMediaUrl(p.thumbnailUrl) || '',
         source: p.source,
         originalUrl: p.originalUrl,
         mediaUrl: cleanMedia,
@@ -203,9 +263,10 @@ export const standaloneSocialFeedService = {
     const clean = query.trim();
     if (!clean) return { posts: [], accounts: [] };
 
-    const [tkCached, metaCached] = await Promise.all([
+    const [tkCached, metaCached, cnCached] = await Promise.all([
       directTikTokService.searchCached(clean).catch(() => ({ posts: [] as Post[], creators: [] })),
       directMetaSocialService.searchCached(clean).catch(() => ({ posts: [] as Post[], creators: [] })),
+      directChineseSocialService.searchCached(clean).catch(() => ({ posts: [] as Post[], creators: [] })),
     ]);
 
     let tkPosts = filterPlayableVideos((tkCached.posts || []).map(normalizePostForBrowser));
@@ -215,10 +276,26 @@ export const standaloneSocialFeedService = {
     let fbPosts = filterPlayableVideos(
       (metaCached.posts || []).filter((p) => p.source === 'facebook').map(normalizePostForBrowser)
     );
+    let rnPosts = filterPlayableVideos(
+      (cnCached.posts || []).filter((p) => p.source === 'rednote').map(normalizePostForBrowser)
+    );
+    let bbPosts = filterPlayableVideos(
+      (cnCached.posts || []).filter((p) => p.source === 'bilibili').map(normalizePostForBrowser)
+    );
+    let dyPosts = filterPlayableVideos(
+      (cnCached.posts || []).filter((p) => p.source === 'douyin').map(normalizePostForBrowser)
+    );
 
     // If local pools don't have cached matches yet, supplement from live browser-direct discovery
-    if (tkPosts.length === 0 && igPosts.length === 0 && fbPosts.length === 0) {
-      const liveFeed = await this.getMixedFeed(1, 15, signal).catch(() => ({
+    if (
+      tkPosts.length === 0 &&
+      igPosts.length === 0 &&
+      fbPosts.length === 0 &&
+      rnPosts.length === 0 &&
+      bbPosts.length === 0 &&
+      dyPosts.length === 0
+    ) {
+      const liveFeed = await this.getMixedFeed(1, 18, signal).catch(() => ({
         posts: [] as Post[],
         creators: [] as StandaloneSocialCreator[],
       }));
@@ -233,9 +310,14 @@ export const standaloneSocialFeedService = {
       tkPosts = pool.filter((p) => p.source === 'tiktok');
       igPosts = pool.filter((p) => p.source === 'instagram');
       fbPosts = pool.filter((p) => p.source === 'facebook');
+      rnPosts = pool.filter((p) => p.source === 'rednote');
+      bbPosts = pool.filter((p) => p.source === 'bilibili');
+      dyPosts = pool.filter((p) => p.source === 'douyin');
     }
 
-    const posts = filterPlayableVideos(interleaveSocialBuckets(tkPosts, igPosts, fbPosts, 15));
+    const posts = filterPlayableVideos(
+      interleaveSocialBuckets(tkPosts, igPosts, fbPosts, rnPosts, bbPosts, dyPosts, 18)
+    );
     const accountMap = new Map<string, SearchAccountResult>();
     const pushCreator = (c: {
       id: string;
@@ -252,13 +334,14 @@ export const standaloneSocialFeedService = {
         source: c.source,
         displayName: c.displayName,
         username: c.username,
-        avatar: c.avatar,
+        avatar: unwrapDirectMediaUrl(c.avatar) || c.avatar,
         followerCount: c.followersCount,
       });
     };
 
     for (const c of tkCached.creators || []) pushCreator(c);
     for (const c of metaCached.creators || []) pushCreator(c);
+    for (const c of cnCached.creators || []) pushCreator(c);
     for (const p of posts) {
       if (p.author?.displayName) {
         pushCreator({

@@ -25,6 +25,8 @@ import {
   Music2,
   Camera,
   Globe,
+  Tv,
+  BookOpen,
 } from 'lucide-react';
 import {
   useOfflineConnectivity,
@@ -82,6 +84,8 @@ import { MotherlandLiveView } from './components/live/MotherlandLiveView';
 import { ServerManagementModal } from './components/ServerManagementModal';
 import { GamesHubView } from './components/games/GamesHubView';
 import { BmGamesIcon } from './components/games/BmGamesIcon';
+import { BooksAppView } from './components/books/BooksAppView';
+import { MoviesAppView } from './components/movies/MoviesAppView';
 import { useWebRTC } from './hooks/useWebRTC';
 import {
   useBackHandler,
@@ -90,6 +94,10 @@ import {
 import { useRealtime, RealtimeEvent } from './hooks/useRealtime';
 import {
   filterUnsuppressed,
+  getSectionExcludeIdsSet,
+  isIdInExclusionSet,
+  isLongDurationSeconds,
+  markShortsConsumed,
   recordShownFeedIds,
   rotateSessionSeed,
   setWatchSuppressionUserId,
@@ -491,6 +499,7 @@ export default function App() {
   const isLoadingMorePostsRef = useRef<boolean>(false);
   const homeEmptyScrollRetryRef = useRef<number>(0);
   const isLoadingMoreShortsRef = useRef<boolean>(false);
+  const isBootstrappingRef = useRef<boolean>(false);
   const sessionExpiredPromptedRef = useRef(false);
   const savedScrollRef = useRef<number>(0);
   const savedHomeScrollRef = useRef<number>(0);
@@ -836,20 +845,51 @@ export default function App() {
     void resolveAndOpenDeepLink();
 
     // Silent background re-hydration once MOTHERLAND Social Media backend becomes ready
+    // NEVER abort the active initial standalone Home/Shorts/Video fetch during boot
     const onServerAwake = () => {
-      if (
-        !shortsPlayerState.isOpen &&
-        !(activeWatchVideo && !isWatchMinimized) &&
-        getActiveInlineVideoIds().size === 0
-      ) {
-        void bootstrapApp({ preserveExisting: true, silent: true });
-      } else {
-        void refreshCurrentUserCounts();
-        void refreshNotifications();
-        void refreshUnreadMessages();
-        if (feedFilterRef.current === 'motherland' || feedFilterRef.current === 'saved') {
-          void loadPosts(feedFilterRef.current, true, { preserveExisting: true, silent: true });
-        }
+      void api
+        .getCurrentUser()
+        .then((res) => {
+          if (res?.user) {
+            setCurrentUser(res.user);
+            void syncFollowedCreatorsState();
+            void refreshPeopleDiscovery(res.user);
+          } else {
+            void refreshPeopleDiscovery();
+          }
+        })
+        .catch(() => {});
+      void refreshNotifications();
+      void refreshUnreadMessages();
+      void api
+        .getPlatformAdapters()
+        .then((res) => {
+          if (Array.isArray(res?.adapters)) setAdapters(res.adapters);
+        })
+        .catch(() => {});
+
+      if (feedFilterRef.current === 'motherland' || feedFilterRef.current === 'saved') {
+        void loadPosts(feedFilterRef.current, true, { preserveExisting: true, silent: true });
+      } else if (!isBootstrappingRef.current && postsRef.current.length > 0) {
+        // Gently merge fresh MOTHERLAND posts into active Home feed without aborting standalone content
+        void api
+          .getPosts('motherland', 'all', 1, 6)
+          .then((mlData) => {
+            const incomingMl = dedupeHomePosts(mlData?.posts || []);
+            if (incomingMl.length === 0) return;
+            setPosts((prev) => {
+              const seen = new Set(prev.map((p) => p.externalId || p.id));
+              const freshMl = incomingMl.filter((p) => !seen.has(p.externalId || p.id));
+              if (freshMl.length === 0) return prev;
+              const merged = [...prev];
+              freshMl.forEach((mlPost, idx) => {
+                const insertPos = Math.min(merged.length, 4 + idx * 7);
+                merged.splice(insertPos, 0, mlPost);
+              });
+              return merged;
+            });
+          })
+          .catch(() => {});
       }
     };
     window.addEventListener(SERVER_AWAKE_EVENT, onServerAwake);
@@ -1092,7 +1132,10 @@ export default function App() {
   }, []);
 
   const dedupeHomePosts = (rawList: Post[]): Post[] => {
-    const filtered = filterPlayableVideos(filterUnsuppressed(rawList || [], true));
+    const crossHomeExclude = getSectionExcludeIdsSet('home', false);
+    const filtered = filterPlayableVideos(filterUnsuppressed(rawList || [], true)).filter(
+      (p) => !isIdInExclusionSet(crossHomeExclude, p.id, p.externalId)
+    );
     const seen = new Set<string>();
     const deduped: Post[] = [];
     for (const p of filtered) {
@@ -1221,7 +1264,10 @@ export default function App() {
   ) => {
     const preserveExisting = options?.preserveExisting !== false;
     if (Array.isArray(rawShorts)) {
-      const fresh = filterPlayableVideos(filterUnsuppressed(rawShorts)).filter(isEligibleShortVideo);
+      const crossShortsExclude = getSectionExcludeIdsSet('shorts', false);
+      const fresh = filterPlayableVideos(filterUnsuppressed(rawShorts))
+        .filter(isEligibleShortVideo)
+        .filter((s) => !isIdInExclusionSet(crossShortsExclude, s.id, s.youtubeId));
       if (fresh.length > 0) {
         setShorts(fresh);
         setShortsPage(1);
@@ -1296,6 +1342,7 @@ export default function App() {
   };
 
   const bootstrapApp = async (options?: { preserveExisting?: boolean; silent?: boolean }) => {
+    isBootstrappingRef.current = true;
     const preserveExisting = options?.preserveExisting !== false;
     const isSilent = Boolean(options?.silent);
     const activeFilterAtStart = feedFilterRef.current;
@@ -1424,7 +1471,12 @@ export default function App() {
 
       const longPromise = api.getLongVideos(false, longController.signal).then((lData) => {
         if (longSeq === longVideosReqSeqRef.current && !longController.signal.aborted) {
-          const nextLongVideos = filterPlayableVideos(filterUnsuppressed(lData.videos || []));
+          const crossVideoExclude = getSectionExcludeIdsSet('video', false);
+          const nextLongVideos = filterPlayableVideos(filterUnsuppressed(lData.videos || [])).filter(
+            (v) =>
+              isLongDurationSeconds(v.duration, v.isLive) &&
+              !isIdInExclusionSet(crossVideoExclude, v.id, v.youtubeId)
+          );
           if (nextLongVideos.length > 0 || !preserveExisting || longVideosRef.current.length === 0) {
             setLongVideos(nextLongVideos);
           }
@@ -1567,6 +1619,7 @@ export default function App() {
       if (shortsSeq === shortsReqSeqRef.current) {
         setIsLoadingHomeShorts(false);
       }
+      isBootstrappingRef.current = false;
     }
   };
 
@@ -1714,7 +1767,10 @@ export default function App() {
         nextHasMore = data.hasMore !== false;
 
         if (data.posts && data.posts.length > 0) {
-          const filtered = filterPlayableVideos(filterUnsuppressed(data.posts, true));
+          const crossHomeExclude = getSectionExcludeIdsSet('home', false);
+          const filtered = filterPlayableVideos(filterUnsuppressed(data.posts, true)).filter(
+            (p) => !isIdInExclusionSet(crossHomeExclude, p.id, p.externalId)
+          );
           const existingKeys = new Set<string>();
           postsRef.current.forEach((p) => {
             existingKeys.add(p.id);
@@ -1771,12 +1827,14 @@ export default function App() {
 
       if (!addedAny) {
         homeEmptyScrollRetryRef.current += 1;
+        rotateSessionSeed();
       }
 
-      if (!addedAny && !nextHasMore) {
+      const isFiniteTab = activeType === 'motherland' || activeType === 'saved';
+      if (isFiniteTab && !addedAny && !nextHasMore) {
         setHasMorePosts(false);
       } else {
-        setHasMorePosts(nextHasMore);
+        setHasMorePosts(isFiniteTab ? nextHasMore : true);
       }
     } catch (err: any) {
       if (err?.name !== 'AbortError' && capturedResetSeq === homePostsReqSeqRef.current) {
@@ -1791,7 +1849,7 @@ export default function App() {
 
   // Continuous Cursor-Based Infinite Shorts Loader (Strict <=180s)
   const handleLoadMoreShorts = async () => {
-    if (isLoadingMoreShortsRef.current || isLoadingMoreShorts || !shortsHasMore) return;
+    if (isLoadingMoreShortsRef.current || isLoadingMoreShorts) return;
     const capturedSeq = shortsReqSeqRef.current;
     shortsMoreAbortRef.current?.abort();
     const controller = new AbortController();
@@ -1800,31 +1858,45 @@ export default function App() {
     isLoadingMoreShortsRef.current = true;
     setIsLoadingMoreShorts(true);
     try {
-      const nextPage = shortsPage + 1;
-      const res = await api.getShorts(false, nextPage, 12, shortsNextPageToken || '', controller.signal);
-      if (controller.signal.aborted || capturedSeq !== shortsReqSeqRef.current) return;
+      let targetPage = shortsPage + 1;
+      let token = shortsNextPageToken || '';
+      let appended = false;
 
-      const fetched = filterPlayableVideos(filterUnsuppressed(res.shorts || [])).filter(isEligibleShortVideo);
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const res = await api.getShorts(false, targetPage, 12, token, controller.signal);
+        if (controller.signal.aborted || capturedSeq !== shortsReqSeqRef.current) return;
 
-      if (fetched.length > 0) {
-        recordShownFeedIds('shorts', fetched.map((s) => s.youtubeId || s.id));
-        setShorts((prev) => {
-          const existingIds = new Set(prev.map((s) => s.youtubeId || s.id));
-          const unique = fetched.filter((s) => !existingIds.has(s.youtubeId || s.id));
-          const merged = [...prev, ...unique];
-          setShortsPlayerState((st) =>
-            st.isOpen && !st.list.some((item) => item.isLive) ? { ...st, list: merged } : st
-          );
-          return merged;
-        });
-        setShortsPage(nextPage);
+        const crossShortsExclude = getSectionExcludeIdsSet('shorts', false);
+        const fetched = filterPlayableVideos(filterUnsuppressed(res.shorts || []))
+          .filter(isEligibleShortVideo)
+          .filter((s) => !isIdInExclusionSet(crossShortsExclude, s.id, s.youtubeId));
+
+        token = res.nextPageToken || '';
+        setShortsNextPageToken(token || null);
+
+        if (fetched.length > 0) {
+          appended = true;
+          recordShownFeedIds('shorts', fetched.map((s) => s.youtubeId || s.id));
+          setShorts((prev) => {
+            const existingIds = new Set(prev.map((s) => s.youtubeId || s.id));
+            const unique = fetched.filter((s) => !existingIds.has(s.youtubeId || s.id));
+            const merged = [...prev, ...unique];
+            setShortsPlayerState((st) =>
+              st.isOpen && !st.list.some((item) => item.isLive) ? { ...st, list: merged } : st
+            );
+            return merged;
+          });
+          setShortsPage(targetPage);
+          break;
+        }
+        rotateSessionSeed();
+        targetPage += 1;
       }
 
-      const nextToken = res.nextPageToken || null;
-      setShortsNextPageToken(nextToken);
-      if (res.hasMore === false && !nextToken) {
-        setShortsHasMore(false);
+      if (!appended) {
+        setShortsPage(targetPage);
       }
+      setShortsHasMore(true);
     } catch (err: any) {
       if (err?.name !== 'AbortError') {
         console.error('Load more shorts error:', err);
@@ -1969,16 +2041,17 @@ export default function App() {
 
     const observer = new IntersectionObserver(
       (entries) => {
+        const isInfiniteFeed = feedFilter === 'all' || feedFilter === 'for_you';
         if (
           entries[0].isIntersecting &&
           !isLoadingMorePosts &&
           hasMorePosts &&
-          homeEmptyScrollRetryRef.current < 2
+          (isInfiniteFeed || homeEmptyScrollRetryRef.current < 3)
         ) {
           void loadMorePosts(false);
         }
       },
-      { threshold: 0.05, rootMargin: '1400px' }
+      { threshold: 0.01, rootMargin: '1800px' }
     );
 
     observer.observe(sentinel);
@@ -2009,14 +2082,18 @@ export default function App() {
     const closingList = shortsPlayerState.list || [];
     const wasLiveSession = closingList.some((s) => Boolean(s.isLive));
     if (closingList.length > 0) {
-      recordShownFeedIds(
-        wasLiveSession ? 'live' : 'shorts',
-        closingList.map((s) => s.youtubeId || s.id)
-      );
-      rotateSessionSeed();
       if (wasLiveSession) {
+        recordShownFeedIds('live', closingList.map((s) => s.youtubeId || s.id));
+        rotateSessionSeed();
         void refreshHomeLive({ forceLoading: false });
       } else {
+        // Consume every Short from the closed session so re-entering Shorts ALWAYS shows 100% fresh videos
+        markShortsConsumed(closingList.map((s) => s.youtubeId || s.id));
+        setShorts([]);
+        setShortsPage(1);
+        setShortsNextPageToken(null);
+        setShortsHasMore(true);
+        rotateSessionSeed();
         void refreshHomeShorts({ forceLoading: false, preserveExisting: false });
       }
     }
@@ -2610,6 +2687,12 @@ export default function App() {
                       <Camera className="w-3.5 h-3.5 text-amber-400" />
                     ) : creator.source === 'facebook' ? (
                       <Globe className="w-3.5 h-3.5 text-blue-400" />
+                    ) : creator.source === 'rednote' ? (
+                      <BookOpen className="w-3.5 h-3.5 text-rose-400" />
+                    ) : creator.source === 'bilibili' ? (
+                      <Tv className="w-3.5 h-3.5 text-sky-400" />
+                    ) : creator.source === 'douyin' ? (
+                      <Flame className="w-3.5 h-3.5 text-cyan-300" />
                     ) : (
                       <Shield className="w-3.5 h-3.5 text-[var(--accent-primary)]" />
                     )}
@@ -3093,14 +3176,9 @@ export default function App() {
                     );
                   })}
 
-                  {/* Infinite Scroll Sentinel */}
-                  <div ref={homeSentinelRef} className="text-center py-6">
-                    {isLoadingMorePosts ? (
-                      <div className="inline-flex items-center gap-2 px-4 py-2 rounded-xl ml-glass text-xs text-[var(--accent-primary)] font-semibold">
-                        <Loader2 className="w-4 h-4 animate-spin" />
-                        <span>Loading more posts...</span>
-                      </div>
-                    ) : homeFeedError ? (
+                  {/* Silent Automatic Infinite Scroll Sentinel */}
+                  <div ref={homeSentinelRef} className="text-center py-4">
+                    {homeFeedError ? (
                       <div className="inline-flex flex-col items-center gap-2 px-4 py-3 rounded-2xl ml-glass">
                         <p className="text-xs text-[var(--accent-danger)] font-semibold flex items-center gap-1.5">
                           <AlertCircle className="w-3.5 h-3.5" />
@@ -3115,17 +3193,8 @@ export default function App() {
                           <span>Retry</span>
                         </button>
                       </div>
-                    ) : hasMorePosts ? (
-                      <button
-                        type="button"
-                        onClick={() => void loadMorePosts(true)}
-                        className="min-h-[42px] px-5 py-2 rounded-xl ml-glass hover:bg-[var(--bg-surface-alt)] text-xs text-[var(--text-primary)] font-semibold transition-colors inline-flex items-center gap-2"
-                      >
-                        <RefreshCw className="w-3.5 h-3.5" />
-                        <span>Load more posts</span>
-                      </button>
                     ) : (
-                      <p className="text-xs text-[var(--text-muted)]">You're all caught up</p>
+                      <div className="h-8" aria-hidden="true" />
                     )}
                   </div>
                 </>
@@ -3279,8 +3348,8 @@ export default function App() {
           <VideoSection
             currentUser={currentUser}
             isVisible={activeNav === 'video'}
-            initialShorts={shorts}
-            initialLongVideos={longVideos}
+            initialShorts={[]}
+            initialLongVideos={longVideos.filter((v) => isLongDurationSeconds(v.duration, v.isLive))}
             youtubeConnected={Boolean(youtubeStatus.configured && youtubeStatus.valid)}
             watchingVideo={activeWatchVideo}
             isWatchMinimized={isWatchMinimized}
@@ -3481,6 +3550,20 @@ export default function App() {
             onRequireAuth={() => setIsAuthOpen(true)}
           />
         )}
+
+        {/* ========================================================= */}
+        {/* TAB 9: BOOKS, LITERATURE & EDUCATION HUB                  */}
+        {/* ========================================================= */}
+        {activeNav === 'books' && (
+          <BooksAppView onBack={() => navigateToHome({ scrollMode: 'restore' })} />
+        )}
+
+        {/* ========================================================= */}
+        {/* TAB 10: MOVIES, DRAMA & WEB SERIES HUB                    */}
+        {/* ========================================================= */}
+        {activeNav === 'movies' && (
+          <MoviesAppView onBack={() => navigateToHome({ scrollMode: 'restore' })} />
+        )}
       </main>
 
       {/* Persistent Zero-Restart Watch Player + Floating Docked Mini-Player */}
@@ -3493,7 +3576,14 @@ export default function App() {
         }
         isMinimized={isWatchMinimized}
         isFullWatchVisible={activeNav === 'video' && !isWatchMinimized}
-        isPausedByOverlay={shortsPlayerState.isOpen || activeNav === 'youtube' || activeNav === 'games' || activeNav === 'motherland_live'}
+        isPausedByOverlay={
+          shortsPlayerState.isOpen ||
+          activeNav === 'youtube' ||
+          activeNav === 'games' ||
+          activeNav === 'motherland_live' ||
+          activeNav === 'books' ||
+          activeNav === 'movies'
+        }
         anchorElement={watchAnchorElement}
         onMinimize={() => setIsWatchMinimized(true)}
         onExpand={() => {
@@ -3522,7 +3612,10 @@ export default function App() {
           activeTab={shortsPlayerState.isOpen ? 'shorts' : activeNav}
           onTabChange={(tab) => {
             if (tab === 'shorts') {
-              const latestUnsuppressed = filterPlayableVideos(filterUnsuppressed(shortsRef.current)).filter(isEligibleShortVideo);
+              const crossShortsExclude = getSectionExcludeIdsSet('shorts', false);
+              const latestUnsuppressed = filterPlayableVideos(filterUnsuppressed(shortsRef.current))
+                .filter(isEligibleShortVideo)
+                .filter((s) => !isIdInExclusionSet(crossShortsExclude, s.id, s.youtubeId));
               if (!isOnline) {
                 void getOfflineShorts().then((offList) => {
                   const chosen = offList.length > 0 ? offList : latestUnsuppressed;
@@ -3540,7 +3633,10 @@ export default function App() {
                 .getShorts(false, 1, 12, '', controller.signal)
                 .then((res) => {
                   if (controller.signal.aborted || reqSeq !== shortsReqSeqRef.current) return;
-                  const fresh = filterPlayableVideos(filterUnsuppressed(res.shorts || [])).filter(isEligibleShortVideo);
+                  const nextExclude = getSectionExcludeIdsSet('shorts', false);
+                  const fresh = filterPlayableVideos(filterUnsuppressed(res.shorts || []))
+                    .filter(isEligibleShortVideo)
+                    .filter((s) => !isIdInExclusionSet(nextExclude, s.id, s.youtubeId));
                   if (fresh.length > 0) {
                     setShorts(fresh);
                     setShortsPage(1);

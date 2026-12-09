@@ -3,7 +3,7 @@
  * Motherland Unified Video Platform
  */
 
-export type PlatformType = 'youtube' | 'tiktok' | 'instagram' | 'facebook';
+export type PlatformType = 'youtube' | 'tiktok' | 'instagram' | 'facebook' | 'rednote' | 'bilibili' | 'douyin';
 
 export type PlaybackAvailability = 
   | 'playable_embed'              // Officially embeddable and playable

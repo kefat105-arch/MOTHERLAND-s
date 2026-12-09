@@ -24,6 +24,9 @@ import {
   Music2,
   Camera,
   Globe,
+  Tv,
+  BookOpen,
+  Flame,
 } from 'lucide-react';
 import {
   saveShortOffline,
@@ -45,7 +48,7 @@ import {
 import { buildMotherlandVideoShareUrl, warmVideoThumbnail } from '../utils/videoShareLinks';
 import { warmVideoStreamFast } from '../utils/instantVideoPreloader';
 import { useBackHandler } from '../hooks/useBackNavigation';
-import { recordShownFeedIds, recordWatchedSuppression } from '../services/watchSuppression';
+import { markShortsConsumed, recordWatchedSuppression } from '../services/watchSuppression';
 import { recordFeedSignal } from '../services/feedIntelligence';
 import { FireLikeIcon, FireDislikeIcon, TalkIcon, VaultIcon, BoostIcon } from './fire/MotherlandIcons';
 import { FireRichText } from './fire/FireRichText';
@@ -245,10 +248,10 @@ export const ShortsPlayerModal: React.FC<ShortsPlayerModalProps> = ({
     }
   }, [isOpen, initialIndex]);
 
-  // Pre-fetch next batch seamlessly when nearing the end (never show counts)
+  // Pre-fetch next batch seamlessly well before reaching the end
   useEffect(() => {
     if (!isOpen || !hasMoreShorts || !onLoadMore || isLoadingMore) return;
-    if (currentIndex >= Math.max(0, items.length - 3)) {
+    if (currentIndex >= Math.max(0, items.length - 5)) {
       onLoadMore();
     }
   }, [isOpen, currentIndex, items.length, onLoadMore, isLoadingMore, hasMoreShorts]);
@@ -331,11 +334,11 @@ export const ShortsPlayerModal: React.FC<ShortsPlayerModalProps> = ({
     };
   }, [isOpen, currentIndex, items.length]);
 
-  // Track genuine Shorts watch (>=4s) for Watch History & 14-day discovery suppression (both guests & signed-in users)
+  // Track genuine Shorts watch (>=4s) for Watch History & immediate Shorts consumption suppression
   useEffect(() => {
     const activeShort = items[currentIndex];
     if (!isOpen || !activeShort) return;
-    recordShownFeedIds('shorts', [activeShort.youtubeId || activeShort.id]);
+    markShortsConsumed([activeShort.youtubeId || activeShort.id]);
     const flushShort = (isUnmounting = false) => {
       const w = watchedSecondsRef.current;
       if (reportedShortRef.current) return;
@@ -1724,6 +1727,18 @@ export const ShortsPlayerModal: React.FC<ShortsPlayerModalProps> = ({
               ) : currentShort.source === 'facebook' ? (
                 <span className="inline-flex items-center gap-1 text-blue-400 font-semibold">
                   <Globe className="w-3.5 h-3.5" /> Facebook Small Video
+                </span>
+              ) : currentShort.source === 'rednote' ? (
+                <span className="inline-flex items-center gap-1 text-rose-400 font-semibold">
+                  <BookOpen className="w-3.5 h-3.5" /> RedNote Small Video
+                </span>
+              ) : currentShort.source === 'bilibili' ? (
+                <span className="inline-flex items-center gap-1 text-sky-400 font-semibold">
+                  <Tv className="w-3.5 h-3.5" /> Bilibili Small Video
+                </span>
+              ) : currentShort.source === 'douyin' ? (
+                <span className="inline-flex items-center gap-1 text-cyan-300 font-semibold">
+                  <Flame className="w-3.5 h-3.5" /> Douyin Small Video
                 </span>
               ) : (
                 <span className="inline-flex items-center gap-1 text-[#2B8A86] font-semibold">

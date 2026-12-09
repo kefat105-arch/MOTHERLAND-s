@@ -115,8 +115,8 @@ export function isExpiredMediaUrl(rawUrl?: string): boolean {
     }
   }
 
-  // 3. Signed CDN URLs with 10-digit Unix timestamp (`x-expires=` or `expires=`)
-  const unixMatch = target.match(/[?&](?:x-expires|expires)=(\d{10})\b/i);
+  // 3. Signed CDN URLs with 10-digit Unix timestamp (`x-expires=`, `expires=`, or Bilibili `deadline=`)
+  const unixMatch = target.match(/[?&](?:x-expires|expires|deadline)=(\d{10})\b/i);
   if (unixMatch?.[1]) {
     const expSec = parseInt(unixMatch[1], 10);
     if (Number.isFinite(expSec) && expSec > 1_700_000_000 && expSec < 2_200_000_000) {
@@ -163,7 +163,7 @@ export function isNonPlayableMediaUrl(
 
   // Reject raw HTML social web page links when placed inside <video src>
   if (
-    /^https?:\/\/(?:www\.|m\.|vt\.|vm\.)?(tiktok\.com\/@|tiktok\.com\/t\/|vt\.tiktok\.com|vm\.tiktok\.com|instagram\.com\/(?:p|reel|reels|tv|stories)\/|facebook\.com\/(?:watch|.*\/videos\/)|fb\.watch\/)/i.test(
+    /^https?:\/\/(?:www\.|m\.|vt\.|vm\.)?(tiktok\.com\/@|tiktok\.com\/t\/|vt\.tiktok\.com|vm\.tiktok\.com|instagram\.com\/(?:p|reel|reels|tv|stories)\/|facebook\.com\/(?:watch|.*\/videos\/)|fb\.watch\/|bilibili\.com\/video\/|xiaohongshu\.com\/(?:explore|discovery)|rednote\.com\/|douyin\.com\/video\/)/i.test(
       target
     )
   ) {
