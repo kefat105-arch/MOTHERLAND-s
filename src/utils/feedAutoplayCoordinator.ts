@@ -8,6 +8,8 @@
  * 5. Navigating away from Home or opening any modal/fullscreen player immediately pauses all inline media.
  */
 
+import { getCommentsMediaLocked } from './commentsMediaLock';
+
 export interface AutoplayCandidate {
   id: string;
   element: HTMLElement;
@@ -26,6 +28,7 @@ let rafScheduled = false;
 let settleTimer: number | null = null;
 let sharedObserver: IntersectionObserver | null = null;
 let listenersAttached = false;
+let lastScrollEventAt = 0;
 
 export function getHomeFeedMuted(): boolean {
   return homeFeedMuted;
@@ -105,11 +108,11 @@ export function pauseAllFeedAutoplay(): void {
 }
 
 function recomputeActiveCandidate(): void {
-  if (typeof document !== 'undefined' && document.visibilityState !== 'visible') {
+  if (typeof document !== 'undefined' && document.hidden) {
     deactivateCurrent();
     return;
   }
-  if (isSuspended) {
+  if (isSuspended || getCommentsMediaLocked()) {
     deactivateCurrent();
     return;
   }
@@ -120,9 +123,9 @@ function recomputeActiveCandidate(): void {
     if (!locked) {
       manualLockId = null;
     } else {
-      const { visibleRatio } = getVisibleRatioAndCenterDistance(locked.element);
-      // Pause immediately once the manually playing video moves out of view (< 35% visible)
-      if (visibleRatio < 0.35) {
+      const { visibleRatio, visiblePx } = getVisibleRatioAndCenterDistance(locked.element);
+      // Keep manually started video playing while reasonably visible, then release cleanly
+      if (visibleRatio < 0.14 && visiblePx < 45) {
         manualLockId = null;
       } else {
         if (activeId !== locked.id) {
@@ -135,14 +138,17 @@ function recomputeActiveCandidate(): void {
     }
   }
 
+  let activeVisibleRatio = 0;
   if (activeId) {
     const cur = candidates.get(activeId);
     if (!cur) {
       activeId = null;
     } else {
-      const { visibleRatio } = getVisibleRatioAndCenterDistance(cur.element);
-      if (visibleRatio < 0.38) {
+      const { visibleRatio, visiblePx } = getVisibleRatioAndCenterDistance(cur.element);
+      activeVisibleRatio = visibleRatio;
+      if (visibleRatio < 0.15 && visiblePx < 45) {
         deactivateCurrent();
+        activeVisibleRatio = 0;
       }
     }
   }
@@ -150,10 +156,14 @@ function recomputeActiveCandidate(): void {
   // Rank visible candidates by how centered and visible they are in the safe viewport
   let best: AutoplayCandidate | null = null;
   let bestScore = -Infinity;
+  let bestRatio = 0;
   let currentScore = -Infinity;
 
   candidates.forEach((cand) => {
     const { visibleRatio, centerDistance } = getVisibleRatioAndCenterDistance(cand.element);
+    if (cand.id === activeId && visibleRatio >= 0.15) {
+      currentScore = visibleRatio * 220 - centerDistance * 0.45;
+    }
     if (visibleRatio < 0.48) return;
     // Higher visibleRatio & closer to vertical center wins
     const score = visibleRatio * 220 - centerDistance * 0.45;
@@ -162,20 +172,29 @@ function recomputeActiveCandidate(): void {
     }
     if (score > bestScore) {
       bestScore = score;
+      bestRatio = visibleRatio;
       best = cand;
     }
   });
 
   if (!best) {
-    deactivateCurrent();
+    if (activeId) {
+      const cur = candidates.get(activeId);
+      if (!cur || getVisibleRatioAndCenterDistance(cur.element).visibleRatio < 0.15) {
+        deactivateCurrent();
+      }
+    }
     return;
   }
 
   const bestCand = best as AutoplayCandidate;
 
-  // Hysteresis: keep the currently active card if it is still >= 48% visible and nearly as centered
-  if (activeId && activeId !== bestCand.id && currentScore > -Infinity && bestScore - currentScore < 35) {
-    return;
+  // Strong sticky hysteresis: never interrupt an actively playing visible video on minor scroll/layout jitter
+  const requiredLead = activeVisibleRatio >= 0.25 ? 140 : 65;
+  if (activeId && activeId !== bestCand.id && currentScore > -Infinity) {
+    if (bestScore - currentScore < requiredLead || (activeVisibleRatio >= 0.35 && bestRatio < activeVisibleRatio + 0.18)) {
+      return;
+    }
   }
 
   if (activeId !== bestCand.id) {
@@ -189,13 +208,52 @@ function recomputeActiveCandidate(): void {
   }
 }
 
+function recomputeActiveBoundsOnly(): void {
+  if (typeof document !== 'undefined' && document.hidden) {
+    deactivateCurrent();
+    return;
+  }
+  if (isSuspended) {
+    deactivateCurrent();
+    return;
+  }
+  if (manualLockId) {
+    const locked = candidates.get(manualLockId);
+    if (!locked) {
+      manualLockId = null;
+    } else {
+      const { visibleRatio, visiblePx } = getVisibleRatioAndCenterDistance(locked.element);
+      if (visibleRatio < 0.14 && visiblePx < 45) {
+        manualLockId = null;
+      }
+    }
+  }
+  if (activeId) {
+    const cur = candidates.get(activeId);
+    if (!cur) {
+      activeId = null;
+    } else if (activeId !== manualLockId) {
+      const { visibleRatio, visiblePx } = getVisibleRatioAndCenterDistance(cur.element);
+      if (visibleRatio < 0.15 && visiblePx < 45) {
+        deactivateCurrent();
+      }
+    }
+  }
+}
+
 function scheduleRecompute(withSettle = false): void {
   if (typeof window === 'undefined') return;
   if (!rafScheduled) {
     rafScheduled = true;
     window.requestAnimationFrame(() => {
       rafScheduled = false;
-      recomputeActiveCandidate();
+      // While the user is actively flinging/scrolling fast, only pause offscreen active video
+      // (1-2 rect reads) instead of measuring all 50+ cards and mounting decoders mid-fling.
+      if (Date.now() - lastScrollEventAt < 85) {
+        recomputeActiveBoundsOnly();
+      } else {
+        recomputeActiveCandidate();
+      }
     });
   }
   if (withSettle) {
@@ -203,7 +261,7 @@ function scheduleRecompute(withSettle = false): void {
     settleTimer = window.setTimeout(() => {
       settleTimer = null;
       recomputeActiveCandidate();
-    }, 35);
+    }, 95);
   }
 }
 
@@ -211,11 +269,15 @@ function ensureGlobalListeners(): void {
   if (typeof window === 'undefined' || listenersAttached) return;
   listenersAttached = true;
 
-  const onScrollOrResize = () => scheduleRecompute(true);
+  const onScroll = () => {
+    lastScrollEventAt = Date.now();
+    scheduleRecompute(true);
+  };
+  const onResize = () => scheduleRecompute(true);
   const onVisChange = () => scheduleRecompute(false);
 
-  window.addEventListener('scroll', onScrollOrResize, { passive: true });
-  window.addEventListener('resize', onScrollOrResize, { passive: true });
+  window.addEventListener('scroll', onScroll, { passive: true });
+  window.addEventListener('resize', onResize, { passive: true });
   document.addEventListener('visibilitychange', onVisChange);
 
   if (typeof IntersectionObserver !== 'undefined') {
@@ -224,7 +286,7 @@ function ensureGlobalListeners(): void {
         scheduleRecompute(true);
       },
       {
-        threshold: [0, 0.2, 0.35, 0.48, 0.65, 0.85, 1],
+        threshold: [0, 0.25, 0.5, 0.75],
       }
     );
   }
@@ -241,12 +303,13 @@ export function setAutoplaySuspended(suspended: boolean): void {
 }
 
 export function claimManualFeedPlayback(id: string): void {
+  if (getCommentsMediaLocked()) return;
   manualLockId = id;
   if (activeId && activeId !== id) {
     deactivateCurrent();
   }
   const target = candidates.get(id);
-  if (target && !isSuspended) {
+  if (target && !isSuspended && !getCommentsMediaLocked()) {
     if (activeId !== id) {
       activeId = id;
       try {
@@ -275,7 +338,9 @@ export function registerAutoplayCandidate(candidate: AutoplayCandidate): () => v
   ensureGlobalListeners();
   candidates.set(candidate.id, candidate);
   sharedObserver?.observe(candidate.element);
-  scheduleRecompute(true);
+  if (!activeId) {
+    scheduleRecompute(true);
+  }
 
   return () => {
     sharedObserver?.unobserve(candidate.element);
@@ -289,7 +354,7 @@ export function registerAutoplayCandidate(candidate: AutoplayCandidate): () => v
       } catch {
         // ignore
       }
+      scheduleRecompute(false);
     }
-    scheduleRecompute(false);
   };
 }

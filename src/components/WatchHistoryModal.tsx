@@ -48,11 +48,11 @@ export const WatchHistoryModal: React.FC<WatchHistoryModalProps> = ({
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-2xl h-[85vh] sm:h-[78vh] rounded-t-3xl sm:rounded-3xl ml-glass-elevated border border-[var(--border-subtle)] shadow-2xl flex flex-col overflow-hidden"
+        className="w-full max-w-2xl h-[85vh] sm:h-[78vh] rounded-t-3xl sm:rounded-3xl ml-glass-elevated border border-amber-400/25 shadow-2xl flex flex-col overflow-hidden"
       >
-        <div className="px-4 py-3.5 border-b border-[var(--border-subtle)] flex items-center justify-between gap-3">
+        <div className="px-4 py-3.5 border-b border-amber-400/25 flex items-center justify-between gap-3">
           <div className="flex items-center gap-2.5">
-            <div className="w-9 h-9 rounded-xl bg-[var(--accent-primary-soft)] text-[var(--accent-primary)] flex items-center justify-center">
+            <div className="w-9 h-9 rounded-xl ml-glass-icon text-[var(--accent-primary)] flex items-center justify-center">
               <History className="w-4 h-4" />
             </div>
             <div>
@@ -66,7 +66,7 @@ export const WatchHistoryModal: React.FC<WatchHistoryModalProps> = ({
             type="button"
             onClick={onClose}
             aria-label="Close watch history"
-            className="w-10 h-10 rounded-xl flex items-center justify-center text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface-alt)] cursor-pointer"
+            className="w-10 h-10 rounded-xl ml-glass-icon flex items-center justify-center text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
           >
             <X className="w-5 h-5" />
           </button>
@@ -89,7 +89,7 @@ export const WatchHistoryModal: React.FC<WatchHistoryModalProps> = ({
             history.map((item) => (
               <div
                 key={item.videoId}
-                className="flex items-center gap-3 p-2.5 rounded-2xl bg-[var(--bg-surface-alt)] border border-[var(--border-subtle)]"
+                className="flex items-center gap-3 p-2.5 rounded-2xl ml-floating-tile"
               >
                 <button
                   type="button"
@@ -133,7 +133,7 @@ export const WatchHistoryModal: React.FC<WatchHistoryModalProps> = ({
                   onClick={() => handleRemove(item.videoId)}
                   title="Remove from watch history"
                   aria-label="Remove from watch history"
-                  className="w-9 h-9 rounded-xl flex items-center justify-center text-[var(--text-muted)] hover:text-[var(--danger)] hover:bg-[var(--danger-soft)] shrink-0 cursor-pointer"
+                  className="w-9 h-9 rounded-xl ml-glass-icon flex items-center justify-center text-[var(--text-muted)] hover:text-[var(--danger)] shrink-0 cursor-pointer"
                 >
                   <Trash2 className="w-4 h-4" />
                 </button>

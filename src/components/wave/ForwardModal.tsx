@@ -61,18 +61,20 @@ export const ForwardModal: React.FC<ForwardModalProps> = ({
     <div className="fixed inset-0 z-[120] bg-black/60 backdrop-blur-sm flex items-center justify-center p-4" onClick={onClose}>
       <div
         onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-md rounded-2xl bg-[var(--ml-surface)] border border-[var(--ml-border)] shadow-2xl overflow-hidden flex flex-col max-h-[82vh]"
+        className="w-full max-w-md rounded-2xl ml-glass-elevated border border-amber-400/25 shadow-2xl overflow-hidden flex flex-col max-h-[82vh]"
       >
-        <div className="px-4 py-3.5 border-b border-[var(--ml-border)] flex items-center justify-between">
+        <div className="px-4 py-3.5 border-b border-amber-400/25 flex items-center justify-between">
           <div className="flex items-center gap-2">
-            <Forward className="w-4 h-4 text-[var(--ml-accent-teal)]" />
+            <span className="w-7 h-7 rounded-lg ml-glass-icon flex items-center justify-center text-[var(--ml-accent-teal)]">
+              <Forward className="w-4 h-4" />
+            </span>
             <h3 className="font-display font-bold text-base text-[var(--ml-text-primary)]">Forward via Wave</h3>
           </div>
           <button
             type="button"
             onClick={onClose}
             aria-label="Close forward modal"
-            className="w-9 h-9 rounded-xl flex items-center justify-center text-[var(--ml-text-secondary)] hover:bg-[var(--ml-surface-soft)] cursor-pointer"
+            className="w-9 h-9 rounded-xl ml-glass-icon flex items-center justify-center text-[var(--ml-text-secondary)] cursor-pointer"
           >
             <X className="w-4 h-4" />
           </button>
@@ -101,7 +103,7 @@ export const ForwardModal: React.FC<ForwardModalProps> = ({
               return (
                 <div
                   key={conv.id}
-                  className="flex items-center justify-between gap-3 px-3 py-2.5 rounded-xl hover:bg-[var(--ml-surface-soft)] transition"
+                  className="flex items-center justify-between gap-3 px-3 py-2.5 rounded-xl ml-floating-tile transition"
                 >
                   <div className="flex items-center gap-3 min-w-0">
                     {info.avatar ? (

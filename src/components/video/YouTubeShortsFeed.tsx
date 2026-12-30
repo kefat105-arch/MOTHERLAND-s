@@ -42,6 +42,7 @@ import { FireRichText } from '../fire/FireRichText';
 import { FireDraftPreview, FirePickerTrigger } from '../fire/FireComposerBar';
 import { CollapsibleDescription } from '../common/ExpandableTranslatableText';
 import { VideoBrandOverlay } from '../common/VideoBrandOverlay';
+import { SupportButton } from '../common/SupportButton';
 import {
   buildYouTubeEmbedUrl,
   sendYTCommand,
@@ -80,6 +81,9 @@ export const YouTubeShortsFeed: React.FC<YouTubeShortsFeedProps> = ({
   const [isPlaying, setIsPlaying] = useState(true);
   const [isMuted, setIsMuted] = useState(false);
   const [ytCurrentTime, setYtCurrentTime] = useState(0);
+  const lastYtTimeUiAtRef = useRef(0);
+  const ytCurrentTimeRef = useRef(0);
+  ytCurrentTimeRef.current = ytCurrentTime;
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const [likedMap, setLikedMap] = useState<Record<string, boolean>>({});
   const [likeCountMap, setLikeCountMap] = useState<Record<string, number>>({});
@@ -105,7 +109,7 @@ export const YouTubeShortsFeed: React.FC<YouTubeShortsFeedProps> = ({
     axis: 'x' | 'y' | 'scroll' | null;
   } | null>(null);
 
-  useBackHandler('yt-shorts-talk-drawer', commentsOpen, () => setCommentsOpen(false), 75);
+  useBackHandler('yt-shorts-talk-drawer', commentsOpen, () => setCommentsOpen(false), 92);
 
   // Pagination
   const [page, setPage] = useState(1);
@@ -311,32 +315,37 @@ export const YouTubeShortsFeed: React.FC<YouTubeShortsFeedProps> = ({
   // Track 4s genuine Short watch for permanent suppression + preload next 3 Short thumbnails
   const activeShortForTrack = shorts[currentIndex];
   const nextShortForPreload = shorts[currentIndex + 1];
+  const activeShortRef = useRef(activeShortForTrack);
+  const nextShortRef = useRef(nextShortForPreload);
+  activeShortRef.current = activeShortForTrack;
+  nextShortRef.current = nextShortForPreload;
   const activeYtSlot = (currentIndex % 2) as 0 | 1;
   const preloadYtSlot = ((currentIndex + 1) % 2) as 0 | 1;
 
   useEffect(() => {
-    if (!activeShortForTrack) return;
+    const tracked = activeShortRef.current;
+    if (!tracked) return;
     shortStartedAtRef.current = Date.now();
     shortSignalSentRef.current = '';
-    [shorts[currentIndex + 1], shorts[currentIndex + 2], shorts[currentIndex + 3]].forEach((upcoming) => {
+    [shortsRef.current[currentIndex + 1], shortsRef.current[currentIndex + 2], shortsRef.current[currentIndex + 3]].forEach((upcoming) => {
       if (upcoming?.thumbnailUrl) warmVideoThumbnail(upcoming.thumbnailUrl);
     });
     const timer = window.setTimeout(() => {
       if (isPlaying) {
-        recordWatchedSuppression(activeShortForTrack.id, activeShortForTrack.videoId);
-        shortSignalSentRef.current = activeShortForTrack.videoId;
+        recordWatchedSuppression(tracked.id, tracked.videoId);
+        shortSignalSentRef.current = tracked.videoId;
         recordFeedSignal({
           signalType: 'watch_progress',
-          videoId: activeShortForTrack.videoId,
-          creatorName: activeShortForTrack.creatorName,
-          title: activeShortForTrack.title,
+          videoId: tracked.videoId,
+          creatorName: tracked.creatorName,
+          title: tracked.title,
           watchSeconds: 5,
           durationSeconds: 30,
         });
       }
     }, 4000);
     return () => window.clearTimeout(timer);
-  }, [activeShortForTrack?.id, currentIndex, isPlaying, shorts]);
+  }, [activeShortForTrack?.id, currentIndex, isPlaying]);
 
   // Manage 2-Slot Pooled YouTube Shorts switching & next-video cueing
   useEffect(() => {
@@ -437,7 +446,7 @@ export const YouTubeShortsFeed: React.FC<YouTubeShortsFeedProps> = ({
     const revealTimer = window.setTimeout(() => {
       setYtFrameReady(true);
       setYtBuffering(false);
-    }, 90);
+    }, 2400);
 
     return () => {
       window.clearTimeout(cueTimer);
@@ -466,14 +475,16 @@ export const YouTubeShortsFeed: React.FC<YouTubeShortsFeedProps> = ({
   // Listen to per-slot YouTube player messages
   useEffect(() => {
     const onMessage = (event: MessageEvent) => {
+      const curActive = activeShortRef.current;
+      const curNext = nextShortRef.current;
       const activeFrame = ytSlotRefs.current[activeYtSlot];
       const activeParsed = activeFrame ? parseYTInfoMessage(event, activeFrame) : null;
       if (activeParsed) {
-        const expectedId = activeShortForTrack?.videoId;
-        if (typeof activeParsed.errorCode === 'number' && activeShortForTrack && expectedId) {
+        const expectedId = curActive?.videoId;
+        if (typeof activeParsed.errorCode === 'number' && curActive && expectedId) {
           if (!activeParsed.videoId || activeParsed.videoId === expectedId) {
             markBrokenVideo({
-              id: activeShortForTrack.id,
+              id: curActive.id,
               youtubeId: expectedId,
               source: 'youtube',
               reason: `yt_shorts_error_${activeParsed.errorCode}`,
@@ -497,7 +508,11 @@ export const YouTubeShortsFeed: React.FC<YouTubeShortsFeedProps> = ({
         }
         if (!activeParsed.videoId || !expectedId || activeParsed.videoId === expectedId) {
           if (typeof activeParsed.currentTime === 'number') {
-            setYtCurrentTime(activeParsed.currentTime);
+            const now = performance.now();
+            if (now - lastYtTimeUiAtRef.current >= 250 || Math.abs(activeParsed.currentTime - ytCurrentTimeRef.current) >= 0.75) {
+              lastYtTimeUiAtRef.current = now;
+              setYtCurrentTime(activeParsed.currentTime);
+            }
           }
           if (typeof activeParsed.playerState === 'number') {
             if (activeParsed.playerState === 1) {
@@ -540,27 +555,27 @@ export const YouTubeShortsFeed: React.FC<YouTubeShortsFeedProps> = ({
 
       const preloadFrame = ytSlotRefs.current[preloadYtSlot];
       const preloadParsed = preloadFrame ? parseYTInfoMessage(event, preloadFrame) : null;
-      if (preloadParsed && typeof preloadParsed.errorCode === 'number' && nextShortForPreload?.videoId) {
-        if (!preloadParsed.videoId || preloadParsed.videoId === nextShortForPreload.videoId) {
+      if (preloadParsed && typeof preloadParsed.errorCode === 'number' && curNext?.videoId) {
+        if (!preloadParsed.videoId || preloadParsed.videoId === curNext.videoId) {
           markBrokenVideo({
-            id: nextShortForPreload.id,
-            youtubeId: nextShortForPreload.videoId,
+            id: curNext.id,
+            youtubeId: curNext.videoId,
             source: 'youtube',
             reason: `yt_shorts_preload_error_${preloadParsed.errorCode}`,
           });
-          setShorts((prev) => prev.filter((s) => s.videoId !== nextShortForPreload.videoId));
+          setShorts((prev) => prev.filter((s) => s.videoId !== curNext.videoId));
         }
         return;
       }
-      if (preloadParsed && preloadParsed.playerState === 5 && nextShortForPreload?.videoId) {
-        if (!preloadParsed.videoId || preloadParsed.videoId === nextShortForPreload.videoId) {
-          ytSlotReadyIdRef.current[preloadYtSlot] = nextShortForPreload.videoId;
+      if (preloadParsed && preloadParsed.playerState === 5 && curNext?.videoId) {
+        if (!preloadParsed.videoId || preloadParsed.videoId === curNext.videoId) {
+          ytSlotReadyIdRef.current[preloadYtSlot] = curNext.videoId;
         }
       }
     };
     window.addEventListener('message', onMessage);
     return () => window.removeEventListener('message', onMessage);
-  }, [activeYtSlot, preloadYtSlot, currentIndex, activeShortForTrack, nextShortForPreload]);
+  }, [activeYtSlot, preloadYtSlot, currentIndex, activeShortForTrack?.videoId, nextShortForPreload?.videoId]);
 
   const { language: voiceLang, silenceOriginalAudio, activeSubtitle } = useVideoVoiceDubbing({
     dubKey: activeShortForTrack?.videoId || null,
@@ -856,10 +871,6 @@ export const YouTubeShortsFeed: React.FC<YouTubeShortsFeedProps> = ({
     }
   };
 
-  const toggleSubscribe = (channel: string) => {
-    setSubscribedMap((prev) => ({ ...prev, [channel]: !prev[channel] }));
-  };
-
   const handleShare = async () => {
     if (!activeShort) return;
     const shareUrl = buildMotherlandVideoShareUrl({
@@ -937,10 +948,12 @@ export const YouTubeShortsFeed: React.FC<YouTubeShortsFeedProps> = ({
       className="relative w-full max-w-md mx-auto h-[calc(100dvh-130px)] sm:h-[800px] max-h-[860px] bg-black rounded-none sm:rounded-3xl overflow-hidden shadow-2xl select-none flex flex-col justify-between border-0 sm:border border-white/10"
       style={{ touchAction: 'pan-y' }}
     >
-      {/* 2-Slot Pre-Warmed Short Video Player Stage (Instant Swipe · Zero Black-Screen) */}
+      {/* 2-Slot Pre-Warmed Short Video Player Stage (Instant Swipe · Zero Black-Screen · Docks Top 38dvh on Talk) */}
       <div
         ref={stageRef}
-        className="absolute inset-0 w-full h-full bg-black z-0 flex items-center justify-center overflow-hidden"
+        className={`absolute inset-x-0 top-0 w-full bg-black flex items-center justify-center overflow-hidden transition-[height] duration-200 ${
+          commentsOpen ? 'h-[38dvh] z-[45]' : 'h-full z-0'
+        }`}
       >
         {([0, 1] as const).map((slot) => {
           const isActive = slot === activeYtSlot;
@@ -1001,6 +1014,7 @@ export const YouTubeShortsFeed: React.FC<YouTubeShortsFeedProps> = ({
             src={activeShort.thumbnailUrl}
             alt=""
             aria-hidden="true"
+            referrerPolicy="no-referrer"
             className={`absolute inset-0 z-[5] w-full h-full object-cover pointer-events-none transition-opacity duration-200 ${
               ytFrameReady ? 'opacity-0' : 'opacity-95'
             }`}
@@ -1049,6 +1063,7 @@ export const YouTubeShortsFeed: React.FC<YouTubeShortsFeedProps> = ({
       </div>
 
       {/* Top Overlay: Category / Volume / Counter */}
+      {!commentsOpen && (
       <div className="relative z-20 p-3 sm:p-4 flex items-center justify-between bg-gradient-to-b from-black/70 via-black/30 to-transparent">
         <div className="flex items-center gap-2">
           <span className="px-2.5 py-1 rounded-full bg-red-600/90 text-white text-[10px] font-black tracking-wider uppercase flex items-center gap-1 shadow-md">
@@ -1118,8 +1133,10 @@ export const YouTubeShortsFeed: React.FC<YouTubeShortsFeedProps> = ({
           )}
         </div>
       </div>
+      )}
 
       {/* Right Interaction Sidebar (Thumbnails, Fire Like, Dislikes, Talk, Boost) */}
+      {!commentsOpen && (
       <div className="relative z-20 self-end pr-2.5 sm:pr-4 flex flex-col items-center gap-4 mb-20 sm:mb-24">
         {/* Fire Like Button */}
         <button
@@ -1185,11 +1202,13 @@ export const YouTubeShortsFeed: React.FC<YouTubeShortsFeedProps> = ({
           <Disc3 className="w-6 h-6 text-red-500" />
         </div>
       </div>
+      )}
 
       {/* Bottom Overlay: Creator info, Title, Audio tag, Up/Down helper controls */}
+      {!commentsOpen && (
       <div className="relative z-20 p-3 sm:p-5 bg-gradient-to-t from-black/90 via-black/50 to-transparent space-y-2">
         {/* Creator Channel Strip & Support Button */}
-        <div className="flex items-center justify-between gap-3">
+        <div className="flex items-center gap-2.5 flex-wrap">
           <div className="flex items-center gap-2.5 min-w-0">
             <div className="w-9 h-9 rounded-full bg-gradient-to-tr from-red-600 to-amber-500 flex items-center justify-center text-white font-bold text-xs flex-shrink-0 shadow-md">
               {activeShort.creatorName.slice(0, 1).toUpperCase()}
@@ -1201,16 +1220,18 @@ export const YouTubeShortsFeed: React.FC<YouTubeShortsFeedProps> = ({
             </div>
           </div>
 
-          <button
-            onClick={() => toggleSubscribe(activeShort.creatorName)}
-            className={`px-3.5 py-1.5 rounded-full text-xs font-bold transition-all shadow-md active:scale-95 flex-shrink-0 ${
-              subscribedMap[activeShort.creatorName]
-                ? 'bg-white/20 text-emerald-300 border border-emerald-400/30'
-                : 'bg-white text-black hover:bg-slate-200'
-            }`}
-          >
-            {subscribedMap[activeShort.creatorName] ? 'Supporting' : 'Support'}
-          </button>
+          <SupportButton
+            creatorId={String(activeShort.sourceMetadata?.channelId || activeShort.creatorName)}
+            source="youtube"
+            displayName={activeShort.creatorName}
+            channelId={String(activeShort.sourceMetadata?.channelId || '') || undefined}
+            externalSupported={Boolean(subscribedMap[activeShort.creatorName])}
+            onAfterToggle={(next) =>
+              setSubscribedMap((prev) => ({ ...prev, [activeShort.creatorName]: next }))
+            }
+            size="sm"
+            variant="overlay"
+          />
         </div>
 
         {/* Video Title / Description (1-line collapsed + See More + Auto-Translate) */}
@@ -1226,33 +1247,8 @@ export const YouTubeShortsFeed: React.FC<YouTubeShortsFeedProps> = ({
           <Music2 className="w-3.5 h-3.5 text-red-400 flex-shrink-0 animate-pulse" />
           <span className="truncate">Original Sound • {activeShort.creatorName}</span>
         </div>
-
-        {/* Navigation Buttons */}
-        <div className="pt-2 flex items-center justify-between text-slate-400 border-t border-white/10">
-          <span className="text-[10px] font-mono flex items-center gap-1 text-slate-400">
-            <span>YouTube Shorts</span>
-          </span>
-
-          <div className="flex items-center gap-1">
-            <button
-              onClick={goToPreviousShort}
-              disabled={currentIndex === 0}
-              className="p-1.5 rounded-lg bg-black/40 hover:bg-black/60 disabled:opacity-30 text-white"
-              title="Previous Short"
-            >
-              <ChevronUp className="w-4 h-4" />
-            </button>
-            <button
-              onClick={goToNextShort}
-              disabled={currentIndex >= shorts.length - 1 && !hasMore}
-              className="p-1.5 rounded-lg bg-black/40 hover:bg-black/60 disabled:opacity-30 text-white"
-              title="Next Short"
-            >
-              <ChevronDown className="w-4 h-4" />
-            </button>
-          </div>
-        </div>
       </div>
+      )}
 
       {/* Share Toast */}
       {shareNotice && (
@@ -1270,7 +1266,7 @@ export const YouTubeShortsFeed: React.FC<YouTubeShortsFeedProps> = ({
           onTouchStart={(e) => e.stopPropagation()}
           onTouchMove={(e) => e.stopPropagation()}
           onTouchEnd={(e) => e.stopPropagation()}
-          className="absolute inset-0 z-40 bg-black/80 backdrop-blur-md flex flex-col justify-end animate-in slide-in-from-bottom duration-200"
+          className="absolute inset-0 z-40 bg-transparent flex flex-col justify-end animate-in slide-in-from-bottom duration-200"
         >
           <div
             onClick={(e) => e.stopPropagation()}
@@ -1349,7 +1345,7 @@ export const YouTubeShortsFeed: React.FC<YouTubeShortsFeedProps> = ({
                   : undefined,
               opacity: talkDragX !== 0 ? Math.max(0.35, 1 - Math.abs(talkDragX) / 340) : undefined,
             }}
-            className={`w-full bg-[#111728] rounded-t-3xl border-t border-white/15 p-4 max-h-[70%] flex flex-col justify-between shadow-2xl ${
+            className={`w-full bg-[#111728] rounded-t-3xl border-t border-white/15 p-4 h-[62dvh] max-h-[62dvh] flex flex-col justify-between shadow-2xl ${
               talkDragging ? '' : 'transition-[transform,opacity] duration-200'
             }`}
           >

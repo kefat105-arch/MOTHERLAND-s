@@ -78,7 +78,8 @@ let activeSyncGeneration = 0;
 let inMemoryProgress: { done: number; total: number } | null = null;
 let inMemoryStatus = '';
 let inferredNetworkDown = false;
-let motherlandServerDown = true;
+let motherlandServerDown = false;
+export const SERVER_FREE_MODE = false;
 let silentWakeupRunning = false;
 let silentWakeupTimer: number | null = null;
 let silentWakeupAttempt = 0;
@@ -112,10 +113,14 @@ export function isAppOnline(): boolean {
 }
 
 export function isMotherlandServerAvailable(): boolean {
+  if (SERVER_FREE_MODE) return false;
   return isAppOnline() && !motherlandServerDown;
 }
 
 export async function probeMotherlandServerQuick(timeoutMs = 2000): Promise<boolean> {
+  if (SERVER_FREE_MODE) {
+    return false;
+  }
   if (typeof window === 'undefined' || !isAppOnline()) {
     return false;
   }
@@ -152,6 +157,7 @@ export async function probeMotherlandServerQuick(timeoutMs = 2000): Promise<bool
 }
 
 export function ensureSilentServerWakeupProbe(_fastThresholdMs = 950): Promise<boolean> {
+  if (SERVER_FREE_MODE) return Promise.resolve(false);
   startSilentServerWakeup();
   return Promise.resolve(isMotherlandServerAvailable());
 }
@@ -178,6 +184,7 @@ export function useMotherlandServerReady(): boolean {
 }
 
 export function startSilentServerWakeup(): void {
+  if (SERVER_FREE_MODE) return;
   if (typeof window === 'undefined') return;
   if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
   if (!motherlandServerDown) return;
@@ -245,18 +252,13 @@ export function startSilentServerWakeup(): void {
 
 export function markMotherlandServerOffline() {
   motherlandServerDown = true;
-  startSilentServerWakeup();
-}
-
-if (typeof window !== 'undefined') {
-  window.setTimeout(() => {
-    if (isAppOnline() && motherlandServerDown) {
-      void probeMotherlandServerQuick(1500);
-    }
-  }, 60);
+  if (!SERVER_FREE_MODE) {
+    startSilentServerWakeup();
+  }
 }
 
 export function markMotherlandServerOnline() {
+  if (SERVER_FREE_MODE) return;
   const wasDown = motherlandServerDown;
   motherlandServerDown = false;
   silentWakeupRunning = false;
@@ -492,8 +494,7 @@ function isCacheableMediaUrl(url?: string): url is string {
   if (
     url.startsWith('https://i.ytimg.com/') ||
     url.startsWith('https://yt3.ggpht.com/') ||
-    url.startsWith('https://archive.org/services/img/') ||
-    url.includes('tiktokcdn')
+    url.startsWith('https://archive.org/services/img/')
   ) {
     return true;
   }
@@ -732,20 +733,53 @@ export function useOfflineConnectivity(): {
   const [isOnline, setIsOnline] = useState<boolean>(() => isAppOnline());
 
   useEffect(() => {
-    const sync = () => {
-      if (typeof navigator !== 'undefined' && navigator.onLine) {
-        inferredNetworkDown = false;
-      }
-      setIsOnline(isAppOnline());
-    };
-    const onOffline = () => setIsOnline(false);
-    const onCustom = () => setIsOnline(isAppOnline());
+    let offlineDebounceTimer: number | null = null;
 
-    window.addEventListener('online', sync);
+    const clearOfflineDebounce = () => {
+      if (offlineDebounceTimer !== null) {
+        window.clearTimeout(offlineDebounceTimer);
+        offlineDebounceTimer = null;
+      }
+    };
+
+    const syncOnline = () => {
+      clearOfflineDebounce();
+      inferredNetworkDown = false;
+      setIsOnline(true);
+    };
+
+    const onOffline = () => {
+      // Never immediately kill or interrupt running online playback on a transient blip.
+      // Only confirm offline if navigator stays offline for 8+ seconds AND external probe fails.
+      clearOfflineDebounce();
+      offlineDebounceTimer = window.setTimeout(() => {
+        offlineDebounceTimer = null;
+        if (typeof navigator !== 'undefined' && navigator.onLine !== false) {
+          syncOnline();
+          return;
+        }
+        void probeInternetOnline().then((reachable) => {
+          if (reachable) {
+            syncOnline();
+          } else if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+            setIsOnline(false);
+          }
+        });
+      }, 8000);
+    };
+
+    const onCustom = () => {
+      if (isAppOnline()) {
+        syncOnline();
+      }
+    };
+
+    window.addEventListener('online', syncOnline);
     window.addEventListener('offline', onOffline);
     window.addEventListener(CONNECTIVITY_EVENT, onCustom);
     return () => {
-      window.removeEventListener('online', sync);
+      clearOfflineDebounce();
+      window.removeEventListener('online', syncOnline);
       window.removeEventListener('offline', onOffline);
       window.removeEventListener(CONNECTIVITY_EVENT, onCustom);
     };
@@ -753,7 +787,7 @@ export function useOfflineConnectivity(): {
 
   return {
     isOnline,
-    isOfflineModeActive: !isOnline,
+    isOfflineModeActive: false,
   };
 }
 

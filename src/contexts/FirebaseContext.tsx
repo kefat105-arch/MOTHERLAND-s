@@ -15,6 +15,9 @@ import {
   syncUserProfileToFirestore,
   type FirestoreSocialPost,
 } from '../services/firebaseSocialService';
+import { serverlessAuthProcessor } from '../services/motherland/serverlessAuthProcessor';
+import { setCachedUserProfile, setStoredAuthToken, setStoredRefreshToken, saveAccount } from '../api';
+import { isMotherlandServerAvailable } from '../services/offlineVideoEngine';
 
 interface FirebaseContextValue {
   firebaseUser: FirebaseUser | null;
@@ -77,13 +80,31 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       const credential = GoogleAuthProvider.credentialFromResult(result);
       const googleAccessToken = credential?.accessToken;
 
-      const authRes = await api.loginWithFirebase(idToken, googleAccessToken);
+      let authRes: any = null;
+      if (isMotherlandServerAvailable()) {
+        try {
+          authRes = await api.loginWithFirebase(idToken, googleAccessToken);
+        } catch {
+          authRes = null;
+        }
+      }
+      if (!authRes) {
+        authRes = await serverlessAuthProcessor.loginWithFirebaseUserServerless(result.user);
+        if (authRes?.token) {
+          setStoredAuthToken(authRes.token);
+          if (authRes.refreshToken) setStoredRefreshToken(authRes.refreshToken);
+          if (authRes.user) {
+            setCachedUserProfile(authRes.user);
+            saveAccount(authRes.user, authRes.token, authRes.refreshToken);
+          }
+        }
+      }
       if (!authRes?.user) {
         throw new Error(authRes?.message || 'Could not establish MOTHERLAND session');
       }
 
       // Sync verified profile into Firestore (non-blocking if Firestore write succeeds/errors safely)
-      await syncUserProfileToFirestore(result.user, authRes.user);
+      await syncUserProfileToFirestore(result.user, authRes.user).catch(() => {});
       return authRes.user;
     } catch (err: any) {
       const msg = err?.message || 'Firebase Google sign-in failed';

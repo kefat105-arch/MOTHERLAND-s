@@ -55,7 +55,7 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({
           type="button"
           onClick={handleTriggerInstall}
           data-testid="header-install-btn"
-          className={`flex items-center gap-1.5 min-h-[38px] px-3 py-1.5 rounded-xl bg-[var(--accent-primary-soft)] border border-[var(--accent-primary-border)] text-[var(--accent-primary)] hover:opacity-90 transition-all text-xs font-semibold shadow-sm ${className}`}
+          className={`flex items-center gap-1.5 min-h-[38px] px-3 py-1.5 rounded-xl ml-glass-chip border-amber-400/35 text-[var(--accent-primary)] hover:opacity-90 transition-all text-xs font-semibold shadow-sm ${className}`}
           title="Install MOTHERLAND App"
         >
           <Download className="w-3.5 h-3.5" />
@@ -107,12 +107,12 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-4 animate-in fade-in"
           data-testid="pwa-install-guide-modal"
         >
-          <div className="w-full max-w-sm rounded-2xl bg-[var(--bg-surface-solid)] border border-[var(--border-subtle)] p-6 shadow-2xl relative">
+          <div className="w-full max-w-sm rounded-2xl ml-glass-elevated border border-amber-400/25 p-6 shadow-2xl relative">
             <button
               type="button"
               onClick={() => setShowGuide(false)}
               aria-label="Close install instructions"
-              className="absolute top-3 right-3 w-10 h-10 flex items-center justify-center rounded-full text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface-alt)]"
+              className="absolute top-3 right-3 w-10 h-10 flex items-center justify-center rounded-xl ml-glass-icon text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
             >
               <X className="w-4 h-4" />
             </button>

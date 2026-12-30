@@ -3,6 +3,7 @@ import App from './App.tsx';
 import './index.css';
 import { FirebaseErrorBoundary } from './components/common/FirebaseErrorBoundary';
 import { FirebaseProvider } from './contexts/FirebaseContext';
+import { GlobalKeyboardProvider } from './components/keyboard/GlobalKeyboardProvider';
 
 if (typeof window !== 'undefined') {
   // Wake backend server immediately on cold launch in parallel with React mount
@@ -11,7 +12,27 @@ if (typeof window !== 'undefined') {
   }
   if ('serviceWorker' in navigator) {
     window.addEventListener('load', () => {
-      navigator.serviceWorker.register('/offline-sw.js').catch(() => {});
+      if (import.meta.env.DEV) {
+        // Never keep cached service workers active in Vite dev preview
+        navigator.serviceWorker
+          .getRegistrations()
+          .then((regs) => Promise.all(regs.map((r) => r.unregister())))
+          .catch(() => {});
+      } else {
+        navigator.serviceWorker
+          .getRegistrations()
+          .then((regs) =>
+            Promise.all(
+              regs
+                .filter((r) => r.active?.scriptURL?.endsWith('/sw.js'))
+                .map((r) => r.unregister())
+            )
+          )
+          .catch(() => {})
+          .finally(() => {
+            navigator.serviceWorker.register('/offline-sw.js').catch(() => {});
+          });
+      }
     });
   }
 }
@@ -19,7 +40,9 @@ if (typeof window !== 'undefined') {
 createRoot(document.getElementById('root')!).render(
   <FirebaseErrorBoundary>
     <FirebaseProvider>
-      <App />
+      <GlobalKeyboardProvider>
+        <App />
+      </GlobalKeyboardProvider>
     </FirebaseProvider>
   </FirebaseErrorBoundary>
 );

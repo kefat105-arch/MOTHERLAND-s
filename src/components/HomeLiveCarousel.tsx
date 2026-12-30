@@ -2,13 +2,14 @@ import React, { useEffect, useRef, useState, useCallback } from 'react';
 import { Radio, ChevronRight, Loader2, RefreshCw, VolumeX, Eye } from 'lucide-react';
 import type { LongVideo, ShortVideo } from '../types';
 import { TranslatableText } from './common/ExpandableTranslatableText';
-import { useOfflineConnectivity, useOfflineMediaSrc } from '../services/offlineVideoEngine';
+import { useOfflineMediaSrc } from '../services/offlineVideoEngine';
 import { buildYouTubeEmbedUrl } from '../utils/youtubePlayerBridge';
 import {
   claimManualFeedPlayback,
   pauseAllFeedAutoplay,
   registerAutoplayCandidate,
 } from '../utils/feedAutoplayCoordinator';
+import { SupportButton } from './common/SupportButton';
 
 interface HomeLiveCarouselProps {
   offset: number;
@@ -58,15 +59,13 @@ export function mapLiveVideoToShort(live: LongVideo): ShortVideo {
 interface LivePreviewCardProps {
   live: LongVideo;
   isActivePreview: boolean;
-  isOnline: boolean;
-  cardRef: (el: HTMLButtonElement | null) => void;
+  cardRef: (el: HTMLDivElement | null) => void;
   onClick: () => void;
 }
 
 const LivePreviewCard: React.FC<LivePreviewCardProps> = ({
   live,
   isActivePreview,
-  isOnline,
   cardRef,
   onClick,
 }) => {
@@ -81,7 +80,7 @@ const LivePreviewCard: React.FC<LivePreviewCardProps> = ({
   }, [isActivePreview, live.id]);
 
   const ytPreviewUrl =
-    isActivePreview && ytId && isOnline
+    isActivePreview && ytId
       ? buildYouTubeEmbedUrl(ytId, {
           autoplay: true,
           controls: false,
@@ -94,14 +93,19 @@ const LivePreviewCard: React.FC<LivePreviewCardProps> = ({
   const viewerCount = live.liveViewers || live.stats?.views || 0;
 
   return (
-    <button
+    <div
       ref={cardRef}
-      type="button"
+      role="button"
+      tabIndex={0}
       onClick={onClick}
-      className={`flex-shrink-0 w-[132px] sm:w-[148px] aspect-[9/16] rounded-2xl overflow-hidden bg-black border snap-start relative group text-left shadow-sm transition-all ${
-        isActivePreview
-          ? 'border-red-500/80 ring-1 ring-red-500/40'
-          : 'border-[var(--border-subtle)]'
+      onKeyDown={(e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          onClick();
+        }
+      }}
+      className={`flex-shrink-0 w-[132px] sm:w-[148px] aspect-[9/16] rounded-2xl overflow-hidden bg-black ml-floating-tile snap-start relative group text-left transition-all cursor-pointer ${
+        isActivePreview ? 'ring-2 ring-red-500/70' : ''
       }`}
     >
       {resolvedThumb || live.thumbnailUrl ? (
@@ -136,7 +140,7 @@ const LivePreviewCard: React.FC<LivePreviewCardProps> = ({
           LIVE
         </span>
         {live.source && (
-          <span className="px-1.5 py-0.5 rounded-md bg-black/65 backdrop-blur-sm text-white/90 text-[8px] font-bold uppercase tracking-wider border border-white/15">
+          <span className="px-1.5 py-0.5 rounded-md ml-glass-icon-dark text-white/90 text-[8px] font-bold uppercase tracking-wider">
             {live.source === 'motherland' ? 'ML' : live.source === 'youtube' ? 'YT' : live.source.slice(0, 2)}
           </span>
         )}
@@ -146,30 +150,39 @@ const LivePreviewCard: React.FC<LivePreviewCardProps> = ({
       {isActivePreview && (
         <span
           aria-label="Muted preview"
-          className="absolute top-2 right-2 z-10 w-6 h-6 rounded-full bg-black/60 backdrop-blur-sm border border-white/15 flex items-center justify-center text-white/90 pointer-events-none"
+          className="absolute top-2 right-2 z-10 w-6 h-6 rounded-full ml-glass-icon-dark flex items-center justify-center text-white/90 pointer-events-none"
         >
           <VolumeX className="w-3 h-3" />
         </span>
       )}
 
       <div className="absolute inset-0 bg-gradient-to-t from-[#13161C]/95 via-[#13161C]/15 to-transparent pointer-events-none" />
-      <div className="absolute bottom-2.5 left-2.5 right-2.5 pointer-events-none">
-        <p className="text-[11px] font-bold text-white line-clamp-2 leading-snug drop-shadow">
+      <div className="absolute bottom-2.5 left-2.5 right-2.5">
+        <p className="text-[11px] font-bold text-white line-clamp-2 leading-snug drop-shadow pointer-events-none">
           <TranslatableText text={live.title} showToggle={false} />
         </p>
-        <div className="flex items-center justify-between gap-1.5 mt-1.5 text-[10px] text-white/85 tabular-nums">
+        <div className="flex items-center justify-between gap-1 mt-1.5 text-[10px] text-white/85 tabular-nums">
           <div className="flex items-center gap-1 min-w-0">
             {live.channel?.avatar && (
               <img
                 src={live.channel.avatar}
                 alt={live.channel.title}
-                className="w-4 h-4 rounded-full object-cover border border-white/30 shrink-0"
+                className="w-4 h-4 rounded-full object-cover border border-white/30 shrink-0 pointer-events-none"
               />
             )}
-            <span className="truncate font-semibold">{live.channel?.title || 'Creator Live'}</span>
+            <span className="truncate font-semibold pointer-events-none">{live.channel?.title || 'Creator Live'}</span>
+            <SupportButton
+              creatorId={live.channel?.id || `live_${live.id}`}
+              source={live.source || 'youtube'}
+              displayName={live.channel?.title || 'Creator Live'}
+              avatar={live.channel?.avatar}
+              channelId={(live.source || 'youtube') === 'youtube' ? live.channel?.id : undefined}
+              size="xs"
+              variant="overlay"
+            />
           </div>
           {viewerCount > 0 && (
-            <span className="inline-flex items-center gap-0.5 shrink-0 text-red-300 font-bold">
+            <span className="inline-flex items-center gap-0.5 shrink-0 text-red-300 font-bold pointer-events-none">
               <Eye className="w-2.5 h-2.5" />
               {viewerCount >= 1000
                 ? `${(viewerCount / 1000).toFixed(1).replace(/\.0$/, '')}K`
@@ -178,7 +191,7 @@ const LivePreviewCard: React.FC<LivePreviewCardProps> = ({
           )}
         </div>
       </div>
-    </button>
+    </div>
   );
 };
 
@@ -192,10 +205,9 @@ export const HomeLiveCarousel: React.FC<HomeLiveCarouselProps> = ({
 }) => {
   const sectionRef = useRef<HTMLElement | null>(null);
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
-  const cardRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const cardRefs = useRef<Array<HTMLDivElement | null>>([]);
   const [isStripActiveInViewport, setIsStripActiveInViewport] = useState(false);
   const [activeCardIndex, setActiveCardIndex] = useState(0);
-  const { isOnline } = useOfflineConnectivity();
   const hRafRef = useRef(false);
   const hSettleTimerRef = useRef<number | null>(null);
   const stripCandidateId = `home_live_strip_${offset}`;
@@ -314,7 +326,7 @@ export const HomeLiveCarousel: React.FC<HomeLiveCarouselProps> = ({
     >
       <div className="flex items-center justify-between mb-3 gap-2">
         <div className="flex items-center gap-2 min-w-0">
-          <div className="w-7 h-7 rounded-lg bg-red-500/15 border border-red-500/35 flex items-center justify-center text-red-500 shrink-0">
+          <div className="w-7 h-7 rounded-lg ml-glass-icon flex items-center justify-center text-red-500 shrink-0">
             <Radio className="w-4 h-4 animate-pulse" />
           </div>
           <h3 className="font-bold text-sm text-[var(--text-primary)] truncate">
@@ -330,7 +342,7 @@ export const HomeLiveCarousel: React.FC<HomeLiveCarouselProps> = ({
               onOpenLiveHub?.();
             }
           }}
-          className="text-xs font-bold text-red-500 hover:underline flex items-center gap-0.5 min-h-[36px] px-1 shrink-0"
+          className="text-xs font-bold text-red-500 ml-glass-chip flex items-center gap-0.5 h-8 px-2.5 rounded-xl shrink-0 cursor-pointer"
         >
           <span>Watch live</span>
           <ChevronRight className="w-3.5 h-3.5" />
@@ -376,7 +388,6 @@ export const HomeLiveCarousel: React.FC<HomeLiveCarouselProps> = ({
                 key={`${live.id}-${offset}`}
                 live={live}
                 isActivePreview={isActivePreview}
-                isOnline={isOnline}
                 cardRef={(el) => {
                   cardRefs.current[idx] = el;
                 }}

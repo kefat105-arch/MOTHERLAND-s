@@ -8,6 +8,7 @@
 import type { PlatformSource, Post } from '../types';
 import { getSessionSeed } from './watchSuppression';
 import { filterPlayableVideos } from './brokenVideoGuard';
+import { bilibiliEngine, mirrorBilibiliData } from './platforms/bilibiliEngine';
 
 export interface ChineseSocialCreatorSummary {
   id: string;
@@ -157,6 +158,8 @@ export function mirrorChineseSocialData(
     followersCount?: number;
   }> = []
 ): void {
+  mirrorBilibiliData(posts, creators);
+
   const cnPosts = filterPlayableVideos(posts.filter((p) => isAuthenticChinesePost(p)));
   const cnCreators = creators.filter(
     (c): c is ChineseSocialCreatorSummary =>
@@ -196,10 +199,14 @@ export const directChineseSocialService = {
     hasMore: boolean;
   }> {
     await hydrateOnce();
+    const biliFeed = await bilibiliEngine.getCachedMixedFeed(options);
     memoryPosts = filterPlayableVideos(memoryPosts).filter(isAuthenticChinesePost);
     const page = Math.max(1, options.page || 1);
     const pageSize = Math.max(4, options.pageSize || 12);
-    const eligible = memoryPosts.filter((p) => {
+    const combined = [...biliFeed.posts, ...memoryPosts].filter(
+      (p, i, arr) => arr.findIndex((x) => x.id === p.id) === i
+    );
+    const eligible = combined.filter((p) => {
       const ext = String(p.externalId || '');
       if (options.excludeIds && (options.excludeIds.has(p.id) || (ext && options.excludeIds.has(ext)))) {
         return false;
@@ -229,24 +236,33 @@ export const directChineseSocialService = {
     creators: ChineseSocialCreatorSummary[];
   }> {
     await hydrateOnce();
+    const biliSearch = await bilibiliEngine.searchCached(query);
     memoryPosts = filterPlayableVideos(memoryPosts);
     const q = query.trim().toLowerCase();
     if (!q) return { posts: [], creators: [] };
+    const matchedPosts = [
+      ...biliSearch.posts,
+      ...memoryPosts.filter(
+        (p) =>
+          p.content.toLowerCase().includes(q) ||
+          p.author.displayName.toLowerCase().includes(q) ||
+          p.author.username.toLowerCase().includes(q)
+      ),
+    ]
+      .filter((p, i, arr) => arr.findIndex((x) => x.id === p.id) === i)
+      .slice(0, 16);
+    const matchedCreators = [
+      ...biliSearch.creators,
+      ...memoryCreators.filter(
+        (c) =>
+          c.displayName.toLowerCase().includes(q) || c.username.toLowerCase().includes(q)
+      ),
+    ]
+      .filter((c, i, arr) => arr.findIndex((x) => `${x.source}:${x.username}` === `${c.source}:${c.username}`) === i)
+      .slice(0, 10);
     return {
-      posts: memoryPosts
-        .filter(
-          (p) =>
-            p.content.toLowerCase().includes(q) ||
-            p.author.displayName.toLowerCase().includes(q) ||
-            p.author.username.toLowerCase().includes(q)
-        )
-        .slice(0, 12),
-      creators: memoryCreators
-        .filter(
-          (c) =>
-            c.displayName.toLowerCase().includes(q) || c.username.toLowerCase().includes(q)
-        )
-        .slice(0, 8),
+      posts: matchedPosts,
+      creators: matchedCreators,
     };
   },
 
@@ -257,6 +273,10 @@ export const directChineseSocialService = {
     displayName?: string;
     avatar?: string;
   }) {
+    if (params.source === 'bilibili') {
+      const biliRes = await bilibiliEngine.getCachedCreatorProfile(params);
+      if (biliRes) return biliRes;
+    }
     await hydrateOnce();
     memoryPosts = filterPlayableVideos(memoryPosts);
     const targetHandle = String(params.username || '').trim().toLowerCase();

@@ -420,15 +420,24 @@ export const QuranReaderModal: React.FC<QuranReaderModalProps> = ({ onClose }) =
       }
       try {
         window.speechSynthesis.cancel();
+        const voices = window.speechSynthesis.getVoices?.() || [];
+        // Never switch to an English or female voice for Quran Bengali recitation
+        const maleBn =
+          voices.find(
+            (v) =>
+              /^bn/i.test(v.lang) &&
+              /pradeep|bashkar|male|man|rishi/i.test(`${v.name} ${v.voiceURI}`)
+          ) ||
+          voices.find(
+            (v) => /^bn/i.test(v.lang) && !/tanishaa|nabanita|female|woman/i.test(`${v.name} ${v.voiceURI}`)
+          );
+        if (!maleBn) {
+          resolve();
+          return;
+        }
         const utter = new SpeechSynthesisUtterance(text);
         utter.lang = 'bn-BD';
-        const voices = window.speechSynthesis.getVoices?.() || [];
-        const maleBn = voices.find(
-          (v) =>
-            /^bn/i.test(v.lang) &&
-            /pradeep|bashkar|male|man|rishi/i.test(`${v.name} ${v.voiceURI}`)
-        ) || voices.find((v) => /^bn/i.test(v.lang));
-        if (maleBn) utter.voice = maleBn;
+        utter.voice = maleBn;
         utter.rate = 0.93;
         utter.pitch = 0.86;
         const onAbort = () => {
@@ -652,11 +661,21 @@ export const QuranReaderModal: React.FC<QuranReaderModalProps> = ({ onClose }) =
         </div>
 
         {/* Bismillah Banner on First Page of Surah */}
-        {pageData?.pageNumber === 1 && surahData?.bismillahPre && displayMode !== 'bengali_only' && (
-          <div className="text-center py-1 border-b border-[#B7995B]/20 shrink-0">
-            <p className="text-base sm:text-lg font-light tracking-wide text-[#0F4C3A]" dir="rtl">
-              بِسْمِ ٱللَّهِ ٱلرَّحْمَٰنِ ٱلرَّحِيمِ
-            </p>
+        {pageData?.pageNumber === 1 && surahData?.bismillahPre && (
+          <div className="text-center py-1 border-b border-[#B7995B]/20 shrink-0 space-y-0.5">
+            {displayMode !== 'bengali_only' && (
+              <p
+                className="text-base sm:text-lg font-normal tracking-wide text-[#0F4C3A] font-['Amiri','Noto_Naskh_Arabic',serif]"
+                dir="rtl"
+              >
+                بِسْمِ ٱللَّهِ ٱلرَّحْمَٰنِ ٱلرَّحِيمِ
+              </p>
+            )}
+            {displayMode !== 'arabic_only' && (
+              <p className="text-[11px] font-light text-[#5C492A]">
+                পরম করুণাময় অতি দয়ালু আল্লাহর নামে।
+              </p>
+            )}
           </div>
         )}
 
@@ -740,7 +759,7 @@ export const QuranReaderModal: React.FC<QuranReaderModalProps> = ({ onClose }) =
                   {displayMode !== 'bengali_only' && (
                     <p
                       dir="rtl"
-                      className="text-right text-lg sm:text-xl leading-[1.85] font-normal text-[#10251D] pb-1"
+                      className="text-right text-lg sm:text-xl leading-[1.95] font-normal text-[#10251D] pb-1 font-['Amiri','Noto_Naskh_Arabic',serif]"
                     >
                       {ayah.arabic}
                     </p>

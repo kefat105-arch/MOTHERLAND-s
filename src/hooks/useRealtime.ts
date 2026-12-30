@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { isMotherlandServerAvailable } from '../services/offlineVideoEngine';
 
 export interface RealtimeEvent {
   type:
@@ -45,6 +46,9 @@ export interface RealtimeEvent {
     | 'voice:error'
     | 'voice:invite'
     | 'voice:webrtc_signal'
+    | 'gamechat:state'
+    | 'gamechat:message'
+    | 'gamechat:error'
     | 'meta:messenger:message';
   [key: string]: any;
 }
@@ -70,7 +74,7 @@ export function useRealtime(token: string, onEvent: (event: RealtimeEvent) => vo
   }, []);
 
   useEffect(() => {
-    if (!token) {
+    if (!token || !isMotherlandServerAvailable()) {
       setIsConnected(false);
       return;
     }
@@ -80,6 +84,7 @@ export function useRealtime(token: string, onEvent: (event: RealtimeEvent) => vo
     let heartbeatTimer: number | null = null;
     let backoffMs = 1500;
     let stopped = false;
+    let hasConnectedOnce = false;
 
     const connect = () => {
       if (stopped) return;
@@ -92,11 +97,13 @@ export function useRealtime(token: string, onEvent: (event: RealtimeEvent) => vo
         ws = new WebSocket(url);
         wsRef.current = ws;
       } catch {
-        scheduleReconnect();
+        if (hasConnectedOnce) scheduleReconnect();
+        else stopped = true;
         return;
       }
 
       ws.onopen = () => {
+        hasConnectedOnce = true;
         backoffMs = 1500;
         setIsConnected(true);
         if (heartbeatTimer) window.clearInterval(heartbeatTimer);
@@ -136,8 +143,10 @@ export function useRealtime(token: string, onEvent: (event: RealtimeEvent) => vo
         if (heartbeatTimer) window.clearInterval(heartbeatTimer);
         if (wsRef.current === ws) wsRef.current = null;
         setIsConnected(false);
-        if (!stopped) {
+        if (!stopped && hasConnectedOnce) {
           scheduleReconnect();
+        } else {
+          stopped = true;
         }
       };
 
@@ -147,7 +156,7 @@ export function useRealtime(token: string, onEvent: (event: RealtimeEvent) => vo
     };
 
     const scheduleReconnect = () => {
-      if (stopped) return;
+      if (stopped || !hasConnectedOnce) return;
       if (reconnectTimer) window.clearTimeout(reconnectTimer);
       reconnectTimer = window.setTimeout(() => {
         backoffMs = Math.min(15000, Math.round(backoffMs * 1.6));

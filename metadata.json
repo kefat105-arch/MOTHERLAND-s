@@ -1,6 +1,6 @@
 {
   "name": "MOTHERLAND",
   "description": "MOTHERLAND — Premium Next-Generation Social Media Super App featuring unified feeds, vertical shorts, 16:9 cinema video, stories, direct messaging, and YouTube Data API v3 integration.",
-  "requestFramePermissions": [],
+  "requestFramePermissions": ["camera", "microphone"],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { translateSingleDirect } from './translationService';
+import { isMotherlandServerAvailable } from './offlineVideoEngine';
 
 export type VideoVoiceLanguage = 'bn' | 'hi' | 'original';
 export type DetectedVideoSourceLang = 'bn' | 'hi' | 'other';
@@ -397,7 +398,7 @@ export function resolveVoiceLanguageForSource(
   if (desired === 'hi' || desired === 'original' || desired === 'bn') {
     return desired;
   }
-  return 'bn';
+  return 'original';
 }
 
 export function getVideoVoiceLanguage(
@@ -788,7 +789,27 @@ function setNativeVocalCancelerMode(
   isUserMuted: boolean
 ): boolean {
   if (!mediaEl) return false;
-  const graph = getOrAttachNativeVocalCanceler(mediaEl);
+  const existingGraph = nativeVocalCancelerMap.get(mediaEl);
+  if (!enableVocalRemoval) {
+    if (!existingGraph) return false;
+    existingGraph.vocalRemovalActive = false;
+    existingGraph.isSpeaking = false;
+    const now = existingGraph.ctx.currentTime;
+    existingGraph.bypassGain.gain.setTargetAtTime(isUserMuted ? 0 : 1, now, 0.03);
+    existingGraph.remixGain.gain.setTargetAtTime(0, now, 0.03);
+    updateNativeMixLevels(existingGraph);
+    return true;
+  }
+  if (!existingGraph) {
+    const ctx = getOrCreateDubPlaybackContext();
+    if (!ctx) return false;
+    if (ctx.state === 'suspended') {
+      void ctx.resume().catch(() => {});
+      // Never hijack native <video> audio into a suspended AudioContext
+      if (ctx.state === 'suspended') return false;
+    }
+  }
+  const graph = existingGraph || getOrAttachNativeVocalCanceler(mediaEl);
   if (!graph) return false;
 
   graph.vocalRemovalActive = enableVocalRemoval;
@@ -1104,6 +1125,9 @@ async function prefetchTtsAudioUrl(
 
   let task = ttsInflight.get(cacheKey);
   if (!task) {
+    if (!isMotherlandServerAvailable()) {
+      return null;
+    }
     task = (async () => {
       const url = `/api/tts?lang=${encodeURIComponent(lang)}&gender=${encodeURIComponent(gender)}&age=${encodeURIComponent(ageGroup)}&tone=${encodeURIComponent(voiceTone)}&emotion=${encodeURIComponent(emotion)}&breath=${breathBefore ? '1' : '0'}&ratePct=${encodeURIComponent(String(cleanRate))}&speakerId=${encodeURIComponent(String(speakerId))}&q=${encodeURIComponent(cleanText)}`;
       for (let attempt = 0; attempt < 2; attempt++) {
@@ -2504,8 +2528,9 @@ export async function fetchVideoTranscript(opts: {
   const task = (async () => {
     const hintGender = detectSpeakerGenderHint(opts);
 
-    // Primary: Server Gemini Audio-Aware Multimodal Diarization (accurate gender + multi-speaker + continuous chunking)
+    // Primary: Server Gemini Audio-Aware Multimodal Diarization (only when backend enabled)
     const serverPromise = (async (): Promise<TranscriptPayload | null> => {
+      if (!isMotherlandServerAvailable()) return null;
       try {
         const res = await fetch('/api/video/transcript', {
           method: 'POST',
@@ -2780,8 +2805,6 @@ export function useVideoVoiceDubbing(
     ? 0
     : isSpeaking
     ? 0
-    : isLoading && !transcript
-    ? 12
     : 100;
 
   const transcriptRef = useRef<TranscriptPayload | null>(null);
@@ -2932,31 +2955,26 @@ export function useVideoVoiceDubbing(
     }
   }, [ytBgmSeparatedActive, isPlaying, isMuted, currentTime]);
 
-  // Attach/switch Web Audio vocal canceler on active media element (native <video> OR separated YouTube BGM <audio>)
+  // Precision lip-sync + multi-speaker + emotion/breath + rolling 1-hour+ chunk fetcher
+  // NOTE: Require transcript.targetLang === language so switching bn <-> hi never runs stale previous-language segments!
+  const readyTranscriptKey =
+    transcript &&
+    transcript.targetLang === language &&
+    !transcript.isMusicVideo &&
+    transcript.hasTimestampedCaptions &&
+    transcript.segments.length > 0 &&
+    !isAlreadyTargetSpoken
+      ? `v12:${cleanKey}:${language}`
+      : '';
+
+  // Attach/switch Web Audio vocal canceler on active media element ONLY when dubbing captions are genuinely ready
   useEffect(() => {
-    const active = Boolean(dubModeRequested && isPlaying);
+    const active = Boolean(dubModeRequested && isPlaying && readyTranscriptKey);
     const attached = setNativeVocalCancelerMode(activeMediaEl, active, isMuted);
 
     if (attached && activeMediaEl) {
       activeMediaEl.muted = isMuted;
       activeMediaEl.volume = 1;
-    }
-
-    if (ytBgmSeparatedActive && !nativeVideoEl && active) {
-      // Separated CORS audio provides 100% BGM -> keep YouTube iframe permanently muted!
-      onSilenceRef.current?.(true, 0);
-    } else if (nativeVideoEl) {
-      onSilenceRef.current?.(isMuted, isMuted ? 0 : 100);
-    } else if (isMuted) {
-      onSilenceRef.current?.(true, 0);
-    } else {
-      const pendingCold = Boolean(active && isLoading && !transcript);
-      if (active && busySpeakingRef.current) {
-        onSilenceRef.current?.(true, 0);
-      } else {
-        const vol = active && pendingCold ? 12 : 100;
-        onSilenceRef.current?.(false, vol);
-      }
     }
 
     if (!active) {
@@ -2973,19 +2991,37 @@ export function useVideoVoiceDubbing(
       setNativeVocalCancelerMode(activeMediaEl, false, isMutedRef.current);
       onSilenceRef.current?.(isMutedRef.current, isMutedRef.current ? 0 : 100);
     };
-  }, [activeMediaEl, nativeVideoEl, ytBgmSeparatedActive, dubModeRequested, isPlaying, isMuted, ownerId, noCaptionsFound, isLoading, Boolean(transcript)]);
+  }, [activeMediaEl, dubModeRequested, isPlaying, readyTranscriptKey, isMuted, ownerId, noCaptionsFound]);
 
-  // 50ms Live F0 pitch & speaker classifier on active audio (immediate voice match on frame #1!)
+  // Adjust volume/ducking smoothly without tearing down Web Audio nodes when transcript finishes loading
   useEffect(() => {
-    if (!activeMediaEl || !dubModeRequested || !isPlaying) return;
+    const active = Boolean(dubModeRequested && isPlaying && readyTranscriptKey);
+    if (ytBgmSeparatedActive && !nativeVideoEl && active) {
+      onSilenceRef.current?.(true, 0);
+    } else if (nativeVideoEl) {
+      onSilenceRef.current?.(isMuted, isMuted ? 0 : 100);
+    } else if (isMuted) {
+      onSilenceRef.current?.(true, 0);
+    } else {
+      if (active && busySpeakingRef.current) {
+        onSilenceRef.current?.(true, 0);
+      } else {
+        onSilenceRef.current?.(false, 100);
+      }
+    }
+  }, [nativeVideoEl, ytBgmSeparatedActive, dubModeRequested, isPlaying, readyTranscriptKey, isMuted, isLoading, Boolean(transcript)]);
+
+  // Live F0 pitch & speaker classifier ONLY when active dubbing with captions is running
+  useEffect(() => {
+    if (!activeMediaEl || !dubModeRequested || !isPlaying || !readyTranscriptKey) return;
     const id = window.setInterval(() => {
       const sampled = sampleNativeAcousticState(activeMediaEl);
       if (sampled) {
         liveAcousticRef.current = sampled;
       }
-    }, 50);
+    }, 200);
     return () => window.clearInterval(id);
-  }, [activeMediaEl, dubModeRequested, isPlaying]);
+  }, [activeMediaEl, dubModeRequested, isPlaying, readyTranscriptKey]);
 
   // ZERO-DELAY STARTUP: Immediately clear stale language transcript, check sync cache, and pre-warm first 4 Neural MP3s!
   useEffect(() => {
@@ -3046,18 +3082,6 @@ export function useVideoVoiceDubbing(
       cancelled = true;
     };
   }, [cleanKey, videoId, youtubeId, effectiveMediaUrl, language, title, description, creatorName]);
-
-  // Precision 25ms lip-sync + multi-speaker + emotion/breath + rolling 1-hour+ chunk fetcher
-  // NOTE: Require transcript.targetLang === language so switching bn <-> hi never runs stale previous-language segments!
-  const readyTranscriptKey =
-    transcript &&
-    transcript.targetLang === language &&
-    !transcript.isMusicVideo &&
-    transcript.hasTimestampedCaptions &&
-    transcript.segments.length > 0 &&
-    !isAlreadyTargetSpoken
-      ? `v12:${cleanKey}:${language}`
-      : '';
 
   useEffect(() => {
     const initialTranscript = transcriptRef.current;
@@ -3163,6 +3187,7 @@ export function useVideoVoiceDubbing(
 
       const speakerHint = buildSpeakerHintClient(currentPayload.segments);
       const job = (async () => {
+        if (!isMotherlandServerAvailable()) return false;
         for (let attempt = 0; attempt < 2; attempt++) {
           if (cancelled) return false;
           try {

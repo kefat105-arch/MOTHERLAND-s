@@ -783,6 +783,26 @@ export function getLocalPostComments(postId: string): { comments: PostComment[] 
   return { comments: state.commentsByPost[postId] || [] };
 }
 
+export function updateLocalPost(
+  postId: string,
+  updates: Partial<Post>
+): { post: Post | null } {
+  const state = readDomainJson<LocalPostsState>(DOMAIN_STORAGE_KEYS.localPosts, {
+    posts: [],
+    commentsByPost: {},
+  });
+  const idx = state.posts.findIndex((p) => p.id === postId);
+  if (idx < 0) return { post: null };
+  state.posts[idx] = {
+    ...state.posts[idx],
+    ...updates,
+    isEdited: true,
+    editedAt: new Date().toISOString(),
+  };
+  writeDomainJson(DOMAIN_STORAGE_KEYS.localPosts, state);
+  return { post: state.posts[idx] };
+}
+
 export function addLocalPostComment(
   postId: string,
   text: string,
@@ -804,15 +824,135 @@ export function addLocalPostComment(
     text,
     createdAt: new Date().toISOString(),
     likesCount: 0,
+    isLiked: false,
+    replies: [],
   };
   const prev = state.commentsByPost[postId] || [];
-  state.commentsByPost[postId] = [...prev, comment];
+  if (parentId) {
+    let attached = false;
+    const updated = prev.map((c) => {
+      if (c.id === parentId) {
+        attached = true;
+        return { ...c, replies: [...(c.replies || []), comment] };
+      }
+      if (c.replies?.some((r) => r.id === parentId)) {
+        attached = true;
+        return { ...c, replies: [...(c.replies || []), comment] };
+      }
+      return c;
+    });
+    state.commentsByPost[postId] = attached ? updated : [...prev, comment];
+  } else {
+    state.commentsByPost[postId] = [...prev, comment];
+  }
+  const totalCount = state.commentsByPost[postId].reduce(
+    (sum, c) => sum + 1 + (c.replies?.length || 0),
+    0
+  );
   const post = state.posts.find((p) => p.id === postId);
   if (post) {
-    post.stats.comments = state.commentsByPost[postId].length;
+    post.stats.comments = totalCount;
   }
   writeDomainJson(DOMAIN_STORAGE_KEYS.localPosts, state);
-  return { comment, commentsCount: state.commentsByPost[postId].length };
+  return { comment, commentsCount: totalCount };
+}
+
+export function editLocalPostComment(
+  postId: string,
+  commentId: string,
+  text: string
+): { comment: PostComment | null } {
+  const state = readDomainJson<LocalPostsState>(DOMAIN_STORAGE_KEYS.localPosts, {
+    posts: [],
+    commentsByPost: {},
+  });
+  const list = state.commentsByPost[postId] || [];
+  let edited: PostComment | null = null;
+  const next = list.map((c) => {
+    if (c.id === commentId) {
+      edited = { ...c, text, isEdited: true, editedAt: new Date().toISOString() };
+      return edited;
+    }
+    if (c.replies?.some((r) => r.id === commentId)) {
+      return {
+        ...c,
+        replies: c.replies.map((r) => {
+          if (r.id === commentId) {
+            edited = { ...r, text, isEdited: true, editedAt: new Date().toISOString() };
+            return edited;
+          }
+          return r;
+        }),
+      };
+    }
+    return c;
+  });
+  state.commentsByPost[postId] = next;
+  writeDomainJson(DOMAIN_STORAGE_KEYS.localPosts, state);
+  return { comment: edited };
+}
+
+export function deleteLocalPostComment(
+  postId: string,
+  commentId: string
+): { success: boolean; commentsCount: number } {
+  const state = readDomainJson<LocalPostsState>(DOMAIN_STORAGE_KEYS.localPosts, {
+    posts: [],
+    commentsByPost: {},
+  });
+  const list = state.commentsByPost[postId] || [];
+  const next = list
+    .filter((c) => c.id !== commentId)
+    .map((c) => ({
+      ...c,
+      replies: (c.replies || []).filter((r) => r.id !== commentId),
+    }));
+  state.commentsByPost[postId] = next;
+  const totalCount = next.reduce((sum, c) => sum + 1 + (c.replies?.length || 0), 0);
+  const post = state.posts.find((p) => p.id === postId);
+  if (post) {
+    post.stats.comments = totalCount;
+  }
+  writeDomainJson(DOMAIN_STORAGE_KEYS.localPosts, state);
+  return { success: true, commentsCount: totalCount };
+}
+
+export function toggleLocalPostCommentLike(
+  postId: string,
+  commentId: string
+): { likesCount: number; isLiked: boolean } {
+  const state = readDomainJson<LocalPostsState>(DOMAIN_STORAGE_KEYS.localPosts, {
+    posts: [],
+    commentsByPost: {},
+  });
+  const list = state.commentsByPost[postId] || [];
+  let result = { likesCount: 1, isLiked: true };
+  const next = list.map((c) => {
+    if (c.id === commentId) {
+      const nextLiked = !c.isLiked;
+      const nextCount = Math.max(0, (c.likesCount || 0) + (nextLiked ? 1 : -1));
+      result = { likesCount: nextCount, isLiked: nextLiked };
+      return { ...c, isLiked: nextLiked, likesCount: nextCount };
+    }
+    if (c.replies?.some((r) => r.id === commentId)) {
+      return {
+        ...c,
+        replies: c.replies.map((r) => {
+          if (r.id === commentId) {
+            const nextLiked = !r.isLiked;
+            const nextCount = Math.max(0, (r.likesCount || 0) + (nextLiked ? 1 : -1));
+            result = { likesCount: nextCount, isLiked: nextLiked };
+            return { ...r, isLiked: nextLiked, likesCount: nextCount };
+          }
+          return r;
+        }),
+      };
+    }
+    return c;
+  });
+  state.commentsByPost[postId] = next;
+  writeDomainJson(DOMAIN_STORAGE_KEYS.localPosts, state);
+  return result;
 }
 
 interface LocalStoriesState {

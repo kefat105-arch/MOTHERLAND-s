@@ -13,3 +13,12 @@ export {
   subscribeFirestorePostComments,
   type FirestorePostComment,
 } from './firebase/firebaseCommentsService';
+export {
+  joinFirestoreGameChatRoom,
+  leaveFirestoreGameChatRoom,
+  sendFirestoreGameChatMessage,
+  subscribeFirestoreGameChat,
+  type GameChatPlayer,
+  type GameChatMessageItem,
+} from './firebase/firebaseGameChatService';
+

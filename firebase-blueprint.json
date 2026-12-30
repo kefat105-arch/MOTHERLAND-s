@@ -277,6 +277,218 @@
         }
       },
       "required": ["id", "postId", "postAuthorUid", "postAudience", "authorUid", "authorName", "text", "createdAt"]
+    },
+    "GameChatRoom": {
+      "title": "GameChatRoom",
+      "description": "Per-game live messenger channel container.",
+      "type": "object",
+      "properties": {
+        "gameId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]{1,128}$"
+        },
+        "gameTitle": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["gameId", "gameTitle", "updatedAt"]
+    },
+    "GameChatPresence": {
+      "title": "GameChatPresence",
+      "description": "Active player currently playing a specific game from MOTHERLAND.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]{1,128}$"
+        },
+        "gameId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]{1,128}$"
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "avatar": {
+          "type": "string",
+          "maxLength": 512
+        },
+        "active": {
+          "type": "boolean"
+        },
+        "lastSeenAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "gameId", "displayName", "active", "lastSeenAt"]
+    },
+    "GameChatMessage": {
+      "title": "GameChatMessage",
+      "description": "Live chat message sent inside a specific game by an active player.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]{1,128}$"
+        },
+        "gameId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]{1,128}$"
+        },
+        "senderUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]{1,128}$"
+        },
+        "senderName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "senderAvatar": {
+          "type": "string",
+          "maxLength": 512
+        },
+        "text": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "gameId", "senderUid", "senderName", "text", "createdAt"]
+    },
+    "MovieItem": {
+      "title": "MovieItem",
+      "description": "Movie or series social metadata container for persistent likes and comments.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]{1,128}$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 180
+        },
+        "likesCount": {
+          "type": "integer",
+          "description": "Total persistent movie likes synchronized with likes subcollection"
+        },
+        "commentsCount": {
+          "type": "integer",
+          "description": "Total persistent movie comments synchronized with comments subcollection"
+        },
+        "lastCommentId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]{1,128}$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "title", "likesCount", "commentsCount", "createdAt", "updatedAt"]
+    },
+    "MovieLike": {
+      "title": "MovieLike",
+      "description": "Per-user persistent like marker on a MovieItem.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]{1,128}$"
+        },
+        "movieId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]{1,128}$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["userId", "movieId", "createdAt"]
+    },
+    "MovieComment": {
+      "title": "MovieComment",
+      "description": "Persistent user comment under a MovieItem.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]{1,128}$"
+        },
+        "movieId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]{1,128}$"
+        },
+        "authorUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]{1,128}$"
+        },
+        "authorName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "authorAvatar": {
+          "type": "string",
+          "maxLength": 512
+        },
+        "text": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1000
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "movieId", "authorUid", "authorName", "text", "createdAt"]
     }
   },
   "firestore": {
@@ -299,6 +511,30 @@
     "/social_posts/{postId}/comments/{commentId}": {
       "schema": { "$ref": "#/entities/PostComment" },
       "description": "Comments on social posts"
+    },
+    "/game_chats/{gameId}": {
+      "schema": { "$ref": "#/entities/GameChatRoom" },
+      "description": "Per-game live messenger parent channel documents"
+    },
+    "/game_chats/{gameId}/presence/{userId}": {
+      "schema": { "$ref": "#/entities/GameChatPresence" },
+      "description": "Active players currently inside a specific game from MOTHERLAND"
+    },
+    "/game_chats/{gameId}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/GameChatMessage" },
+      "description": "Live chat messages scoped to a specific game room"
+    },
+    "/movie_items/{movieId}": {
+      "schema": { "$ref": "#/entities/MovieItem" },
+      "description": "Movie House persistent social item counters"
+    },
+    "/movie_items/{movieId}/likes/{userId}": {
+      "schema": { "$ref": "#/entities/MovieLike" },
+      "description": "Per-user persistent likes for Movie House items"
+    },
+    "/movie_items/{movieId}/comments/{commentId}": {
+      "schema": { "$ref": "#/entities/MovieComment" },
+      "description": "Persistent user comments on Movie House items"
     }
   }
 }

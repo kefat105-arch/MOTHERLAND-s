@@ -23,6 +23,8 @@ import { api } from '../api';
 import type { LongVideo, PlatformSource, Post, ShortVideo, UserProfile } from '../types';
 import { useBackHandler } from '../hooks/useBackNavigation';
 import { warmVideoStreamFast } from '../utils/instantVideoPreloader';
+import { SupportButton } from './common/SupportButton';
+import { setCreatorSupportedLocal } from '../services/supportState';
 
 export interface CreatorProfileTarget {
   userId?: string;
@@ -118,6 +120,9 @@ export const CreatorProfileModal: React.FC<CreatorProfileModalProps> = ({
     }>
   >([]);
 
+  const [socialNextCursor, setSocialNextCursor] = useState<string | null>(null);
+  const [socialLoadingMore, setSocialLoadingMore] = useState(false);
+
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState('');
   const [togglingSupport, setTogglingSupport] = useState(false);
@@ -137,6 +142,8 @@ export const CreatorProfileModal: React.FC<CreatorProfileModalProps> = ({
       setYtNotice('');
       setSocialCreator(null);
       setSocialVideos([]);
+      setSocialNextCursor(null);
+      setSocialLoadingMore(false);
       setLoadError('');
       return;
     }
@@ -191,19 +198,19 @@ export const CreatorProfileModal: React.FC<CreatorProfileModalProps> = ({
           setYtSubscribed(Boolean(isFollowedInMl || subStatus.subscribed));
           setLoading(false);
 
-          // Automatically paginate remaining uploads sequentially (up to 500 items) so creator libraries feel complete
+          // Automatically paginate ALL remaining uploads sequentially so full creator library loads without caps
           let nextToken: string | null = channelRes.nextPageToken || null;
           setYtNextPageToken(nextToken);
           const seenIds = new Set<string>([
             ...initialVideos.map((v) => v.id),
             ...initialSmalls.map((v) => v.id),
           ]);
-          let totalLoaded = seenIds.size;
 
           if (nextToken) {
             setYtLoadingMore(true);
             try {
-              while (active && nextToken && totalLoaded < 500) {
+              let emptyStreak = 0;
+              while (active && nextToken) {
                 const pageRes = await api.getYouTubeChannel(channelId, nextToken);
                 if (!active) break;
                 const newLongs = (pageRes.videos || []).filter((v) => {
@@ -216,17 +223,21 @@ export const CreatorProfileModal: React.FC<CreatorProfileModalProps> = ({
                   seenIds.add(v.id);
                   return true;
                 });
-                totalLoaded += newLongs.length + newSmalls.length;
                 if (newLongs.length > 0) {
                   setYtVideos((prev) => [...prev, ...newLongs]);
                 }
                 if (newSmalls.length > 0) {
                   setYtSmallVideos((prev) => [...prev, ...newSmalls]);
                 }
+                if (newLongs.length === 0 && newSmalls.length === 0) {
+                  emptyStreak++;
+                } else {
+                  emptyStreak = 0;
+                }
                 const prevToken: string = nextToken;
                 nextToken = pageRes.nextPageToken || null;
                 setYtNextPageToken(nextToken);
-                if (!nextToken || nextToken === prevToken || (newLongs.length === 0 && newSmalls.length === 0)) {
+                if (!nextToken || nextToken === prevToken || emptyStreak >= 5) {
                   if (!nextToken) setYtNextPageToken(null);
                   break;
                 }
@@ -259,6 +270,8 @@ export const CreatorProfileModal: React.FC<CreatorProfileModalProps> = ({
       setPosts([]);
       setSocialCreator(null);
       setSocialVideos([]);
+      setSocialNextCursor(null);
+      setSocialLoadingMore(false);
       setSocialFollowing(false);
 
       Promise.all([
@@ -271,7 +284,7 @@ export const CreatorProfileModal: React.FC<CreatorProfileModalProps> = ({
         }),
         api.getFollowedCreators().catch(() => ({ creators: [] })),
       ])
-        .then(([res, followedRes]) => {
+        .then(async ([res, followedRes]) => {
           if (!active) return;
           setSocialCreator(res.creator || null);
           const list = Array.isArray(res.videos) ? res.videos : [];
@@ -290,13 +303,56 @@ export const CreatorProfileModal: React.FC<CreatorProfileModalProps> = ({
                 (targetName && c.displayName.toLowerCase() === targetName))
           );
           setSocialFollowing(matchedFollow);
+          setLoading(false);
+
+          // Automatically paginate all remaining creator videos cleanly
+          let nextCur: string | null = res.hasMore && res.nextCursor ? String(res.nextCursor) : null;
+          setSocialNextCursor(nextCur);
+          if (nextCur) {
+            setSocialLoadingMore(true);
+            const seenSocialIds = new Set(list.map((v) => v.id));
+            try {
+              let emptyStreak = 0;
+              while (active && nextCur) {
+                const pageRes = await api.getSocialCreatorProfile({
+                  source: target.source as 'tiktok' | 'instagram' | 'facebook' | 'rednote' | 'bilibili' | 'douyin',
+                  username: res.creator?.username || target.username,
+                  userId: res.creator?.id || target.userId,
+                  displayName: res.creator?.displayName || target.displayName,
+                  avatar: res.creator?.avatar || target.avatar,
+                  cursor: nextCur,
+                });
+                if (!active) break;
+                const incoming = (Array.isArray(pageRes.videos) ? pageRes.videos : []).filter((v) => {
+                  if (!v?.id || seenSocialIds.has(v.id)) return false;
+                  seenSocialIds.add(v.id);
+                  return true;
+                });
+                if (incoming.length > 0) {
+                  setSocialVideos((prev) => [...prev, ...incoming]);
+                  emptyStreak = 0;
+                } else {
+                  emptyStreak++;
+                }
+                const prevCur: string = nextCur;
+                nextCur = pageRes.hasMore && pageRes.nextCursor ? String(pageRes.nextCursor) : null;
+                setSocialNextCursor(nextCur);
+                if (!nextCur || nextCur === prevCur || emptyStreak >= 5) {
+                  if (!nextCur) setSocialNextCursor(null);
+                  break;
+                }
+              }
+            } catch {
+              // keep loaded videos gracefully
+            } finally {
+              if (active) setSocialLoadingMore(false);
+            }
+          }
         })
         .catch((err: any) => {
           if (!active) return;
           setLoadError(err?.message || 'Unable to load creator videos right now.');
-        })
-        .finally(() => {
-          if (active) setLoading(false);
+          setLoading(false);
         });
     } else if (target.userId) {
       setYtChannel(null);
@@ -314,14 +370,14 @@ export const CreatorProfileModal: React.FC<CreatorProfileModalProps> = ({
           setIsFollowing(Boolean(res.isFollowing));
           setLoading(false);
 
-          // Automatically fetch all uploaded creator posts/videos sequentially across pages
+          // Automatically fetch ALL uploaded creator posts/videos sequentially across pages without caps
           const targetUid = res.user?.id || target.userId!;
           const seenPostIds = new Set(initialPosts.map((p) => p.id));
           let pageNum = 1;
           let hasMore = true;
           setMlLoadingMore(true);
           try {
-            while (active && hasMore && seenPostIds.size < 500) {
+            while (active && hasMore) {
               const pageRes = await api.getUserPosts(targetUid, pageNum, 30);
               if (!active) break;
               const freshPosts = (pageRes.posts || []).filter((p) => {
@@ -399,6 +455,16 @@ export const CreatorProfileModal: React.FC<CreatorProfileModalProps> = ({
         avatar: avatar || undefined,
       });
       setSocialFollowing(Boolean(res.isFollowing));
+      setCreatorSupportedLocal(
+        {
+          creatorId,
+          source: target.source,
+          displayName,
+          username: username || undefined,
+          avatar: avatar || undefined,
+        },
+        Boolean(res.isFollowing)
+      );
       onSupportChanged?.();
     } catch {
       // ignore transient errors
@@ -417,6 +483,16 @@ export const CreatorProfileModal: React.FC<CreatorProfileModalProps> = ({
     try {
       const res = await api.toggleFollow(target.userId);
       setIsFollowing(Boolean(res.isFollowing));
+      setCreatorSupportedLocal(
+        {
+          creatorId: target.userId,
+          source: 'motherland',
+          displayName,
+          username: username || undefined,
+          avatar: avatar || undefined,
+        },
+        Boolean(res.isFollowing)
+      );
       setProfile((prev) =>
         prev
           ? {
@@ -455,6 +531,17 @@ export const CreatorProfileModal: React.FC<CreatorProfileModalProps> = ({
         channelId,
       });
       setYtSubscribed(Boolean(res.isFollowing));
+      setCreatorSupportedLocal(
+        {
+          creatorId: channelId,
+          source: 'youtube',
+          displayName: ytChannel?.title || target.displayName || 'YouTube Creator',
+          username: (ytChannel?.customUrl || target.username || '').replace(/^@+/, ''),
+          avatar: ytChannel?.avatar || target.avatar || '',
+          channelId,
+        },
+        Boolean(res.isFollowing)
+      );
       onSupportChanged?.();
       // Optional best-effort silent YouTube sync if user happens to have YouTube OAuth active
       api
@@ -505,9 +592,9 @@ export const CreatorProfileModal: React.FC<CreatorProfileModalProps> = ({
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-lg max-h-[88dvh] rounded-t-3xl sm:rounded-3xl ml-glass-elevated border border-[var(--border-subtle)] shadow-2xl flex flex-col overflow-hidden"
+        className="w-full max-w-lg max-h-[88dvh] rounded-t-3xl sm:rounded-3xl ml-glass-elevated border border-amber-400/25 shadow-2xl flex flex-col overflow-hidden"
       >
-        <div className="px-4 py-3 border-b border-[var(--border-subtle)] flex items-center justify-between gap-2 shrink-0">
+        <div className="px-4 py-3 border-b border-amber-400/25 flex items-center justify-between gap-2 shrink-0">
           <div className="flex items-center gap-2 min-w-0">
             {isMotherland ? (
               <Shield className="w-4 h-4 text-[var(--accent-primary)] shrink-0" />
@@ -548,7 +635,7 @@ export const CreatorProfileModal: React.FC<CreatorProfileModalProps> = ({
             type="button"
             onClick={onClose}
             aria-label="Close creator profile"
-            className="w-9 h-9 rounded-xl flex items-center justify-center text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface-alt)] shrink-0"
+            className="w-9 h-9 rounded-xl ml-glass-icon flex items-center justify-center text-[var(--text-secondary)] hover:text-[var(--text-primary)] shrink-0"
           >
             <X className="w-5 h-5" />
           </button>
@@ -632,7 +719,22 @@ export const CreatorProfileModal: React.FC<CreatorProfileModalProps> = ({
                   </div>
 
                   <div>
-                    <h3 className="font-extrabold text-lg text-[var(--text-primary)]">{displayName}</h3>
+                    <div className="flex items-center justify-center gap-2 flex-wrap">
+                      <h3 className="font-extrabold text-lg text-[var(--text-primary)]">{displayName}</h3>
+                      <SupportButton
+                        creatorId={socialCreator?.id || target.userId || target.username || displayName}
+                        source={target.source}
+                        displayName={displayName}
+                        username={username}
+                        avatar={avatar}
+                        externalSupported={socialFollowing}
+                        onAfterToggle={(next) => {
+                          setSocialFollowing(next);
+                          onSupportChanged?.();
+                        }}
+                        size="sm"
+                      />
+                    </div>
                     <p className="text-xs text-[var(--text-secondary)] font-semibold mt-0.5">
                       {username ? (username.startsWith('@') ? username : `@${username}`) : displayName}
                     </p>
@@ -711,6 +813,19 @@ export const CreatorProfileModal: React.FC<CreatorProfileModalProps> = ({
                           ✓
                         </span>
                       )}
+                      <SupportButton
+                        creatorId={socialCreator?.id || target.userId || target.username || displayName}
+                        source={target.source}
+                        displayName={displayName}
+                        username={username}
+                        avatar={avatar}
+                        externalSupported={socialFollowing}
+                        onAfterToggle={(next) => {
+                          setSocialFollowing(next);
+                          onSupportChanged?.();
+                        }}
+                        size="sm"
+                      />
                     </div>
                     {username && (
                       <p className="text-xs text-[var(--text-secondary)]">
@@ -745,6 +860,34 @@ export const CreatorProfileModal: React.FC<CreatorProfileModalProps> = ({
                         <span className="w-4 h-4 rounded-full bg-[var(--accent-primary)] text-[var(--accent-primary-contrast)] flex items-center justify-center text-[9px] font-bold">
                           ✓
                         </span>
+                      )}
+                      {!isSelf && (
+                        <SupportButton
+                          creatorId={
+                            isYouTube
+                              ? ytChannel?.id || target.channelId || target.userId || displayName
+                              : target.userId || socialCreator?.id || target.username || displayName
+                          }
+                          source={target.source}
+                          displayName={displayName}
+                          username={username}
+                          avatar={avatar}
+                          channelId={isYouTube ? ytChannel?.id || target.channelId : undefined}
+                          externalSupported={
+                            isMotherland
+                              ? isFollowing
+                              : isYouTube
+                                ? ytSubscribed
+                                : socialFollowing
+                          }
+                          onAfterToggle={(next) => {
+                            if (isMotherland) setIsFollowing(next);
+                            else if (isYouTube) setYtSubscribed(next);
+                            else setSocialFollowing(next);
+                            onSupportChanged?.();
+                          }}
+                          size="sm"
+                        />
                       )}
                     </div>
 
@@ -821,7 +964,7 @@ export const CreatorProfileModal: React.FC<CreatorProfileModalProps> = ({
               )}
 
               {(isMotherland ? profile?.bio : isYouTube ? ytChannel?.description : socialCreator?.bio) && (
-                <p className="text-xs text-[var(--text-secondary)] leading-relaxed p-3 rounded-2xl bg-[var(--bg-surface-alt)] border border-[var(--border-subtle)] whitespace-pre-wrap line-clamp-4">
+                <p className="text-xs text-[var(--text-secondary)] leading-relaxed p-3 rounded-2xl ml-floating-tile whitespace-pre-wrap line-clamp-4">
                   {isMotherland ? profile?.bio : isYouTube ? ytChannel?.description : socialCreator?.bio}
                 </p>
               )}
@@ -841,7 +984,7 @@ export const CreatorProfileModal: React.FC<CreatorProfileModalProps> = ({
                       }`}
                     >
                       {isFollowing ? <UserCheck className="w-4 h-4" /> : <UserPlus className="w-4 h-4" />}
-                      <span>{isFollowing ? 'Supporting' : 'Support'}</span>
+                      <span>{isFollowing ? 'Supporting ✓' : 'Support'}</span>
                     </button>
 
                     {onOpenChatWithUser && (
@@ -879,7 +1022,7 @@ export const CreatorProfileModal: React.FC<CreatorProfileModalProps> = ({
                       ) : (
                         <UserPlus className="w-4 h-4" />
                       )}
-                      <span>{ytSubscribed ? 'Supporting' : 'Support'}</span>
+                      <span>{ytSubscribed ? 'Supporting ✓' : 'Support'}</span>
                     </button>
 
                     <a
@@ -917,7 +1060,7 @@ export const CreatorProfileModal: React.FC<CreatorProfileModalProps> = ({
                       }`}
                     >
                       {socialFollowing ? <UserCheck className="w-4 h-4" /> : <UserPlus className="w-4 h-4" />}
-                      <span>{socialFollowing ? 'Supporting' : 'Support'}</span>
+                      <span>{socialFollowing ? 'Supporting ✓' : 'Support'}</span>
                     </button>
 
                     {socialCreator?.profileUrl && (
@@ -925,7 +1068,7 @@ export const CreatorProfileModal: React.FC<CreatorProfileModalProps> = ({
                         href={socialCreator.profileUrl}
                         target="_blank"
                         rel="noopener noreferrer"
-                        className="min-h-[42px] px-3.5 rounded-xl ml-glass text-xs font-bold text-[var(--text-primary)] flex items-center justify-center gap-1.5"
+                        className="min-h-[42px] px-3.5 rounded-xl ml-glass-chip text-xs font-bold text-[var(--text-primary)] flex items-center justify-center gap-1.5"
                       >
                         <ExternalLink className="w-4 h-4" />
                         <span>
@@ -961,19 +1104,19 @@ export const CreatorProfileModal: React.FC<CreatorProfileModalProps> = ({
                     target.source === 'rednote' ||
                     target.source === 'douyin') && (
                     <div className="grid grid-cols-3 gap-2 text-center">
-                      <div className="p-2.5 rounded-xl bg-[var(--bg-surface-alt)] border border-[var(--border-subtle)]">
+                      <div className="p-2.5 rounded-xl ml-floating-tile">
                         <span className="text-sm font-extrabold text-[var(--text-primary)] block tabular-nums">
                           {(socialCreator?.videoCount ?? socialVideos.length).toLocaleString()}
                         </span>
                         <span className="text-[10px] text-[var(--text-secondary)]">Videos</span>
                       </div>
-                      <div className="p-2.5 rounded-xl bg-[var(--bg-surface-alt)] border border-[var(--border-subtle)]">
+                      <div className="p-2.5 rounded-xl ml-floating-tile">
                         <span className="text-sm font-extrabold text-[var(--text-primary)] block tabular-nums">
                           {(socialCreator?.followerCount || 0).toLocaleString()}
                         </span>
                         <span className="text-[10px] text-[var(--text-secondary)]">Followers</span>
                       </div>
-                      <div className="p-2.5 rounded-xl bg-[var(--bg-surface-alt)] border border-[var(--border-subtle)]">
+                      <div className="p-2.5 rounded-xl ml-floating-tile">
                         <span className="text-sm font-extrabold text-[var(--text-primary)] block tabular-nums">
                           {(socialCreator?.heartCount || 0).toLocaleString()}
                         </span>
@@ -1003,7 +1146,7 @@ export const CreatorProfileModal: React.FC<CreatorProfileModalProps> = ({
                         href={socialCreator.profileUrl}
                         target="_blank"
                         rel="noopener noreferrer"
-                        className="w-full min-h-[44px] px-4 py-2.5 rounded-2xl bg-[var(--bg-surface-alt)] hover:border-[var(--accent-primary-border)] border border-[var(--border-subtle)] text-xs font-bold text-[var(--text-primary)] flex items-center justify-center gap-2 transition-colors"
+                        className="w-full min-h-[44px] px-4 py-2.5 rounded-2xl ml-floating-tile hover:border-amber-400/50 text-xs font-bold text-[var(--text-primary)] flex items-center justify-center gap-2 transition-colors"
                       >
                         <ExternalLink className="w-4 h-4 text-[var(--accent-primary)]" />
                         <span>
@@ -1115,7 +1258,7 @@ export const CreatorProfileModal: React.FC<CreatorProfileModalProps> = ({
                           }}
                           className={`group relative ${
                             vid.aspectRatio === '16:9' ? 'aspect-video' : 'aspect-[9/14]'
-                          } rounded-2xl overflow-hidden bg-black border border-[var(--border-subtle)] hover:border-[var(--accent-primary-border)] text-left cursor-pointer`}
+                          } rounded-2xl overflow-hidden bg-black ml-floating-tile hover:border-amber-400/50 text-left cursor-pointer`}
                         >
                           {vid.thumbnailUrl ? (
                             <img
@@ -1130,7 +1273,7 @@ export const CreatorProfileModal: React.FC<CreatorProfileModalProps> = ({
                             </div>
                           )}
                           <div className="absolute inset-0 bg-gradient-to-t from-black/90 via-black/15 to-transparent" />
-                          <span className="absolute top-2 right-2 w-7 h-7 rounded-full bg-black/60 backdrop-blur-sm border border-white/20 flex items-center justify-center text-white group-hover:scale-110 transition-transform">
+                          <span className="absolute top-2 right-2 w-7 h-7 rounded-full ml-glass-icon-dark flex items-center justify-center text-white group-hover:scale-110 transition-transform">
                             <Play className="w-3.5 h-3.5 fill-current ml-0.5" />
                           </span>
                           <span className="absolute top-2 left-2 px-1.5 py-0.5 rounded bg-black/70 text-[10px] text-white font-mono tabular-nums">
@@ -1150,6 +1293,48 @@ export const CreatorProfileModal: React.FC<CreatorProfileModalProps> = ({
                       ))}
                     </div>
                   )}
+
+                  {(socialLoadingMore || socialNextCursor) && (
+                    <div className="pt-2 flex justify-center">
+                      {socialLoadingMore ? (
+                        <div className="inline-flex items-center gap-2 text-xs text-[var(--text-secondary)] py-2">
+                          <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--accent-primary)]" />
+                          <span>Loading full creator video library...</span>
+                        </div>
+                      ) : socialNextCursor ? (
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            if (!socialNextCursor || socialLoadingMore) return;
+                            setSocialLoadingMore(true);
+                            try {
+                              const pageRes = await api.getSocialCreatorProfile({
+                                source: target.source as 'tiktok' | 'instagram' | 'facebook' | 'rednote' | 'bilibili' | 'douyin',
+                                username: socialCreator?.username || target.username,
+                                userId: socialCreator?.id || target.userId,
+                                displayName: socialCreator?.displayName || target.displayName,
+                                avatar: socialCreator?.avatar || target.avatar,
+                                cursor: socialNextCursor,
+                              });
+                              const seen = new Set(socialVideos.map((v) => v.id));
+                              const incoming = (Array.isArray(pageRes.videos) ? pageRes.videos : []).filter(
+                                (v) => v?.id && !seen.has(v.id)
+                              );
+                              if (incoming.length > 0) setSocialVideos((prev) => [...prev, ...incoming]);
+                              setSocialNextCursor(pageRes.hasMore && pageRes.nextCursor ? String(pageRes.nextCursor) : null);
+                            } catch {
+                              // keep loaded videos cleanly
+                            } finally {
+                              setSocialLoadingMore(false);
+                            }
+                          }}
+                          className="w-full min-h-[38px] rounded-xl ml-glass-chip text-xs font-bold text-[var(--text-primary)] hover:border-amber-400/50"
+                        >
+                          Load More Videos
+                        </button>
+                      ) : null}
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -1157,19 +1342,19 @@ export const CreatorProfileModal: React.FC<CreatorProfileModalProps> = ({
               {isMotherland && profile && (
                 <>
                   <div className="grid grid-cols-3 gap-2 text-center">
-                    <div className="p-2.5 rounded-xl bg-[var(--bg-surface-alt)] border border-[var(--border-subtle)]">
+                    <div className="p-2.5 rounded-xl ml-floating-tile">
                       <span className="text-sm font-extrabold text-[var(--text-primary)] block tabular-nums">
                         {(profile.postsCount ?? posts.length).toLocaleString()}
                       </span>
                       <span className="text-[10px] text-[var(--text-secondary)]">Posts</span>
                     </div>
-                    <div className="p-2.5 rounded-xl bg-[var(--bg-surface-alt)] border border-[var(--border-subtle)]">
+                    <div className="p-2.5 rounded-xl ml-floating-tile">
                       <span className="text-sm font-extrabold text-[var(--text-primary)] block tabular-nums">
                         {(profile.videosCount ?? 0).toLocaleString()}
                       </span>
                       <span className="text-[10px] text-[var(--text-secondary)]">Videos</span>
                     </div>
-                    <div className="p-2.5 rounded-xl bg-[var(--bg-surface-alt)] border border-[var(--border-subtle)]">
+                    <div className="p-2.5 rounded-xl ml-floating-tile">
                       <span className="text-sm font-extrabold text-[var(--text-primary)] block tabular-nums">
                         {(profile.smallVideosCount ?? 0).toLocaleString()}
                       </span>
@@ -1253,8 +1438,8 @@ export const CreatorProfileModal: React.FC<CreatorProfileModalProps> = ({
                                   });
                                 }
                               }}
-                              className={`w-full text-left p-3 rounded-2xl bg-[var(--bg-surface-alt)] border border-[var(--border-subtle)] flex gap-3 items-center ${
-                                isPlayable ? 'hover:border-[var(--accent-primary-border)] cursor-pointer' : 'cursor-default'
+                              className={`w-full text-left p-3 rounded-2xl ml-floating-tile flex gap-3 items-center ${
+                                isPlayable ? 'hover:border-amber-400/50 cursor-pointer' : 'cursor-default'
                               }`}
                             >
                               {isPlayable && (
@@ -1293,8 +1478,8 @@ export const CreatorProfileModal: React.FC<CreatorProfileModalProps> = ({
                       onClick={() => setYtActiveTab('videos')}
                       className={`min-h-[36px] px-3.5 py-1.5 rounded-xl text-xs font-bold flex items-center gap-1.5 border transition-colors ${
                         ytActiveTab === 'videos'
-                          ? 'bg-[var(--accent-primary)] text-[var(--accent-primary-contrast)] border-transparent'
-                          : 'bg-[var(--bg-surface-alt)] text-[var(--text-secondary)] border-[var(--border-subtle)]'
+                          ? 'bg-[var(--accent-primary)] text-[var(--accent-primary-contrast)] border-amber-400/50'
+                          : 'ml-glass-chip text-[var(--text-secondary)]'
                       }`}
                     >
                       <Film className="w-3.5 h-3.5" />
@@ -1305,8 +1490,8 @@ export const CreatorProfileModal: React.FC<CreatorProfileModalProps> = ({
                       onClick={() => setYtActiveTab('small')}
                       className={`min-h-[36px] px-3.5 py-1.5 rounded-xl text-xs font-bold flex items-center gap-1.5 border transition-colors ${
                         ytActiveTab === 'small'
-                          ? 'bg-[var(--accent-primary)] text-[var(--accent-primary-contrast)] border-transparent'
-                          : 'bg-[var(--bg-surface-alt)] text-[var(--text-secondary)] border-[var(--border-subtle)]'
+                          ? 'bg-[var(--accent-primary)] text-[var(--accent-primary-contrast)] border-amber-400/50'
+                          : 'ml-glass-chip text-[var(--text-secondary)]'
                       }`}
                     >
                       <Flame className="w-3.5 h-3.5" />
@@ -1315,7 +1500,7 @@ export const CreatorProfileModal: React.FC<CreatorProfileModalProps> = ({
                   </div>
 
                   {activeYouTubeList.length === 0 ? (
-                    <div className="p-6 text-center text-xs text-[var(--text-secondary)] rounded-2xl bg-[var(--bg-surface-alt)] border border-[var(--border-subtle)]">
+                    <div className="p-6 text-center text-xs text-[var(--text-secondary)] rounded-2xl ml-floating-tile">
                       No public {ytActiveTab === 'small' ? 'Small Videos' : 'videos'} returned for this channel.
                     </div>
                   ) : (
@@ -1334,7 +1519,7 @@ export const CreatorProfileModal: React.FC<CreatorProfileModalProps> = ({
                               onPlayVideo(vid);
                             }
                           }}
-                          className="w-full text-left flex gap-3 p-2 rounded-2xl bg-[var(--bg-surface-alt)] hover:border-[var(--accent-primary-border)] border border-[var(--border-subtle)] transition-colors cursor-pointer group"
+                          className="w-full text-left flex gap-3 p-2 rounded-2xl ml-floating-tile hover:border-amber-400/50 transition-colors cursor-pointer group"
                         >
                           <div className="relative w-32 aspect-video rounded-xl overflow-hidden bg-black shrink-0">
                             {vid.thumbnailUrl ? (
@@ -1393,7 +1578,7 @@ export const CreatorProfileModal: React.FC<CreatorProfileModalProps> = ({
                                   setYtLoadingMore(false);
                                 }
                               }}
-                              className="w-full min-h-[38px] rounded-xl ml-glass text-xs font-bold text-[var(--text-primary)] hover:border-[var(--accent-primary-border)]"
+                              className="w-full min-h-[38px] rounded-xl ml-glass-chip text-xs font-bold text-[var(--text-primary)] hover:border-amber-400/50"
                             >
                               Load More Videos
                             </button>

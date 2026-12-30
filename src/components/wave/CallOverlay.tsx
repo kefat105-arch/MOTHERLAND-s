@@ -126,7 +126,7 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
   if (call.phase === 'incoming') {
     return (
       <div className="fixed inset-x-0 top-4 z-[200] flex justify-center px-4 pointer-events-none">
-        <div className="pointer-events-auto w-full max-w-md rounded-2xl bg-[#0D1E31]/95 backdrop-blur-xl border border-[#C9A25B]/40 shadow-2xl p-4 text-white animate-in fade-in slide-in-from-top-4">
+        <div className="pointer-events-auto w-full max-w-md rounded-2xl ml-glass-elevated border border-[#C9A25B]/45 shadow-2xl p-4 text-white animate-in fade-in slide-in-from-top-4">
           <div className="flex items-center justify-between gap-3 mb-3">
             <WaveLogo size={24} showWordmark compact />
             <div className="flex items-center gap-2">
@@ -144,7 +144,7 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
                 }}
                 aria-label={ringMuted ? 'Unmute ringtone' : 'Silence ringtone'}
                 title={ringMuted ? 'Unmute ringtone' : 'Silence ringtone'}
-                className="w-11 h-11 rounded-xl bg-white/10 hover:bg-white/20 flex items-center justify-center transition cursor-pointer shrink-0"
+                className="w-11 h-11 rounded-xl ml-glass-icon-dark flex items-center justify-center transition cursor-pointer shrink-0"
               >
                 {ringMuted || audioBlocked ? (
                   <VolumeX className="w-4 h-4 text-slate-300" />
@@ -245,7 +245,7 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
               onClick={triggerNativePiP}
               title="Picture in Picture"
               aria-label="Picture in Picture"
-              className="w-10 h-10 rounded-xl bg-white/10 hover:bg-white/20 flex items-center justify-center transition cursor-pointer"
+              className="w-10 h-10 rounded-xl ml-glass-icon-dark flex items-center justify-center transition cursor-pointer"
             >
               <PictureInPicture2 className="w-4 h-4" />
             </button>
@@ -255,7 +255,7 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
             onClick={toggleFullscreen}
             title={isFullscreen ? 'Exit fullscreen' : 'Fullscreen'}
             aria-label={isFullscreen ? 'Exit fullscreen' : 'Fullscreen'}
-            className="w-10 h-10 rounded-xl bg-white/10 hover:bg-white/20 flex items-center justify-center transition cursor-pointer"
+            className="w-10 h-10 rounded-xl ml-glass-icon-dark flex items-center justify-center transition cursor-pointer"
           >
             {isFullscreen ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
           </button>
@@ -325,7 +325,7 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
           onClick={onToggleMute}
           aria-label={call.isMuted ? 'Unmute microphone' : 'Mute microphone'}
           className={`w-12 h-12 rounded-2xl flex items-center justify-center transition cursor-pointer ${
-            call.isMuted ? 'bg-white text-slate-900' : 'bg-white/15 hover:bg-white/25 text-white'
+            call.isMuted ? 'bg-white text-slate-900 border border-amber-400/50' : 'ml-glass-icon-dark text-white'
           }`}
         >
           {call.isMuted ? <MicOff className="w-5 h-5" /> : <Mic className="w-5 h-5" />}
@@ -336,7 +336,7 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
           onClick={onToggleCamera}
           aria-label={call.isCameraOff ? 'Turn camera on' : 'Turn camera off'}
           className={`w-12 h-12 rounded-2xl flex items-center justify-center transition cursor-pointer ${
-            call.isCameraOff ? 'bg-white text-slate-900' : 'bg-white/15 hover:bg-white/25 text-white'
+            call.isCameraOff ? 'bg-white text-slate-900 border border-amber-400/50' : 'ml-glass-icon-dark text-white'
           }`}
         >
           {call.isCameraOff ? <VideoOff className="w-5 h-5" /> : <Video className="w-5 h-5" />}
@@ -348,7 +348,7 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
             onClick={onSwitchCamera}
             title="Switch front/back camera"
             aria-label="Switch front or back camera"
-            className="w-12 h-12 rounded-2xl bg-white/15 hover:bg-white/25 text-white flex items-center justify-center transition cursor-pointer"
+            className="w-12 h-12 rounded-2xl ml-glass-icon-dark text-white flex items-center justify-center transition cursor-pointer"
           >
             <RefreshCw className="w-5 h-5" />
           </button>
@@ -358,7 +358,7 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
           <button
             type="button"
             onClick={onSwitchToAudioOnly}
-            className="px-3.5 h-12 rounded-2xl bg-white/15 hover:bg-white/25 text-white text-xs font-semibold transition cursor-pointer"
+            className="px-3.5 h-12 rounded-2xl ml-glass-icon-dark text-white text-xs font-semibold transition cursor-pointer"
           >
             Audio Only
           </button>

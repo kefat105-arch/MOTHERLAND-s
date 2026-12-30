@@ -591,6 +591,137 @@ export const GLOBAL_VIDEO_CATEGORIES: GlobalVideoCategoryDef[] = [
     ],
   },
   {
+    id: 'street_food_worlds',
+    label: 'Global Street Food and Markets',
+    subcategories: ['Night Markets', 'Seafood Street Food', 'Regional Biryani & Noodles', 'Tea & Desserts', 'Traditional Stalls'],
+    youtubeCategoryIds: ['26', '19'],
+    keywords: ['night market', 'street food', 'biryani', 'tea stall', 'chaat', 'noodles', 'seafood', 'kebab', 'ফুচকা', 'বিরিয়ানি', 'স্ট্রিট ফুড'],
+    discoveryQueries: [
+      'Bustling night market street food tour 4K',
+      'Dhaka Chawkbazar street food heritage tour',
+      'Tokyo Osaka street food night walk 4K',
+      'Istanbul grand bazaar street food flavors',
+      'Bangkok night market culinary tour 4K',
+    ],
+  },
+  {
+    id: 'ocean_marine_worlds',
+    label: 'Oceans, Rivers and Marine Life',
+    subcategories: ['Coral Reefs 4K', 'Deep Ocean Science', 'Whales & Dolphins', 'River Deltas', 'Coastal Expeditions'],
+    youtubeCategoryIds: ['15', '28'],
+    keywords: ['coral reef', 'marine', 'whale', 'dolphin', 'bay of bengal', 'deep ocean', 'submarine', 'coastal', 'সমুদ্র', 'নদী'],
+    discoveryQueries: [
+      'Coral reef marine life ocean 4K HDR',
+      'Deep ocean twilight zone sea creatures documentary',
+      'Bay of Bengal Saint Martins island coast 4K',
+      'Whales dolphins underwater cinema 4K',
+    ],
+  },
+  {
+    id: 'extreme_weather_earth',
+    label: 'Earth Wonders, Weather and Volcanoes',
+    subcategories: ['Volcanoes & Geology', 'Monsoon & Storms', 'Aurora & Night Sky', 'Canyons & Waterfalls', 'Earth Timelapse'],
+    youtubeCategoryIds: ['19', '28'],
+    keywords: ['volcano', 'monsoon', 'storm', 'lightning', 'aurora', 'glacier', 'canyon', 'waterfall', 'geology', 'বৃষ্টি', 'বজ্রপাত', 'আগ্নেয়গিরি'],
+    discoveryQueries: [
+      'Active volcano lava geology documentary 4K',
+      'Northern lights aurora borealis timelapse 4K',
+      'Tropical monsoon waterfall cinema 4K',
+      'Geological wonders earth formations documentary',
+    ],
+  },
+  {
+    id: 'lost_civilizations',
+    label: 'Archaeology and Lost Civilizations',
+    subcategories: ['Ancient Temples & Forts', 'Silk Road & Bengal', 'Sunken Cities', 'Pyramids & Ruins', 'Archaeological Finds'],
+    youtubeCategoryIds: ['27', '19'],
+    keywords: ['archaeology', 'ruins', 'ancient city', 'mahasthangarh', 'paharpur', 'temple', 'fort', 'civilization', 'প্রত্নতত্ত্ব', 'প্রাচীন'],
+    discoveryQueries: [
+      'Paharpur Mahasthangarh Bangladesh ancient heritage 4K',
+      'Lost civilizations archaeology discoveries documentary',
+      'Ancient Silk Road ruins cities documentary 4K',
+      'Underwater sunken ancient city exploration',
+    ],
+  },
+  {
+    id: 'ev_future_mobility',
+    label: 'EV Engineering and Future Mobility',
+    subcategories: ['Electric Cars & Bikes', 'Solar & Battery Tech', 'Autonomous Tech', 'High Speed Transport', 'Clean Energy'],
+    youtubeCategoryIds: ['2', '28'],
+    keywords: ['electric car', 'battery', 'solar', 'autonomous', 'hyperloop', 'maglev', 'clean energy', 'ev', 'ইলেকট্রিক', 'সৌর'],
+    discoveryQueries: [
+      'Solid state battery electric vehicle engineering',
+      'High speed maglev train engineering documentary',
+      'Solar microgrid clean energy village revolution',
+      'Autonomous electric urban mobility showcase',
+    ],
+  },
+  {
+    id: 'artisan_crafts_heritage',
+    label: 'Artisan Crafts and Handloom',
+    subcategories: ['Jamdani & Muslin', 'Wood & Brass Craft', 'Blacksmith & Forging', 'Leather & Bamboo', 'Handwoven Rugs'],
+    youtubeCategoryIds: ['26', '22'],
+    keywords: ['artisan', 'craft', 'handloom', 'weaving', 'pottery', 'blacksmith', 'forging', 'bamboo craft', 'muslin', 'তাঁত', 'কারুশিল্প'],
+    discoveryQueries: [
+      'Master artisan weaving Dhaka Muslin Jamdani craft',
+      'Japanese swordsmith traditional forging craft',
+      'Handcrafted bamboo wood furniture artisan',
+      'Traditional brass bell metal pottery workshop',
+    ],
+  },
+  {
+    id: 'rural_village_homestead',
+    label: 'Village Life and Rural Homestead',
+    subcategories: ['Bengal Green Villages', 'Countryside Cooking', 'River & Boats', 'Traditional Homes', 'Slow Living'],
+    youtubeCategoryIds: ['22', '19'],
+    keywords: ['village', 'rural', 'countryside', 'paddy', 'pond', 'mud house', 'boat', 'গ্রামীণ', 'গ্রাম', 'পল্লী'],
+    discoveryQueries: [
+      'Peaceful Bangladesh green village morning life 4K',
+      'Traditional countryside wood fire village cooking',
+      'Rural river boat market monsoon life',
+      'Slow living mountain village homestead tour',
+    ],
+  },
+  {
+    id: 'aerial_drone_cinema',
+    label: 'Aerial Cinema and 4K Landscapes',
+    subcategories: ['FPV Mountain Flights', 'Island Lagoons', 'City Skylines 4K', 'Cloudscapes', 'Scenic Earth'],
+    youtubeCategoryIds: ['19', '24'],
+    keywords: ['aerial', 'drone', '4k', 'hdr', 'scenic', 'skyline', 'fpv', 'cinematic landscape', 'ড্রোন'],
+    discoveryQueries: [
+      'Cinematic FPV drone mountains lakes 4K 60fps',
+      'Bangladesh aerial drone scenic rivers tea hills 4K',
+      'World city skylines twilight aerial 4K',
+      'Swiss Alps Norway fjords drone cinema 4K',
+    ],
+  },
+  {
+    id: 'night_cities_streetlife',
+    label: 'Megacities, Neon Streets and Urban Walks',
+    subcategories: ['Rainy Night Walks', 'Tokyo & Seoul Streets', 'Dhaka & Kolkata Walks', 'Subway & Transit', 'Architecture'],
+    youtubeCategoryIds: ['19', '22'],
+    keywords: ['megacity', 'neon', 'night walk', 'urban', 'street walk', 'metro', 'rainy night', 'city tour'],
+    discoveryQueries: [
+      'Tokyo Shinjuku rainy night street walk 4K',
+      'Dhaka evening city walk Hatirjheel Metro 4K',
+      'Seoul Hongdae vibrant night walk 4K',
+      'Old Kolkata heritage tram morning walk 4K',
+    ],
+  },
+  {
+    id: 'world_instruments_folk',
+    label: 'World Instruments, Qawwali and Classical',
+    subcategories: ['Dotara & Flute', 'Qawwali & Sufi', 'Sitar & Tabla', 'Orchestra & Violin', 'Folk Ballads'],
+    youtubeCategoryIds: ['10'],
+    keywords: ['dotara', 'bansuri', 'flute', 'qawwali', 'sitar', 'tabla', 'violin', 'orchestra', 'classical', 'বাঁশি', 'দোতারা', 'কাওয়ালি'],
+    discoveryQueries: [
+      'Bangla bamboo flute bansuri soulful instrumental',
+      'Soulful Sufi Qawwali live traditional concert',
+      'Sitar and tabla classical duet live concert',
+      'World orchestra cinematic film music live 4K',
+    ],
+  },
+  {
     id: 'other',
     label: 'Other',
     subcategories: ['Trending Clips', 'ASMR & Satisfying', 'Curiosities', 'Community Highlights'],
@@ -614,35 +745,104 @@ export const YOUTUBE_CHART_CATEGORY_IDS: string[] = [
   '17', // Sports
   '20', // Gaming
   '28', // Science & Tech
-  '27', // Education
   '25', // News & Politics
-  '19', // Travel & Events
   '23', // Comedy
   '1',  // Film & Animation
-  '15', // Pets & Animals
   '26', // Howto & Style
   '2',  // Autos & Vehicles
   '24', // Entertainment
   '22', // People & Blogs
 ];
 
+export type ContentLanguageCode =
+  | 'bn'
+  | 'hi'
+  | 'ur'
+  | 'ne'
+  | 'si'
+  | 'ja'
+  | 'ko'
+  | 'zh'
+  | 'ar'
+  | 'fr'
+  | 'de'
+  | 'es'
+  | 'pt'
+  | 'it'
+  | 'nl'
+  | 'sv'
+  | 'tr'
+  | 'th'
+  | 'vi'
+  | 'id'
+  | 'ms'
+  | 'tl'
+  | 'en'
+  | 'global';
+
 export interface ContentClassification {
   categoryId: string;
   categoryLabel: string;
   subcategory: string;
-  language: 'bn' | 'hi' | 'en' | 'global';
+  language: ContentLanguageCode;
 }
 
-export function detectContentLanguage(text: string): 'bn' | 'hi' | 'en' | 'global' {
+export function detectContentLanguage(text: string): ContentLanguageCode {
   const s = String(text || '');
+  // Japanese (Hiragana/Katakana) & Korean (Hangul) first before Hanzi check
+  if (/[\u3040-\u30ff]/.test(s)) return 'ja';
+  if (/[\uac00-\ud7af\u1100-\u11ff]/.test(s)) return 'ko';
+  // Pure CJK without Japanese Hiragana/Katakana or Korean Hangul -> Chinese ('zh')
+  if (/[\u4e00-\u9fff\u3400-\u4dbf]/.test(s)) return 'zh';
+
   if (/[\u0980-\u09FF]/.test(s)) return 'bn';
+  if (/[\u0D80-\u0DFF]/.test(s)) return 'si';
+  if (/[\u0E00-\u0E7F]/.test(s)) return 'th';
+
+  if (/\b(nepal|nepali|nepalese|kathmandu|pokhara|everest|himalayas|lumbini|chitwan)\b/i.test(s)) {
+    return 'ne';
+  }
+  if (/[\u0900-\u0963\u0966-\u097F]/.test(s)) {
+    return /\b(नेपाल|नेपाली|काठमाडौँ|काठमाण्डौ|पोखरा)\b/.test(s) ? 'ne' : 'hi';
+  }
+  if (/[ٹڈڑںےھگپچژ]/.test(s)) return 'ur';
+  if (/[\u0600-\u06FF\u0750-\u077F]/.test(s)) {
+    if (/\b(urdu|pakistan|pakistani|lahore|karachi|islamabad|qawwali|pasoori|babar|imran|پاکستان|اردو)\b/i.test(s)) {
+      return 'ur';
+    }
+    return 'ar';
+  }
+
   if (/\b(bangladesh|bangla|bengali|dhaka|kolkata|west bengal|sylhet|chattogram|rajshahi|sundarbans|sajek|natok|tollywood)\b/i.test(s)) {
     return 'bn';
   }
-  if (/[\u0900-\u0963\u0966-\u097F]/.test(s) || /[ٹڈڑںےھ]/.test(s)) return 'hi';
-  if (/\b(hindi|bollywood|india|indian|mumbai|delhi|nepal|kathmandu|nepali|pakistan|pakistani|lahore|karachi|islamabad|urdu|punjabi|pasoori|ary|hum tv|geo tv|babar azam|shaheen|arijit|shreya|bhajan|qawwali|coke studio)\b/i.test(s)) {
+  if (/\b(hindi|bollywood|india|indian|mumbai|delhi|chennai|bengaluru|hyderabad|punjab|bharat|arijit|shreya|bhajan|kapil sharma)\b/i.test(s)) {
     return 'hi';
   }
+  if (/\b(urdu|pakistan|pakistani|lahore|karachi|islamabad|pasoori|ary digital|hum tv|geo tv|har pal geo|babar azam|shaheen|qawwali|coke studio pakistan|lollywood)\b/i.test(s)) {
+    return 'ur';
+  }
+  if (/\b(japan|japanese|tokyo|osaka|kyoto|nippon|shinkansen)\b/i.test(s)) return 'ja';
+  if (/\b(korea|korean|seoul|busan|kpop|k-pop|kdrama)\b/i.test(s)) return 'ko';
+  if (/\b(china|chinese|mandarin|beijing|shanghai|guangzhou|chengdu|shenzhen|taiwan|taipei|douyin)\b/i.test(s)) return 'zh';
+  if (/\b(sri lanka|sinhala|colombo|kandy)\b/i.test(s)) return 'si';
+  if (/\b(thailand|thai|bangkok|phuket|chiang mai)\b/i.test(s)) return 'th';
+  if (/\b(vietnam|vietnamese|hanoi|saigon|ho chi minh|phở|tiếng việt)\b/i.test(s) || /[ăâđêôơưàáảãạằắẳẵặầấẩẫậèéẻẽẹềếểễệìíỉĩịòóỏõọồốổỗộờớởỡợùúủũụừứửữựỳýỷỹỵ]/i.test(s)) {
+    return 'vi';
+  }
+  if (/\b(indonesia|indonesian|jakarta|bali|surabaya|bahasa indonesia|masak|makanan)\b/i.test(s)) return 'id';
+  if (/\b(malaysia|malaysian|kuala lumpur|penang|melayu|bahasa melayu)\b/i.test(s)) return 'ms';
+  if (/\b(philippines|filipino|tagalog|manila|cebu|pinoy)\b/i.test(s)) return 'tl';
+  if (/\b(turkey|turkish|istanbul|ankara|türkiye|türkçe)\b/i.test(s) || /[ğüşöçıİĞÜŞÖÇ]/.test(s)) return 'tr';
+  if (/\b(france|french|paris|français|recette|musique|voyage)\b/i.test(s)) return 'fr';
+  if (/\b(germany|german|berlin|munich|deutsch|deutschland|rezept|musik)\b/i.test(s) || /[äöüßÄÖÜ]/.test(s)) return 'de';
+  if (/\b(spain|spanish|madrid|barcelona|mexico|mexican|español|españa|música|cocina)\b/i.test(s) || /[ñ¿¡]/i.test(s)) return 'es';
+  if (/\b(brazil|brazilian|portugal|portuguese|rio|lisbon|português|brasil|receita|música)\b/i.test(s) || /[ãõçÃÕÇ]/.test(s)) return 'pt';
+  if (/\b(italy|italian|rome|milan|italia|italiano|ricetta|cucina)\b/i.test(s)) return 'it';
+  if (/\b(netherlands|dutch|amsterdam|nederlands)\b/i.test(s)) return 'nl';
+  if (/\b(sweden|swedish|stockholm|svenska|sverige)\b/i.test(s)) return 'sv';
+  if (/\b(saudi|arabia|arabic|riyadh|jeddah|dubai|uae|egypt|cairo|qatar|kuwait|oman|bahrain|masr)\b/i.test(s)) return 'ar';
+
   if (/[a-zA-Z]{3,}/.test(s)) return 'en';
   return 'global';
 }
@@ -662,7 +862,7 @@ export function classifyVideoContent(input: {
       categoryId: def.id,
       categoryLabel: def.label,
       subcategory: def.subcategories[0] || def.label,
-      language: detectContentLanguage(`${input.title || ''} ${input.description || ''}`),
+      language: detectContentLanguage(`${input.title || ''} ${input.description || ''} ${input.channelTitle || ''}`),
     };
   }
 

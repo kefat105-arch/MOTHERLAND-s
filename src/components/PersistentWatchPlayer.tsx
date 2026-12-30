@@ -1,5 +1,5 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { Play, Pause, Volume2, VolumeX, Maximize, ChevronDown, X, WifiOff } from 'lucide-react';
+import { Play, Pause, Volume2, VolumeX, Maximize, ChevronDown, X } from 'lucide-react';
 import type { LongVideo } from '../types';
 import { api } from '../api';
 import {
@@ -10,12 +10,12 @@ import {
   recordVideoSwitchMetric,
 } from '../utils/youtubePlayerBridge';
 import { warmVideoThumbnail } from '../utils/videoShareLinks';
-import { warmVideoStreamFast } from '../utils/instantVideoPreloader';
+import { warmVideoStreamFast, yieldPrewarmForActivePlayback } from '../utils/instantVideoPreloader';
+import { unwrapDirectMediaUrl } from '../services/standaloneSocialFeedService';
 import { recordWatchedSuppression } from '../services/watchSuppression';
 import { VideoBrandOverlay } from './common/VideoBrandOverlay';
 import {
   resolveOfflineMediaUrl,
-  useOfflineConnectivity,
   useOfflineMediaSrc,
 } from '../services/offlineVideoEngine';
 import {
@@ -25,12 +25,19 @@ import {
 } from '../services/videoVoiceDubbingService';
 import { VideoDubbingSubtitleBar } from './video/VideoVoiceMenuSection';
 import { markBrokenVideo } from '../services/brokenVideoGuard';
+import { TranslatableText } from './common/ExpandableTranslatableText';
+import {
+  clearVideoStallRecovery,
+  handleVideoStallOrWait,
+  isVideoRecoveringStall,
+} from '../utils/videoStallRecovery';
 
 interface PersistentWatchPlayerProps {
   video: LongVideo | null;
   upNextVideo?: LongVideo | null;
   isMinimized: boolean;
   isFullWatchVisible: boolean; // true only when activeNav === 'video' && !isMinimized
+  isCommentsOpen?: boolean;
   isPausedByOverlay: boolean; // pauses when ShortsPlayerModal is open
   anchorElement: HTMLDivElement | null;
   onMinimize: () => void;
@@ -51,6 +58,7 @@ export const PersistentWatchPlayer: React.FC<PersistentWatchPlayerProps> = ({
   upNextVideo = null,
   isMinimized,
   isFullWatchVisible,
+  isCommentsOpen = false,
   isPausedByOverlay,
   anchorElement,
   onMinimize,
@@ -65,22 +73,37 @@ export const PersistentWatchPlayer: React.FC<PersistentWatchPlayerProps> = ({
   onPlaybackErrorRef.current = onPlaybackError;
 
   const [isPlaying, setIsPlaying] = useState(true);
+  const [isUserPaused, setIsUserPaused] = useState(false);
   const [isBuffering, setIsBuffering] = useState(true);
   const [frameReady, setFrameReady] = useState(false);
   const [isMuted, setIsMuted] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
-  const { isOnline } = useOfflineConnectivity();
   const resolvedCandidateUrl = useOfflineMediaSrc(
     video?.videoUrl ? video.videoUrl : undefined,
     Boolean(video?.videoUrl)
   );
   const hasCachedBlob = resolvedCandidateUrl.startsWith('blob:');
-  const hasOfflineNativeVideo = Boolean(video?.videoUrl && (!isOnline || hasCachedBlob || video?.source !== 'youtube'));
+  const hasOfflineNativeVideo = Boolean(video?.videoUrl && (hasCachedBlob || video?.source !== 'youtube'));
   const isYouTube = !hasOfflineNativeVideo && Boolean(video?.source === 'youtube' && video?.youtubeId);
   const resolvedNativeUrl = !isYouTube ? resolvedCandidateUrl : '';
-  const resolvedPosterUrl = useOfflineMediaSrc(video?.thumbnailUrl, !isOnline || hasCachedBlob);
+  const resolvedPosterUrl = useOfflineMediaSrc(video?.thumbnailUrl, hasCachedBlob);
   const [fallbackBlobUrl, setFallbackBlobUrl] = useState<string>('');
+  const lockedNativeSrcRef = useRef<{ id: string; url: string } | null>(null);
+  const effectiveNativeSrc = (() => {
+    if (!video || isYouTube) return '';
+    if (fallbackBlobUrl) {
+      lockedNativeSrcRef.current = { id: video.id, url: fallbackBlobUrl };
+      return fallbackBlobUrl;
+    }
+    if (lockedNativeSrcRef.current && lockedNativeSrcRef.current.id === video.id) {
+      return lockedNativeSrcRef.current.url;
+    }
+    const rawCandidate = resolvedNativeUrl || video.videoUrl || '';
+    const candidate = unwrapDirectMediaUrl(rawCandidate) || rawCandidate;
+    if (candidate) lockedNativeSrcRef.current = { id: video.id, url: candidate };
+    return candidate;
+  })();
   const [viewportWidth, setViewportWidth] = useState(
     typeof window !== 'undefined' ? window.innerWidth : 390
   );
@@ -102,9 +125,14 @@ export const PersistentWatchPlayer: React.FC<PersistentWatchPlayerProps> = ({
   const lastReportedSecRef = useRef(0);
   const currentTimeRef = useRef(0);
   const durationRef = useRef(0);
+  const lastTimeUiAtRef = useRef(0);
   const silenceOriginalRef = useRef(false);
   const hardMuteOriginalRef = useRef(false);
   const duckVolumeRef = useRef(100);
+  const userPausedRef = useRef(false);
+  const lastYtAutoResumeAtRef = useRef(0);
+  const isPausedByOverlayRef = useRef(isPausedByOverlay);
+  isPausedByOverlayRef.current = isPausedByOverlay;
   const isMutedRef = useRef(isMuted);
   isMutedRef.current = isMuted;
   currentTimeRef.current = currentTime;
@@ -114,6 +142,8 @@ export const PersistentWatchPlayer: React.FC<PersistentWatchPlayerProps> = ({
   useEffect(() => {
     switchStartMsRef.current = performance.now();
     metricLoggedForIdRef.current = '';
+    userPausedRef.current = false;
+    setIsUserPaused(false);
     setIsPlaying(true);
     setCurrentTime(0);
     setDuration(0);
@@ -168,23 +198,20 @@ export const PersistentWatchPlayer: React.FC<PersistentWatchPlayerProps> = ({
       setYtBaseEmbedUrl('');
     }
 
-    // Immediate frame reveal fallback (90ms) so thumbnail poster never delays active video display
+    // Safety fallback if player frame event lags; real reveal triggers via playerState=1 / onLoadedData / onPlaying
     const revealTimer = window.setTimeout(() => {
       setFrameReady(true);
       setIsBuffering(false);
-    }, 90);
+    }, 2400);
 
     return () => window.clearTimeout(revealTimer);
   }, [video?.id, video?.youtubeId, isYouTube]);
 
-  // Reset fallback Blob URL on video switch and reveal immediately if YouTube offline preview
+  // Reset fallback Blob URL on video switch
   useEffect(() => {
     setFallbackBlobUrl('');
-    if (isYouTube && !isOnline) {
-      setFrameReady(true);
-      setIsBuffering(false);
-    }
-  }, [video?.id, isYouTube, isOnline]);
+    lockedNativeSrcRef.current = null;
+  }, [video?.id, isYouTube]);
 
   // Preload upNextVideo thumbnail + native stream + speech captions & TTS for zero-delay transition
   useEffect(() => {
@@ -340,7 +367,13 @@ export const PersistentWatchPlayer: React.FC<PersistentWatchPlayerProps> = ({
         return;
       }
 
-      if (typeof parsed.currentTime === 'number') setCurrentTime(parsed.currentTime);
+      if (typeof parsed.currentTime === 'number') {
+        const now = performance.now();
+        if (now - lastTimeUiAtRef.current >= 250 || Math.abs(parsed.currentTime - currentTimeRef.current) >= 0.75) {
+          lastTimeUiAtRef.current = now;
+          setCurrentTime(parsed.currentTime);
+        }
+      }
       if (typeof parsed.duration === 'number' && parsed.duration > 0) setDuration(parsed.duration);
       if (typeof parsed.playerState === 'number') {
         if (parsed.playerState === 1) {
@@ -365,9 +398,17 @@ export const PersistentWatchPlayer: React.FC<PersistentWatchPlayerProps> = ({
             ytReadyHandshakeDoneRef.current = true;
           }
         } else if (parsed.playerState === 2) {
-          setIsPlaying(false);
-          setIsBuffering(false);
-          setFrameReady(true);
+          if (userPausedRef.current || isPausedByOverlayRef.current) {
+            setIsPlaying(false);
+            setIsBuffering(false);
+            setFrameReady(true);
+          } else {
+            const now = Date.now();
+            if (now - lastYtAutoResumeAtRef.current > 800) {
+              lastYtAutoResumeAtRef.current = now;
+              sendYTCommand(ytIframeRef.current, 'playVideo');
+            }
+          }
         } else if (parsed.playerState === 3) {
           setIsBuffering(true);
         } else if (parsed.playerState === 5) {
@@ -392,7 +433,7 @@ export const PersistentWatchPlayer: React.FC<PersistentWatchPlayerProps> = ({
     title: video?.title,
     description: video?.description,
     creatorName: video?.channel.title,
-    isPlaying: Boolean(video && isPlaying && !isPausedByOverlay && (!isYouTube || isOnline)),
+    isPlaying: Boolean(video && isPlaying && !isPausedByOverlay),
     isMuted,
     currentTime,
     nativeVideoEl: !isYouTube ? nativeVideoRef.current : null,
@@ -424,6 +465,8 @@ export const PersistentWatchPlayer: React.FC<PersistentWatchPlayerProps> = ({
 
   const togglePlayPause = () => {
     const next = !isPlaying;
+    userPausedRef.current = !next;
+    setIsUserPaused(!next);
     setIsPlaying(next);
     if (!next) setIsBuffering(false);
     if (isYouTube) {
@@ -453,11 +496,24 @@ export const PersistentWatchPlayer: React.FC<PersistentWatchPlayerProps> = ({
     }
   };
 
-  const showFloatingMiniBar = isMinimized || !isFullWatchVisible;
+  const dockTopForComments = Boolean(isCommentsOpen && isFullWatchVisible);
+  const showFloatingMiniBar = !dockTopForComments && (isMinimized || !isFullWatchVisible);
   const progressPct = duration > 0 ? Math.min(100, (currentTime / duration) * 100) : 0;
 
   // Compute CSS layout of the single persistent media wrapper so <video>/<iframe> NEVER remounts
-  const mediaBoxStyle: React.CSSProperties = showFloatingMiniBar
+  const mediaBoxStyle: React.CSSProperties = dockTopForComments
+    ? {
+        position: 'fixed',
+        top: '0px',
+        left: '50%',
+        transform: 'translateX(-50%)',
+        width: 'min(100vw, 42rem)',
+        height: '38dvh',
+        zIndex: 58,
+        borderRadius: '0px',
+        overflow: 'hidden',
+      }
+    : showFloatingMiniBar
     ? {
         position: 'fixed',
         left: viewportWidth >= 640 ? 'auto' : '0.75rem',
@@ -489,16 +545,16 @@ export const PersistentWatchPlayer: React.FC<PersistentWatchPlayerProps> = ({
         zIndex: 35,
       };
 
-  const showBrandOverlay = !showFloatingMiniBar && !isPlaying && frameReady;
+  const showBrandOverlay = !showFloatingMiniBar && isUserPaused && !isPlaying && !isBuffering && frameReady;
 
   return (
     <>
-      {/* Hidden preloader for upcoming native Up-Next video stream (online only) */}
-      {isOnline && upNextVideo && upNextVideo.source !== 'youtube' && upNextVideo.videoUrl && (
+      {/* Lightweight metadata preconnect for upcoming native Up-Next video (never downloads full stream while active video plays) */}
+      {upNextVideo && upNextVideo.source !== 'youtube' && upNextVideo.videoUrl && (
         <video
           key={`upnext_preload_${upNextVideo.id}`}
-          src={upNextVideo.videoUrl}
-          preload="auto"
+          src={unwrapDirectMediaUrl(upNextVideo.videoUrl) || upNextVideo.videoUrl}
+          preload="metadata"
           muted
           playsInline
           className="hidden"
@@ -528,7 +584,7 @@ export const PersistentWatchPlayer: React.FC<PersistentWatchPlayerProps> = ({
               className="flex-1 min-w-0 text-left py-1.5 focus:outline-none"
             >
               <p className="text-xs font-bold text-[var(--text-primary)] truncate leading-snug">
-                {video.title}
+                <TranslatableText text={video.title} showToggle={false} />
               </p>
               <p className="text-[11px] text-[var(--text-secondary)] truncate">
                 {video.channel.title}
@@ -571,6 +627,7 @@ export const PersistentWatchPlayer: React.FC<PersistentWatchPlayerProps> = ({
             src={resolvedPosterUrl || video.thumbnailUrl}
             alt=""
             aria-hidden="true"
+            referrerPolicy="no-referrer"
             className={`absolute inset-0 w-full h-full object-cover pointer-events-none transition-opacity duration-200 z-[6] ${
               frameReady ? 'opacity-0' : 'opacity-95'
             }`}
@@ -578,26 +635,7 @@ export const PersistentWatchPlayer: React.FC<PersistentWatchPlayerProps> = ({
         )}
 
         {/* Persistent Reused YouTube IFrame OR Persistent Reused Native Video Node */}
-        {isYouTube && !isOnline ? (
-          <div className="relative z-[8] w-full h-full flex flex-col items-center justify-center bg-black/85 text-center p-4">
-            {(resolvedPosterUrl || video.thumbnailUrl) && (
-              <img
-                src={resolvedPosterUrl || video.thumbnailUrl}
-                alt={video.title}
-                className="absolute inset-0 w-full h-full object-cover opacity-30"
-              />
-            )}
-            <div className="relative z-10 max-w-xs space-y-1.5">
-              <div className="w-10 h-10 mx-auto rounded-full bg-amber-500/20 border border-amber-400/40 text-amber-300 flex items-center justify-center">
-                <WifiOff className="w-5 h-5" />
-              </div>
-              <p className="text-xs font-bold text-white line-clamp-2">{video.title}</p>
-              <p className="text-[11px] text-slate-300">
-                অফলাইন মোড চালু — ইন্টারনেট ফিরলে YouTube ভিডিও প্লে হবে (MOTHERLAND ভিডিও সরাসরি অফলাইনে চলবে)
-              </p>
-            </div>
-          </div>
-        ) : isYouTube && ytBaseEmbedUrl ? (
+        {isYouTube && ytBaseEmbedUrl ? (
           <iframe
             ref={ytIframeRef}
             key="yt-watch-persistent-iframe"
@@ -629,7 +667,7 @@ export const PersistentWatchPlayer: React.FC<PersistentWatchPlayerProps> = ({
           <video
             ref={nativeVideoRef}
             key="native-watch-persistent-video"
-            src={fallbackBlobUrl || resolvedNativeUrl || video.videoUrl}
+            src={effectiveNativeSrc}
             poster={resolvedPosterUrl || video.thumbnailUrl || undefined}
             preload="auto"
             autoPlay
@@ -649,7 +687,7 @@ export const PersistentWatchPlayer: React.FC<PersistentWatchPlayerProps> = ({
               if (video.videoUrl && !fallbackBlobUrl) {
                 void resolveOfflineMediaUrl(video.videoUrl, true)
                   .then((u) => {
-                    const activeSrc = fallbackBlobUrl || resolvedNativeUrl || video.videoUrl;
+                    const activeSrc = effectiveNativeSrc || video.videoUrl;
                     if (u && u !== activeSrc) {
                       setFallbackBlobUrl(u);
                     } else {
@@ -665,15 +703,41 @@ export const PersistentWatchPlayer: React.FC<PersistentWatchPlayerProps> = ({
               if (showFloatingMiniBar) onExpand();
               else togglePlayPause();
             }}
-            onLoadedData={() => {
+            onLoadedData={(e) => {
               setFrameReady(true);
               setIsBuffering(false);
+              if (e.currentTarget.videoWidth === 0 && e.currentTarget.videoHeight === 0) {
+                markBrokenVideo({
+                  id: video.id,
+                  youtubeId: video.youtubeId,
+                  videoUrl: video.videoUrl,
+                  source: video.source,
+                  reason: 'watch_audio_only_video',
+                });
+                onPlaybackErrorRef.current?.(video, 'watch_audio_only_video');
+              }
             }}
             onCanPlay={() => {
               setFrameReady(true);
               setIsBuffering(false);
             }}
-            onPlaying={() => {
+            onWaiting={(e) => {
+              if (isPlaying && !isPausedByOverlay) {
+                yieldPrewarmForActivePlayback(2500);
+                setIsBuffering(true);
+                handleVideoStallOrWait(e.currentTarget, {
+                  isExpectedPlaying: () => !isPausedByOverlay,
+                });
+              }
+            }}
+            onStalled={(e) => {
+              yieldPrewarmForActivePlayback(2500);
+              handleVideoStallOrWait(e.currentTarget, {
+                isExpectedPlaying: () => !isPausedByOverlay,
+              });
+            }}
+            onPlaying={(e) => {
+              clearVideoStallRecovery(e.currentTarget);
               setIsPlaying(true);
               setIsBuffering(false);
               setFrameReady(true);
@@ -687,27 +751,36 @@ export const PersistentWatchPlayer: React.FC<PersistentWatchPlayerProps> = ({
                 });
               }
             }}
-            onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
-            onLoadedMetadata={(e) => {
-              if (e.currentTarget.videoWidth === 0 && e.currentTarget.videoHeight === 0) {
-                markBrokenVideo({
-                  id: video.id,
-                  youtubeId: video.youtubeId,
-                  videoUrl: video.videoUrl,
-                  source: video.source,
-                  reason: 'watch_audio_only_video',
-                });
-                onPlaybackErrorRef.current?.(video, 'watch_audio_only_video');
-                return;
+            onTimeUpdate={(e) => {
+              clearVideoStallRecovery(e.currentTarget);
+              const t = e.currentTarget.currentTime;
+              const now = performance.now();
+              if (now - lastTimeUiAtRef.current >= 250 || Math.abs(t - currentTimeRef.current) >= 0.75) {
+                lastTimeUiAtRef.current = now;
+                setCurrentTime(t);
               }
+            }}
+            onLoadedMetadata={(e) => {
               setDuration(e.currentTarget.duration);
             }}
-            onPlay={() => setIsPlaying(true)}
-            onPause={() => {
+            onPlay={(e) => {
+              clearVideoStallRecovery(e.currentTarget);
+              setIsPlaying(true);
+            }}
+            onPause={(e) => {
+              if (isVideoRecoveringStall(e.currentTarget)) return;
+              clearVideoStallRecovery(e.currentTarget);
+              if (!userPausedRef.current && !isPausedByOverlayRef.current && !e.currentTarget.ended) {
+                handleVideoStallOrWait(e.currentTarget, {
+                  isExpectedPlaying: () => !userPausedRef.current && !isPausedByOverlayRef.current,
+                });
+                return;
+              }
               setIsPlaying(false);
               setIsBuffering(false);
             }}
-            onEnded={() => {
+            onEnded={(e) => {
+              clearVideoStallRecovery(e.currentTarget);
               setIsPlaying(false);
               setIsBuffering(false);
             }}
@@ -737,16 +810,18 @@ export const PersistentWatchPlayer: React.FC<PersistentWatchPlayerProps> = ({
         {!showFloatingMiniBar && (
           <>
             {/* Quick Minimize Corner Button (Top Left) */}
-            <button
-              type="button"
-              onClick={onMinimize}
-              className="absolute top-2.5 left-2.5 z-30 min-h-[34px] px-2.5 py-1 rounded-xl bg-black/55 backdrop-blur-md border border-white/15 text-white text-[11px] font-semibold flex items-center gap-1 hover:bg-black/75 transition-colors"
-              title="Minimize to Mini-Player"
-              aria-label="Minimize video"
-            >
-              <ChevronDown className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">Mini</span>
-            </button>
+            {!dockTopForComments && (
+              <button
+                type="button"
+                onClick={onMinimize}
+                className="absolute top-2.5 left-2.5 z-30 min-h-[34px] px-2.5 py-1 rounded-xl bg-black/55 backdrop-blur-md border border-white/15 text-white text-[11px] font-semibold flex items-center gap-1 hover:bg-black/75 transition-colors"
+                title="Minimize to Mini-Player"
+                aria-label="Minimize video"
+              >
+                <ChevronDown className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">Mini</span>
+              </button>
+            )}
 
             <VideoDubbingSubtitleBar
               text={activeSubtitle}

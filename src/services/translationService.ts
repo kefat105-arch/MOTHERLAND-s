@@ -1,8 +1,28 @@
 import { useEffect, useState } from 'react';
 import type { TranslationPreferences } from '../types';
+import { getCountryTranslationLang, getStoredUserCountry } from './countryCatalog';
 
 export const TRANSLATION_PREFS_STORAGE_KEY = 'motherland_translation_prefs_v1';
 export const TRANSLATION_PREFS_EVENT = 'motherland:translation-prefs';
+export const MENU_LANG_EXPLICIT_KEY = 'motherland_menu_lang_explicit_v1';
+
+export function hasExplicitMenuLanguagePreference(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    return localStorage.getItem(MENU_LANG_EXPLICIT_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+export function markExplicitMenuLanguagePreference(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    localStorage.setItem(MENU_LANG_EXPLICIT_KEY, '1');
+  } catch {
+    // ignore storage errors
+  }
+}
 
 export const DEFAULT_TRANSLATION_PREFS: TranslationPreferences = {
   enabled: true,
@@ -17,12 +37,30 @@ export interface SupportedLanguageOption {
 
 export const SUPPORTED_TRANSLATION_LANGUAGES: SupportedLanguageOption[] = [
   { code: 'bn', label: 'বাংলা (Bengali)', shortLabel: 'বাংলা' },
-  { code: 'en', label: 'English', shortLabel: 'English' },
   { code: 'hi', label: 'हिन्दी (Hindi)', shortLabel: 'हिन्दी' },
-  { code: 'ar', label: 'العربية (Arabic)', shortLabel: 'العربية' },
   { code: 'ur', label: 'اردو (Urdu)', shortLabel: 'اردو' },
-  { code: 'es', label: 'Español (Spanish)', shortLabel: 'Español' },
+  { code: 'en', label: 'English', shortLabel: 'English' },
+  { code: 'ar', label: 'العربية (Arabic)', shortLabel: 'العربية' },
+  { code: 'ne', label: 'नेपाली (Nepali)', shortLabel: 'नेपाली' },
+  { code: 'si', label: 'සිංහල (Sinhala)', shortLabel: 'සිංහල' },
+  { code: 'ms', label: 'Bahasa Melayu', shortLabel: 'Melayu' },
+  { code: 'id', label: 'Bahasa Indonesia', shortLabel: 'Indonesia' },
+  { code: 'tl', label: 'Filipino (Tagalog)', shortLabel: 'Filipino' },
+  { code: 'th', label: 'ไทย (Thai)', shortLabel: 'ไทย' },
+  { code: 'vi', label: 'Tiếng Việt (Vietnamese)', shortLabel: 'Tiếng Việt' },
+  { code: 'ja', label: '日本語 (Japanese)', shortLabel: '日本語' },
+  { code: 'ko', label: '한국어 (Korean)', shortLabel: '한국어' },
+  { code: 'de', label: 'Deutsch (German)', shortLabel: 'Deutsch' },
   { code: 'fr', label: 'Français (French)', shortLabel: 'Français' },
+  { code: 'it', label: 'Italiano (Italian)', shortLabel: 'Italiano' },
+  { code: 'es', label: 'Español (Spanish)', shortLabel: 'Español' },
+  { code: 'pt', label: 'Português (Portuguese)', shortLabel: 'Português' },
+  { code: 'nl', label: 'Nederlands (Dutch)', shortLabel: 'Nederlands' },
+  { code: 'sv', label: 'Svenska (Swedish)', shortLabel: 'Svenska' },
+  { code: 'tr', label: 'Türkçe (Turkish)', shortLabel: 'Türkçe' },
+  { code: 'zh-cn', label: '中文 (Chinese)', shortLabel: '中文' },
+  { code: 'dv', label: 'ދިވެހި (Dhivehi)', shortLabel: 'ދިވެހި' },
+  { code: 'dz', label: 'རྫོང་ཁ (Dzongkha)', shortLabel: 'རྫོང་ཁ' },
 ];
 
 export function getLanguageShortLabel(code: string): string {
@@ -34,20 +72,22 @@ export function getLanguageShortLabel(code: string): string {
 }
 
 export function getTranslationPrefs(): TranslationPreferences {
-  if (typeof window === 'undefined') return { ...DEFAULT_TRANSLATION_PREFS };
+  const fallbackLang =
+    typeof window !== 'undefined' ? getCountryTranslationLang(getStoredUserCountry()) : 'bn';
+  if (typeof window === 'undefined') return { enabled: true, targetLang: fallbackLang };
   try {
     const raw = localStorage.getItem(TRANSLATION_PREFS_STORAGE_KEY);
-    if (!raw) return { ...DEFAULT_TRANSLATION_PREFS };
+    if (!raw) return { enabled: true, targetLang: fallbackLang };
     const parsed = JSON.parse(raw);
     return {
       enabled: parsed?.enabled !== false,
       targetLang:
         typeof parsed?.targetLang === 'string' && parsed.targetLang.trim()
           ? parsed.targetLang.trim().toLowerCase()
-          : 'bn',
+          : fallbackLang,
     };
   } catch {
-    return { ...DEFAULT_TRANSLATION_PREFS };
+    return { enabled: true, targetLang: fallbackLang };
   }
 }
 
@@ -69,6 +109,17 @@ export function setTranslationPrefs(next: Partial<TranslationPreferences>): Tran
     window.dispatchEvent(new CustomEvent(TRANSLATION_PREFS_EVENT, { detail: merged }));
   }
   return merged;
+}
+
+export function syncTranslationLangWithCountry(
+  countryCode?: string | null,
+  forceEnable?: boolean
+): TranslationPreferences {
+  const targetLang = getCountryTranslationLang(countryCode);
+  return setTranslationPrefs({
+    ...(typeof forceEnable === 'boolean' ? { enabled: forceEnable } : { enabled: true }),
+    targetLang,
+  });
 }
 
 export function useTranslationPrefs(): TranslationPreferences {
@@ -121,16 +172,35 @@ export function isAlreadyTargetScript(text: string, targetLang: string): boolean
   if (!hasLetters) return true;
 
   const bnCount = (stripped.match(/[\u0980-\u09FF]/g) || []).length;
-  const hiCount = (stripped.match(/[\u0900-\u097F]/g) || []).length;
+  const devCount = (stripped.match(/[\u0900-\u097F]/g) || []).length;
   const arCount = (stripped.match(/[\u0600-\u06FF]/g) || []).length;
+  const urduSpecific = /[ٹڈڑںےھگپچژ]/.test(stripped);
+  const jaKanaCount = (stripped.match(/[\u3040-\u30FF]/g) || []).length;
+  const koCount = (stripped.match(/[\uAC00-\uD7AF]/g) || []).length;
+  const thCount = (stripped.match(/[\u0E00-\u0E7F]/g) || []).length;
+  const siCount = (stripped.match(/[\u0D80-\u0DFF]/g) || []).length;
+  const dvCount = (stripped.match(/[\u0780-\u07BF]/g) || []).length;
+  const dzCount = (stripped.match(/[\u0F00-\u0FFF]/g) || []).length;
+  const zhCount = (stripped.match(/[\u4E00-\u9FFF]/g) || []).length;
   const latinCount = (stripped.match(/[A-Za-zÀ-ÿ]/g) || []).length;
 
   if (tl === 'bn' && bnCount >= 2 && bnCount >= latinCount) return true;
-  if (tl === 'hi' && hiCount >= 2 && hiCount >= latinCount) return true;
-  if ((tl === 'ar' || tl === 'ur') && arCount >= 2 && arCount >= latinCount) return true;
-  if (tl === 'en' && latinCount > 0 && bnCount === 0 && hiCount === 0 && arCount === 0) {
-    // Only skip if clearly plain ASCII/Latin with no non-Latin script; note Spanish/French might still translate to English,
-    // so only skip short ASCII noise or let server detect Spanish/French -> English cleanly.
+  if (tl === 'hi' && devCount >= 2 && devCount >= latinCount) return true;
+  if (tl === 'ur' && arCount >= 2 && arCount >= latinCount) return true;
+  if (tl === 'ar' && arCount >= 2 && !urduSpecific && arCount >= latinCount) return true;
+  if (tl === 'ja' && jaKanaCount >= 2) return true;
+  if (tl === 'ko' && koCount >= 2) return true;
+  if ((tl === 'zh-cn' || tl === 'zh-tw' || tl === 'zh') && zhCount >= 2 && jaKanaCount === 0 && koCount === 0) return true;
+  if (tl === 'th' && thCount >= 2) return true;
+  if (tl === 'si' && siCount >= 2) return true;
+  if (tl === 'dv' && dvCount >= 2) return true;
+  if (tl === 'dz' && dzCount >= 2) return true;
+  if (tl === 'en' && latinCount > 0 && bnCount === 0 && devCount === 0 && arCount === 0) {
+    const nonAsciiLetters = (stripped.match(/[^\x00-\x7F]/g) || []).filter((ch) => /\p{L}/u.test(ch)).length;
+    const foreignLatinHint =
+      /[¿¡ñáéíóúüçğşıİö]/i.test(stripped) ||
+      /\b(?:hola|gracias|por favor|bonjour|merci|avec|obrigado|você|merhaba|teşekkür|adalah|untuk|dengan|apa|yang|selamat|makan|jalan|wisata|berita)\b/i.test(stripped);
+    if (nonAsciiLetters === 0 && !foreignLatinHint) return true;
     return false;
   }
   return false;
@@ -182,21 +252,40 @@ function restoreFireTokens(translated: string, tokens: string[]): string {
   return result;
 }
 
+let translateEndpointBackoffUntil = 0;
+const TRANSLATE_ENDPOINT_BACKOFF_MS = 60_000;
+
 export async function translateSingleDirect(maskedText: string, targetLang: string): Promise<string | null> {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return null;
+  if (Date.now() < translateEndpointBackoffUntil) return null;
   try {
-    const url = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=${encodeURIComponent(
-      targetLang
-    )}&dt=t&q=${encodeURIComponent(maskedText.slice(0, 1500))}`;
-    const res = await fetch(url);
-    if (!res.ok) return null;
+    const res = await fetch('/api/translate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      signal: typeof AbortSignal !== 'undefined' && 'timeout' in AbortSignal ? AbortSignal.timeout(5000) : undefined,
+      body: JSON.stringify({
+        text: maskedText.slice(0, 1500),
+        targetLang,
+      }),
+    });
+    if (!res.ok) {
+      if (res.status === 404 || res.status >= 500) {
+        translateEndpointBackoffUntil = Date.now() + TRANSLATE_ENDPOINT_BACKOFF_MS;
+      }
+      return null;
+    }
     const data = await res.json();
-    if (!Array.isArray(data?.[0])) return null;
-    const combined = data[0]
-      .map((seg: any) => (Array.isArray(seg) ? String(seg[0] || '') : ''))
-      .join('');
-    return combined.trim() || null;
+    const out = typeof data?.translatedText === 'string' ? data.translatedText.trim() : '';
+    return out || null;
   } catch {
+    translateEndpointBackoffUntil = Date.now() + TRANSLATE_ENDPOINT_BACKOFF_MS;
     return null;
+  }
+}
+
+async function resolveQueueUnchanged(chunk: PendingTranslationItem[]): Promise<void> {
+  for (const item of chunk) {
+    item.resolve({ translatedText: item.text, unchanged: true });
   }
 }
 
@@ -206,13 +295,20 @@ async function flushLangQueue(targetLang: string): Promise<void> {
   pendingQueuesByLang.delete(targetLang);
   if (queue.length === 0) return;
 
-  // Process in chunks of 20 matching server batch cap (25)
+  const isOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
+
+  // Process in chunks of 20
   for (let i = 0; i < queue.length; i += 20) {
     const chunk = queue.slice(i, i + 20);
+    if (isOffline || Date.now() < translateEndpointBackoffUntil) {
+      await resolveQueueUnchanged(chunk);
+      continue;
+    }
     try {
       const res = await fetch('/api/translate/batch', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: typeof AbortSignal !== 'undefined' && 'timeout' in AbortSignal ? AbortSignal.timeout(6000) : undefined,
         body: JSON.stringify({
           targetLang,
           items: chunk.map((item, idx) => ({
@@ -253,30 +349,8 @@ async function flushLangQueue(targetLang: string): Promise<void> {
         item.resolve(outcome);
       });
     } catch {
-      // Backend translation unavailable: fall back to direct client-side translation in small parallel batches
-      for (let j = 0; j < chunk.length; j += 5) {
-        const sub = chunk.slice(j, j + 5);
-        await Promise.all(
-          sub.map(async (item) => {
-            const direct = await translateSingleDirect(item.maskedText, targetLang);
-            if (!direct) {
-              item.resolve({ translatedText: item.text, unchanged: true });
-              return;
-            }
-            const restored = restoreFireTokens(direct, item.tokens);
-            const isSame = restored.trim() === item.text.trim();
-            const outcome: TranslationOutcome = {
-              translatedText: isSame ? item.text : restored,
-              unchanged: isSame,
-            };
-            if (CLIENT_TRANSLATION_CACHE.size >= MAX_CLIENT_CACHE) {
-              CLIENT_TRANSLATION_CACHE.clear();
-            }
-            CLIENT_TRANSLATION_CACHE.set(item.cacheKey, outcome);
-            item.resolve(outcome);
-          })
-        );
-      }
+      translateEndpointBackoffUntil = Date.now() + TRANSLATE_ENDPOINT_BACKOFF_MS;
+      await resolveQueueUnchanged(chunk);
     }
   }
 }

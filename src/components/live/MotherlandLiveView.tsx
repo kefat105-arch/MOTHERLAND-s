@@ -4,7 +4,8 @@ import {
   ArrowLeft,
   Bookmark,
   Check,
-  LayoutGrid,
+  ChevronDown,
+  Globe,
   Loader2,
   Maximize2,
   MessageCircle,
@@ -22,39 +23,42 @@ import {
   X,
 } from 'lucide-react';
 import { api } from '../../api';
+import { getStoredUserCountry, subscribeUserCountryChange } from '../../services/countryCatalog';
 import { isMotherlandServerAvailable } from '../../services/offlineVideoEngine';
+import {
+  type ServerlessLiveCountryMeta,
+  normalizeLiveCountryCode,
+} from '../../services/serverlessLiveTvService';
 import type { UserProfile } from '../../types';
+import { yieldPrewarmForActivePlayback } from '../../utils/instantVideoPreloader';
+import {
+  clearVideoStallRecovery,
+  handleVideoStallOrWait,
+  isVideoRecoveringStall,
+} from '../../utils/videoStallRecovery';
 import { buildYouTubeEmbedUrl } from '../../utils/youtubePlayerBridge';
-import { MotherlandLiveIcon } from './MotherlandLiveIcon';
-
-export type LiveRegion = 'all' | 'BD' | 'BANGLA' | 'CARTOON' | 'PK' | 'IN';
-export type LiveCategory =
-  | 'all'
-  | 'news'
-  | 'general'
-  | 'entertainment'
-  | 'sports'
-  | 'music'
-  | 'cartoon'
-  | 'religious'
-  | 'saved';
+import { useBackHandler, useHorizontalSwipeDismiss } from '../../hooks/useBackNavigation';
 
 export interface LiveTvStreamSource {
   url: string;
   referrer?: string;
   userAgent?: string;
+  quality?: string;
 }
 
 export interface LiveTvChannelItem {
   id: string;
   name: string;
-  country: 'BD' | 'IN' | 'PK' | 'INTL';
+  country: string;
+  countryName?: string;
+  countryFlag?: string;
   categories: string[];
   logo: string;
   streamType?: 'hls' | 'youtube_live';
   streams: LiveTvStreamSource[];
   youtubeLiveQuery?: string;
   isBangla?: boolean;
+  isWestBengal?: boolean;
   isCartoon?: boolean;
 }
 
@@ -74,36 +78,32 @@ interface MotherlandLiveViewProps {
   onOpenAuth: () => void;
 }
 
-const REGION_TABS: { id: LiveRegion; label: string }[] = [
-  { id: 'all', label: 'All Channels' },
-  { id: 'BD', label: 'Bangladesh' },
-  { id: 'BANGLA', label: 'Bangla TV' },
-  { id: 'CARTOON', label: 'Cartoon & Kids' },
-  { id: 'PK', label: 'Pakistan' },
-  { id: 'IN', label: 'India' },
-];
-
-const CATEGORY_TABS: { id: LiveCategory; label: string }[] = [
-  { id: 'all', label: 'All' },
-  { id: 'news', label: 'News' },
-  { id: 'general', label: 'General TV' },
-  { id: 'entertainment', label: 'Entertainment' },
-  { id: 'cartoon', label: 'Cartoon & Kids' },
-  { id: 'sports', label: 'Sports' },
-  { id: 'music', label: 'Music' },
-  { id: 'religious', label: 'Religious' },
-  { id: 'saved', label: 'Saved' },
-];
-
 const COUNTRY_NAMES: Record<string, string> = {
   BD: 'Bangladesh',
-  PK: 'Pakistan',
   IN: 'India',
+  PK: 'Pakistan',
+  NP: 'Nepal',
+  US: 'United States',
+  GB: 'United Kingdom',
+  SA: 'Saudi Arabia',
+  AE: 'UAE',
+  TR: 'Turkey',
+  JP: 'Japan',
+  KR: 'South Korea',
+  DE: 'Germany',
+  FR: 'France',
+  ID: 'Indonesia',
+  MY: 'Malaysia',
+  CA: 'Canada',
+  AU: 'Australia',
+  BR: 'Brazil',
+  RU: 'Russia',
+  IT: 'Italy',
+  ES: 'Spain',
   INTL: 'Global',
 };
 
 const GUEST_FAVS_KEY = 'motherland_live_tv_favs_v1';
-const GUEST_RECENT_KEY = 'motherland_live_tv_recent_v1';
 
 function buildHlsProxySrc(stream: LiveTvStreamSource): string {
   const qs = new URLSearchParams({ url: stream.url });
@@ -178,33 +178,23 @@ export const MotherlandLiveView: React.FC<MotherlandLiveViewProps> = ({
   onOpenAuth,
 }) => {
   const [channels, setChannels] = useState<LiveTvChannelItem[]>([]);
-  const [counts, setCounts] = useState<{
-    all: number;
-    BD: number;
-    BANGLA: number;
-    CARTOON: number;
-    PK: number;
-    IN: number;
-  }>({
-    all: 0,
-    BD: 0,
-    BANGLA: 0,
-    CARTOON: 0,
-    PK: 0,
-    IN: 0,
-  });
+  const [countries, setCountries] = useState<ServerlessLiveCountryMeta[]>([]);
 
-  const [region, setRegion] = useState<LiveRegion>('all');
-  const [category, setCategory] = useState<LiveCategory>('all');
-  const [searchQuery, setSearchQuery] = useState('');
+  const [selectedCountry, setSelectedCountry] = useState<string>(() =>
+    normalizeLiveCountryCode(currentUser?.country || getStoredUserCountry() || 'BD')
+  );
+  const [bdSubRegion, setBdSubRegion] = useState<'BD' | 'WB'>('BD');
+  const [countryPickerOpen, setCountryPickerOpen] = useState(false);
+  const [countryPickerSearch, setCountryPickerSearch] = useState('');
+  const [browseLimit, setBrowseLimit] = useState(60);
+  const [switcherLimit, setSwitcherLimit] = useState(60);
 
-  // Default null => YouTube-homepage-style grid of all channels with logos.
+  // Default null => Clean grid of the selected country's live TV channels.
   // When user clicks any channel => jumps to top 16:9 Live TV player!
   const [activeChannel, setActiveChannel] = useState<LiveTvChannelItem | null>(null);
   const [streamIndex, setStreamIndex] = useState(0);
 
   const [favoriteIds, setFavoriteIds] = useState<string[]>([]);
-  const [recentIds, setRecentIds] = useState<string[]>([]);
 
   const [isLoadingCatalog, setIsLoadingCatalog] = useState(true);
   const [catalogError, setCatalogError] = useState<string | null>(null);
@@ -218,7 +208,7 @@ export const MotherlandLiveView: React.FC<MotherlandLiveViewProps> = ({
   const [qualityLevels, setQualityLevels] = useState<{ index: number; label: string }[]>([]);
   const [selectedQuality, setSelectedQuality] = useState<number>(-1);
 
-  // YouTube-Live 24/7 broadcast resolution state (for BD YouTube Live TV stations)
+  // YouTube-Live 24/7 broadcast resolution state (for fallback/live news stations)
   const [ytLiveVideoId, setYtLiveVideoId] = useState<string | null>(null);
   const [ytLiveLoading, setYtLiveLoading] = useState(false);
   const [ytLiveError, setYtLiveError] = useState<string | null>(null);
@@ -237,11 +227,58 @@ export const MotherlandLiveView: React.FC<MotherlandLiveViewProps> = ({
   const playerContainerRef = useRef<HTMLDivElement | null>(null);
   const hlsRef = useRef<Hls | null>(null);
   const activeChannelIdRef = useRef<string | null>(null);
+  const userPausedRef = useRef<boolean>(false);
+  const browseLoadMoreRef = useRef<HTMLDivElement | null>(null);
+  const switcherLoadMoreRef = useRef<HTMLDivElement | null>(null);
   const [preferDirectStream, setPreferDirectStream] = useState(false);
+
+  const liveCommentsSwipe = useHorizontalSwipeDismiss(
+    () => setShowComments(false),
+    showComments
+  );
+  useBackHandler('live-comments-panel', showComments, () => setShowComments(false), 60);
+  useBackHandler('live-active-channel', Boolean(activeChannel), () => setActiveChannel(null), 20);
 
   useEffect(() => {
     activeChannelIdRef.current = activeChannel?.id || null;
   }, [activeChannel?.id]);
+
+  const handleSelectCountry = useCallback((code: string) => {
+    const normalized = normalizeLiveCountryCode(code);
+    setSelectedCountry(normalized);
+    setBdSubRegion('BD');
+    setBrowseLimit(60);
+    setSwitcherLimit(60);
+    setCountryPickerOpen(false);
+    setCountryPickerSearch('');
+  }, []);
+
+  const handleSelectBdSubRegion = useCallback((next: 'BD' | 'WB') => {
+    setBdSubRegion(next);
+    setBrowseLimit(60);
+    setSwitcherLimit(60);
+  }, []);
+
+  // Automatically stay synced with the app's selected country
+  useEffect(() => {
+    if (currentUser?.country) {
+      const normalized = normalizeLiveCountryCode(currentUser.country);
+      setSelectedCountry(normalized);
+      if (normalized !== 'BD') {
+        setBdSubRegion('BD');
+      }
+    }
+  }, [currentUser?.country]);
+
+  useEffect(() => {
+    return subscribeUserCountryChange((nextCountry) => {
+      const normalized = normalizeLiveCountryCode(nextCountry);
+      setSelectedCountry(normalized);
+      setBdSubRegion('BD');
+      setBrowseLimit(60);
+      setSwitcherLimit(60);
+    });
+  }, []);
 
   const loadChannels = useCallback(async (forceRefresh = false) => {
     setIsLoadingCatalog(true);
@@ -252,22 +289,29 @@ export const MotherlandLiveView: React.FC<MotherlandLiveViewProps> = ({
       );
       const list = Array.isArray(res.channels) ? (res.channels as LiveTvChannelItem[]) : [];
       setChannels(list);
-      if (res.counts) {
-        setCounts(res.counts);
+
+      if (Array.isArray(res.countries) && res.countries.length > 0) {
+        setCountries(res.countries);
       } else {
-        setCounts({
-          all: list.length,
-          BD: list.filter((c) => c.country === 'BD').length,
-          BANGLA: list.filter((c) => c.isBangla || c.country === 'BD').length,
-          CARTOON: list.filter(
-            (c) =>
-              c.isCartoon ||
-              c.categories.includes('kids') ||
-              c.categories.includes('animation')
-          ).length,
-          PK: list.filter((c) => c.country === 'PK').length,
-          IN: list.filter((c) => c.country === 'IN').length,
-        });
+        const countMap = new Map<string, { name: string; flag: string; count: number }>();
+        for (const ch of list) {
+          const code = normalizeLiveCountryCode(ch.country);
+          const prev = countMap.get(code);
+          if (prev) {
+            prev.count += 1;
+          } else {
+            countMap.set(code, {
+              name: ch.countryName || COUNTRY_NAMES[code] || code,
+              flag: ch.countryFlag || '🌍',
+              count: 1,
+            });
+          }
+        }
+        setCountries(
+          Array.from(countMap.entries())
+            .map(([code, meta]) => ({ code, name: meta.name, flag: meta.flag, count: meta.count }))
+            .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name))
+        );
       }
       // Keep activeChannel synced if user refreshes while watching, otherwise stay in Browse homepage grid
       setActiveChannel((prev) => {
@@ -293,16 +337,13 @@ export const MotherlandLiveView: React.FC<MotherlandLiveViewProps> = ({
         .then((prefs) => {
           if (!cancelled) {
             setFavoriteIds(prefs.favorites || []);
-            setRecentIds(prefs.recent || []);
           }
         })
         .catch(() => {});
     } else {
       try {
         const rawFav = localStorage.getItem(GUEST_FAVS_KEY);
-        const rawRec = localStorage.getItem(GUEST_RECENT_KEY);
         if (rawFav) setFavoriteIds(JSON.parse(rawFav));
-        if (rawRec) setRecentIds(JSON.parse(rawRec));
       } catch {
         // ignore storage errors
       }
@@ -406,7 +447,7 @@ export const MotherlandLiveView: React.FC<MotherlandLiveViewProps> = ({
 
     const canTryDirect = currentStream.url.startsWith('https://');
     const serverUp = isMotherlandServerAvailable();
-    const usingDirect = preferDirectStream || !serverUp;
+    const usingDirect = preferDirectStream || canTryDirect || !serverUp;
     const sourceUrl = usingDirect ? currentStream.url : buildHlsProxySrc(currentStream);
 
     if (hlsRef.current) {
@@ -437,16 +478,25 @@ export const MotherlandLiveView: React.FC<MotherlandLiveViewProps> = ({
       }
     };
 
+    userPausedRef.current = false;
+    let retryTimer: number | null = null;
+
     if (Hls.isSupported()) {
+      let liveRecoveryTries = 0;
       const hls = new Hls({
         enableWorker: true,
-        lowLatencyMode: true,
+        lowLatencyMode: false,
+        liveSyncDurationCount: 3,
+        liveMaxLatencyDurationCount: 10,
         backBufferLength: 30,
-        manifestLoadingTimeOut: 9000,
-        manifestLoadingMaxRetry: 1,
-        levelLoadingTimeOut: 9000,
-        levelLoadingMaxRetry: 1,
-        fragLoadingTimeOut: 12000,
+        maxBufferLength: 35,
+        maxMaxBufferLength: 90,
+        manifestLoadingTimeOut: 15000,
+        manifestLoadingMaxRetry: 8,
+        levelLoadingTimeOut: 15000,
+        levelLoadingMaxRetry: 8,
+        fragLoadingTimeOut: 20000,
+        fragLoadingMaxRetry: 10,
       });
       hlsRef.current = hls;
 
@@ -463,16 +513,35 @@ export const MotherlandLiveView: React.FC<MotherlandLiveViewProps> = ({
         setIsBuffering(false);
         video.muted = isMuted;
         video.volume = volume;
-        video.play().catch(() => {
-          video.muted = true;
-          setIsMuted(true);
-          video.play().catch(() => {});
+        video.play().catch((err) => {
+          if (err?.name === 'NotAllowedError') {
+            video.muted = true;
+            setIsMuted(true);
+            video.play().catch(() => {});
+          }
         });
       });
 
       hls.on(Hls.Events.ERROR, (_event, data) => {
         if (cancelled) return;
         if (data.fatal) {
+          if (liveRecoveryTries < 8) {
+            liveRecoveryTries += 1;
+            const delayMs = Math.min(2500, 300 * liveRecoveryTries);
+            if (retryTimer !== null) window.clearTimeout(retryTimer);
+            retryTimer = window.setTimeout(() => {
+              retryTimer = null;
+              if (cancelled) return;
+              if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
+                hls.startLoad();
+              } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
+                hls.recoverMediaError();
+              } else {
+                hls.startLoad();
+              }
+            }, delayMs);
+            return;
+          }
           hls.destroy();
           hlsRef.current = null;
           handleStreamFailure();
@@ -501,6 +570,11 @@ export const MotherlandLiveView: React.FC<MotherlandLiveViewProps> = ({
 
     return () => {
       cancelled = true;
+      if (retryTimer !== null) {
+        window.clearTimeout(retryTimer);
+        retryTimer = null;
+      }
+      clearVideoStallRecovery(video);
       if (hlsRef.current) {
         hlsRef.current.destroy();
         hlsRef.current = null;
@@ -519,6 +593,7 @@ export const MotherlandLiveView: React.FC<MotherlandLiveViewProps> = ({
     (ch: LiveTvChannelItem) => {
       const wasBrowsing = !activeChannelIdRef.current;
       activeChannelIdRef.current = ch.id;
+      userPausedRef.current = false;
       setActiveChannel(ch);
       setStreamIndex(0);
       setPreferDirectStream(false);
@@ -527,22 +602,7 @@ export const MotherlandLiveView: React.FC<MotherlandLiveViewProps> = ({
       setIsPlaying(false);
 
       if (currentUser) {
-        api
-          .recordMotherlandLiveRecent(ch.id)
-          .then((res) => {
-            if (Array.isArray(res.recent)) setRecentIds(res.recent);
-          })
-          .catch(() => {});
-      } else {
-        setRecentIds((prev) => {
-          const next = [ch.id, ...prev.filter((id) => id !== ch.id)].slice(0, 20);
-          try {
-            localStorage.setItem(GUEST_RECENT_KEY, JSON.stringify(next));
-          } catch {
-            // ignore
-          }
-          return next;
-        });
+        api.recordMotherlandLiveRecent(ch.id).catch(() => {});
       }
 
       if (wasBrowsing && typeof window !== 'undefined') {
@@ -637,8 +697,10 @@ export const MotherlandLiveView: React.FC<MotherlandLiveViewProps> = ({
     const video = videoRef.current;
     if (!video) return;
     if (video.paused) {
+      userPausedRef.current = false;
       video.play().catch(() => {});
     } else {
+      userPausedRef.current = true;
       video.pause();
     }
   };
@@ -680,153 +742,248 @@ export const MotherlandLiveView: React.FC<MotherlandLiveViewProps> = ({
     }
   };
 
+  const countryMetaMap = useMemo(() => {
+    const map = new Map<string, ServerlessLiveCountryMeta>();
+    for (const c of countries) {
+      map.set(normalizeLiveCountryCode(c.code), c);
+    }
+    return map;
+  }, [countries]);
+
+  const getCountryDisplay = useCallback(
+    (code: string, fallbackName?: string, fallbackFlag?: string) => {
+      const norm = normalizeLiveCountryCode(code);
+      const found = countryMetaMap.get(norm);
+      return {
+        code: norm,
+        name: found?.name || fallbackName || COUNTRY_NAMES[norm] || norm,
+        flag: found?.flag || fallbackFlag || '🌍',
+        count: found?.count || 0,
+      };
+    },
+    [countryMetaMap]
+  );
+
+  const filteredCountriesForModal = useMemo(() => {
+    const q = countryPickerSearch.trim().toLowerCase();
+    const base = [...countries].sort((a, b) => {
+      const aPinned = a.code === selectedCountry ? 0 : 1;
+      const bPinned = b.code === selectedCountry ? 0 : 1;
+      if (aPinned !== bPinned) return aPinned - bPinned;
+      return b.count - a.count || a.name.localeCompare(b.name);
+    });
+    if (!q) return base;
+    return base.filter(
+      (c) =>
+        c.name.toLowerCase().includes(q) ||
+        c.code.toLowerCase().includes(q)
+    );
+  }, [countries, countryPickerSearch, selectedCountry]);
+
+  const isBangladeshSelected = normalizeLiveCountryCode(selectedCountry || 'BD') === 'BD';
+
+  const isWestBengalMatch = useCallback((ch: LiveTvChannelItem): boolean => {
+    if (normalizeLiveCountryCode(ch.country) !== 'IN') return false;
+    if (ch.isWestBengal) return true;
+    const text = `${ch.name} ${ch.id}`;
+    if (/\b(tripura|odisha|odia|assam|gujarat|marathi|uttarakhand|kalak|taas)\b/i.test(text)) {
+      return false;
+    }
+    return /\b(bangla|bengali|kolkata|calcutta|star\s*jalsha|jalsha|sony\s*aath|aakaash\s*aath|akaash\s*aath|abp\s*ananda|24\s*ghanta|rupashi|rupasi|tara\s*tv|sangeet\s*bangla|dhoom\s*music|rongeen|r\s*plus|ctvn|zillar\s*barta|jomjomat|sristi\s*tv)\b/i.test(
+      text
+    );
+  }, []);
+
+  const bdSubCounts = useMemo(() => {
+    if (!isBangladeshSelected) return { bd: 0, wb: 0 };
+    let bd = 0;
+    let wb = 0;
+    for (const ch of channels) {
+      if (normalizeLiveCountryCode(ch.country) === 'BD') bd += 1;
+      else if (isWestBengalMatch(ch)) wb += 1;
+    }
+    return { bd, wb };
+  }, [channels, isBangladeshSelected, isWestBengalMatch]);
+
+  // Show ONLY the selected country's live channels cleanly without mixing other countries
+  // When Bangladesh is selected, allow switching between বাংলাদেশ (BD) and পশ্চিমবাংলা (India West Bengal)
   const filteredChannels = useMemo(() => {
-    let list = channels;
-
-    if (region === 'BANGLA') {
-      list = list.filter((ch) => ch.isBangla || ch.country === 'BD');
-    } else if (region === 'CARTOON') {
-      list = list.filter(
-        (ch) =>
-          ch.isCartoon ||
-          ch.categories.includes('kids') ||
-          ch.categories.includes('animation')
-      );
-    } else if (region !== 'all') {
-      list = list.filter((ch) => ch.country === region);
+    const sel = normalizeLiveCountryCode(selectedCountry || 'BD');
+    if (sel === 'BD' && bdSubRegion === 'WB') {
+      return channels
+        .filter(isWestBengalMatch)
+        .sort((a, b) => a.name.localeCompare(b.name));
     }
+    return channels
+      .filter((ch) => normalizeLiveCountryCode(ch.country) === sel)
+      .sort((a, b) => a.name.localeCompare(b.name));
+  }, [channels, selectedCountry, bdSubRegion, isWestBengalMatch]);
 
-    if (category === 'saved') {
-      const favSet = new Set(favoriteIds);
-      list = list.filter((ch) => favSet.has(ch.id));
-    } else if (category === 'cartoon') {
-      list = list.filter(
-        (ch) =>
-          ch.isCartoon ||
-          ch.categories.includes('kids') ||
-          ch.categories.includes('animation')
-      );
-    } else if (category !== 'all') {
-      list = list.filter((ch) => ch.categories.some((c) => c.toLowerCase() === category));
-    }
-
-    const q = searchQuery.trim().toLowerCase();
-    if (q) {
-      list = list.filter(
-        (ch) =>
-          ch.name.toLowerCase().includes(q) ||
-          ch.country.toLowerCase().includes(q) ||
-          (COUNTRY_NAMES[ch.country] || '').toLowerCase().includes(q) ||
-          ch.categories.some((c) => c.toLowerCase().includes(q))
-      );
-    }
-
-    return list;
-  }, [channels, region, category, searchQuery, favoriteIds]);
+  // Progressive infinite-scroll pagination for Browse Mode & Watch Mode switcher
+  useEffect(() => {
+    const target = activeChannel ? switcherLoadMoreRef.current : browseLoadMoreRef.current;
+    if (!target || typeof IntersectionObserver === 'undefined') return;
+    const obs = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) {
+          if (activeChannel) {
+            setSwitcherLimit((n) => n + 60);
+          } else {
+            setBrowseLimit((n) => n + 60);
+          }
+        }
+      },
+      { rootMargin: '1600px 0px' }
+    );
+    obs.observe(target);
+    return () => obs.disconnect();
+  }, [activeChannel, filteredChannels.length, browseLimit, switcherLimit]);
 
   const isCurrentFav = activeChannel ? favoriteIds.includes(activeChannel.id) : false;
+  const activeCountryMeta = getCountryDisplay(selectedCountry);
+  const activeLocationLabel =
+    isBangladeshSelected && bdSubRegion === 'WB' ? 'পশ্চিমবাংলাদেশ' : activeCountryMeta.name;
+  const activeLocationFlag =
+    isBangladeshSelected && bdSubRegion === 'WB' ? '🇧🇩' : activeCountryMeta.flag;
 
-  const getRegionCount = (id: LiveRegion): number => {
-    if (id === 'all') return counts.all;
-    if (id === 'BD') return counts.BD;
-    if (id === 'BANGLA') return counts.BANGLA;
-    if (id === 'CARTOON') return counts.CARTOON;
-    if (id === 'PK') return counts.PK;
-    return counts.IN;
+  const renderBdSubRegionToggle = (compact = false) => {
+    if (!isBangladeshSelected) return null;
+    return (
+      <div
+        data-testid="live-bd-subregion-toggle"
+        className={`inline-grid grid-cols-2 gap-2 ${compact ? 'w-full' : 'w-full sm:w-auto'}`}
+      >
+        <button
+          type="button"
+          onClick={() => handleSelectBdSubRegion('BD')}
+          data-testid="live-bd-option-bangladesh"
+          className={`${compact ? 'min-h-[36px] px-3 py-1.5 text-xs' : 'min-h-[40px] px-4 py-2 text-xs sm:text-sm'} rounded-xl border font-bold flex items-center justify-center gap-1.5 transition-all ${
+            bdSubRegion === 'BD'
+              ? 'bg-emerald-600/25 border-emerald-400 text-white shadow-sm'
+              : 'ml-glass-icon-dark border-white/15 text-slate-300 hover:text-white hover:border-amber-400/45'
+          }`}
+        >
+          <span>🇧🇩</span>
+          <span>বাংলাদেশ</span>
+          <span className="text-[11px] opacity-80 tabular-nums">({bdSubCounts.bd})</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => handleSelectBdSubRegion('WB')}
+          data-testid="live-bd-option-west-bengal"
+          className={`${compact ? 'min-h-[36px] px-3 py-1.5 text-xs' : 'min-h-[40px] px-4 py-2 text-xs sm:text-sm'} rounded-xl border font-bold flex items-center justify-center gap-1.5 transition-all ${
+            bdSubRegion === 'WB'
+              ? 'bg-rose-600/25 border-rose-400 text-white shadow-sm'
+              : 'ml-glass-icon-dark border-white/15 text-slate-300 hover:text-white hover:border-amber-400/45'
+          }`}
+        >
+          <span>🇧🇩</span>
+          <span>পশ্চিমবাংলাদেশ</span>
+          <span className="text-[11px] opacity-80 tabular-nums">({bdSubCounts.wb})</span>
+        </button>
+      </div>
+    );
   };
 
-  const renderFilterControls = (compact = false) => (
-    <section className={compact ? 'space-y-2' : 'space-y-2.5'}>
-      {/* Search Input */}
-      <div className={compact ? 'relative w-full' : 'relative w-full md:hidden'}>
-        <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-        <input
-          type="text"
-          value={searchQuery}
-          onChange={(e) => setSearchQuery(e.target.value)}
-          placeholder={`Search ${counts.all || 500} Live TV channels...`}
-          className={`w-full ${compact ? 'h-9 text-xs' : 'h-11 text-sm'} pl-10 pr-9 rounded-xl bg-[#131720] border border-white/10 text-white placeholder:text-slate-500 focus:outline-none focus:border-rose-500`}
-        />
-        {searchQuery && (
-          <button
-            type="button"
-            onClick={() => setSearchQuery('')}
-            aria-label="Clear channel search"
-            className="absolute right-2 top-1/2 -translate-y-1/2 w-7 h-7 rounded-lg flex items-center justify-center text-slate-400 hover:text-white"
-          >
-            <X className="w-3.5 h-3.5" />
-          </button>
-        )}
-      </div>
-
-      {/* Region & Special Filter Tabs */}
+  const renderCountryPickerModal = () => {
+    if (!countryPickerOpen) return null;
+    return (
       <div
-        role="tablist"
-        aria-label="Channel region and collection"
-        className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5"
+        role="dialog"
+        aria-modal="true"
+        aria-label="Country"
+        data-testid="live-country-picker-modal"
+        className="fixed inset-0 z-50 bg-black/80 backdrop-blur-md flex items-center justify-center p-3 sm:p-5"
+        onClick={() => setCountryPickerOpen(false)}
       >
-        {REGION_TABS.map((tab) => {
-          const active = region === tab.id;
-          const tabCount = getRegionCount(tab.id);
-          return (
+        <div
+          className="w-full max-w-2xl max-h-[85vh] rounded-2xl bg-[#0E121A] border border-amber-400/35 shadow-2xl flex flex-col overflow-hidden"
+          onClick={(e) => e.stopPropagation()}
+        >
+          <div className="px-4 py-3 border-b border-white/10 flex items-center justify-between gap-3">
+            <div className="min-w-0">
+              <h2 className="text-sm sm:text-base font-bold text-white flex items-center gap-2">
+                <Globe className="w-4 h-4 text-amber-400 shrink-0" />
+                <span>Country · {countries.length} Countries</span>
+              </h2>
+            </div>
             <button
-              key={tab.id}
               type="button"
-              role="tab"
-              aria-selected={active}
-              onClick={() => setRegion(tab.id)}
-              className={`${compact ? 'min-h-[34px] px-2.5 py-1 text-[11px]' : 'min-h-[40px] px-3.5 py-2 text-xs'} rounded-xl font-semibold whitespace-nowrap shrink-0 border transition-colors ${
-                active
-                  ? 'bg-rose-600 text-white border-rose-500'
-                  : 'bg-[#131720] text-slate-300 border-white/10 hover:bg-white/10 hover:text-white'
-              }`}
+              onClick={() => setCountryPickerOpen(false)}
+              aria-label="Close country selector"
+              className="w-9 h-9 rounded-xl ml-glass-icon-dark text-slate-300 hover:text-white flex items-center justify-center shrink-0"
             >
-              <span>{tab.label}</span>
-              {tabCount > 0 && (
-                <span className="ml-1 tabular-nums opacity-80">({tabCount})</span>
-              )}
+              <X className="w-4 h-4" />
             </button>
-          );
-        })}
-      </div>
+          </div>
 
-      {/* Category Tabs */}
-      <div
-        role="tablist"
-        aria-label="Channel category"
-        className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5"
-      >
-        {CATEGORY_TABS.map((tab) => {
-          const active = category === tab.id;
-          return (
-            <button
-              key={tab.id}
-              type="button"
-              role="tab"
-              aria-selected={active}
-              onClick={() => setCategory(tab.id)}
-              className={`${compact ? 'min-h-[32px] px-2.5 py-1 text-[11px]' : 'min-h-[38px] px-3.5 py-1.5 text-xs'} rounded-xl font-semibold whitespace-nowrap shrink-0 border transition-colors ${
-                active
-                  ? 'bg-white text-[#0A0C10] border-white'
-                  : 'bg-[#131720] text-slate-300 border-white/10 hover:bg-white/10 hover:text-white'
-              }`}
-            >
-              <span>{tab.label}</span>
-              {tab.id === 'saved' && favoriteIds.length > 0 && (
-                <span className="ml-1 tabular-nums opacity-75">({favoriteIds.length})</span>
+          <div className="p-3 border-b border-white/10">
+            <div className="relative">
+              <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="text"
+                autoFocus
+                value={countryPickerSearch}
+                onChange={(e) => setCountryPickerSearch(e.target.value)}
+                placeholder="Search country..."
+                className="w-full h-10 pl-10 pr-9 rounded-xl bg-[#131720] border border-white/15 text-xs sm:text-sm text-white placeholder:text-slate-500 focus:outline-none focus:border-amber-400"
+              />
+              {countryPickerSearch && (
+                <button
+                  type="button"
+                  onClick={() => setCountryPickerSearch('')}
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
               )}
-            </button>
-          );
-        })}
+            </div>
+          </div>
+
+          <div className="flex-1 overflow-y-auto p-3 grid grid-cols-2 sm:grid-cols-3 gap-2">
+            {filteredCountriesForModal.map((co) => {
+              const active = normalizeLiveCountryCode(selectedCountry) === normalizeLiveCountryCode(co.code);
+              return (
+                <button
+                  key={co.code}
+                  type="button"
+                  onClick={() => handleSelectCountry(co.code)}
+                  data-testid={`live-modal-country-${co.code}`}
+                  className={`p-2.5 rounded-xl border text-left flex items-center gap-2.5 transition-colors ${
+                    active
+                      ? 'bg-rose-600/20 border-rose-500 text-white'
+                      : 'ml-floating-tile hover:border-amber-400/50 text-slate-200'
+                  }`}
+                >
+                  <span className="text-xl leading-none shrink-0">{co.flag}</span>
+                  <div className="min-w-0 flex-1">
+                    <p className="text-xs font-bold truncate text-white">{co.name}</p>
+                    <p className="text-[10px] text-slate-400 tabular-nums">
+                      {co.count.toLocaleString()} live
+                    </p>
+                  </div>
+                </button>
+              );
+            })}
+            {filteredCountriesForModal.length === 0 && (
+              <div className="col-span-full py-10 text-center text-xs text-slate-400">
+                No country matched "{countryPickerSearch}"
+              </div>
+            )}
+          </div>
+        </div>
       </div>
-    </section>
-  );
+    );
+  };
 
   const renderCommentsPanel = () => {
     if (!activeChannel || !showComments) return null;
     return (
       <div
         data-testid="live-comments-panel"
+        {...liveCommentsSwipe.handlers}
+        style={liveCommentsSwipe.style}
         className="px-3 sm:px-4 py-3 border-t border-white/10 bg-[#0B0E14] space-y-3"
       >
         <div className="flex items-center justify-between">
@@ -923,12 +1080,12 @@ export const MotherlandLiveView: React.FC<MotherlandLiveViewProps> = ({
             className="flex-shrink-0 lg:col-span-7 xl:col-span-8 lg:flex lg:flex-col lg:overflow-y-auto bg-[#0E121A] border-b lg:border-b-0 lg:border-r border-white/10"
           >
             {/* Compact Watch Header Bar */}
-            <div className="px-3 sm:px-4 h-11 bg-[#0B0E14] border-b border-white/10 flex items-center justify-between gap-2 shrink-0">
+            <div className="px-3 sm:px-4 h-11 bg-[#0B0E14] border-b border-amber-400/25 flex items-center justify-between gap-2 shrink-0">
               <button
                 type="button"
                 onClick={() => setActiveChannel(null)}
                 data-testid="motherland-live-back-btn"
-                className="min-h-[34px] px-2.5 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-xs font-semibold text-slate-200 flex items-center gap-1.5 transition-colors shrink-0"
+                className="min-h-[34px] px-2.5 rounded-lg ml-glass-icon-dark text-xs font-semibold text-slate-200 flex items-center gap-1.5 transition-colors shrink-0"
               >
                 <ArrowLeft className="w-3.5 h-3.5 text-rose-400" />
                 <span>All Channels</span>
@@ -946,7 +1103,7 @@ export const MotherlandLiveView: React.FC<MotherlandLiveViewProps> = ({
                 onClick={() => loadChannels(true)}
                 disabled={isLoadingCatalog}
                 aria-label="Refresh channels"
-                className="w-8 h-8 rounded-lg bg-white/5 border border-white/10 text-slate-300 hover:bg-white/10 hover:text-white flex items-center justify-center transition-colors disabled:opacity-50 shrink-0"
+                className="w-8 h-8 rounded-lg ml-glass-icon-dark text-slate-300 hover:text-white flex items-center justify-center transition-colors disabled:opacity-50 shrink-0"
               >
                 <RefreshCw className={`w-3.5 h-3.5 ${isLoadingCatalog ? 'animate-spin' : ''}`} />
               </button>
@@ -972,11 +1129,8 @@ export const MotherlandLiveView: React.FC<MotherlandLiveViewProps> = ({
                   ) : null}
 
                   {ytLiveLoading && (
-                    <div className="absolute inset-0 bg-black/80 flex flex-col items-center justify-center gap-2">
+                    <div className="absolute inset-0 bg-black/75 flex items-center justify-center pointer-events-none">
                       <Loader2 className="w-8 h-8 text-rose-500 animate-spin" />
-                      <p className="text-xs font-semibold text-white">
-                        Connecting {activeChannel.name} 24/7 Live Broadcast...
-                      </p>
                     </div>
                   )}
 
@@ -1007,25 +1161,50 @@ export const MotherlandLiveView: React.FC<MotherlandLiveViewProps> = ({
                     ref={videoRef}
                     playsInline
                     autoPlay
-                    onPlaying={() => {
+                    onPlaying={(e) => {
+                      clearVideoStallRecovery(e.currentTarget);
+                      userPausedRef.current = false;
                       setIsPlaying(true);
                       setIsBuffering(false);
                       setStreamError(null);
                     }}
-                    onPause={() => setIsPlaying(false)}
-                    onWaiting={() => setIsBuffering(true)}
+                    onCanPlay={(e) => {
+                      clearVideoStallRecovery(e.currentTarget);
+                      setIsBuffering(false);
+                      if (!userPausedRef.current && e.currentTarget.paused) {
+                        e.currentTarget.play().catch(() => {});
+                      }
+                    }}
+                    onTimeUpdate={(e) => {
+                      clearVideoStallRecovery(e.currentTarget);
+                      setIsBuffering(false);
+                    }}
+                    onPause={(e) => {
+                      if (isVideoRecoveringStall(e.currentTarget)) return;
+                      clearVideoStallRecovery(e.currentTarget);
+                      if (!userPausedRef.current && !e.currentTarget.ended) {
+                        handleVideoStallOrWait(e.currentTarget, {
+                          isExpectedPlaying: () => !userPausedRef.current,
+                        });
+                        return;
+                      }
+                      setIsPlaying(false);
+                    }}
+                    onWaiting={(e) => {
+                      yieldPrewarmForActivePlayback(2500);
+                      handleVideoStallOrWait(e.currentTarget, {
+                        isExpectedPlaying: () => !userPausedRef.current,
+                      });
+                    }}
+                    onStalled={(e) => {
+                      yieldPrewarmForActivePlayback(2500);
+                      handleVideoStallOrWait(e.currentTarget, {
+                        isExpectedPlaying: () => !userPausedRef.current,
+                      });
+                    }}
                     onClick={handleTogglePlayPause}
                     className="w-full h-full object-contain bg-black cursor-pointer"
                   />
-
-                  {isBuffering && !streamError && (
-                    <div className="absolute inset-0 bg-black/55 backdrop-blur-[2px] flex flex-col items-center justify-center gap-2 pointer-events-none">
-                      <Loader2 className="w-8 h-8 text-rose-500 animate-spin" />
-                      <p className="text-xs font-semibold text-white">
-                        Tuning {activeChannel.name}...
-                      </p>
-                    </div>
-                  )}
 
                   {streamError && (
                     <div className="absolute inset-0 bg-[#0A0C10]/90 flex flex-col items-center justify-center gap-2.5 p-4 text-center">
@@ -1084,7 +1263,8 @@ export const MotherlandLiveView: React.FC<MotherlandLiveViewProps> = ({
                     </span>
                   </div>
                   <p className="text-[10px] sm:text-xs text-slate-400 truncate">
-                    {COUNTRY_NAMES[activeChannel.country] || activeChannel.country}
+                    {activeChannel.countryFlag ? `${activeChannel.countryFlag} ` : ''}
+                    {activeChannel.countryName || COUNTRY_NAMES[activeChannel.country] || activeChannel.country}
                     <span className="mx-1 text-slate-600">·</span>
                     <span className="capitalize">{activeChannel.categories.join(', ')}</span>
                   </p>
@@ -1097,7 +1277,7 @@ export const MotherlandLiveView: React.FC<MotherlandLiveViewProps> = ({
                     type="button"
                     onClick={handleTogglePlayPause}
                     aria-label={isPlaying ? 'Pause' : 'Play'}
-                    className="w-9 h-9 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-white flex items-center justify-center transition-colors"
+                    className="w-9 h-9 rounded-lg ml-glass-icon-dark text-white flex items-center justify-center transition-colors"
                   >
                     {isPlaying ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5 fill-current" />}
                   </button>
@@ -1106,7 +1286,7 @@ export const MotherlandLiveView: React.FC<MotherlandLiveViewProps> = ({
                     type="button"
                     onClick={handleToggleMute}
                     aria-label={isMuted ? 'Unmute' : 'Mute'}
-                    className="w-9 h-9 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-white flex items-center justify-center transition-colors"
+                    className="w-9 h-9 rounded-lg ml-glass-icon-dark text-white flex items-center justify-center transition-colors"
                   >
                     {isMuted ? (
                       <VolumeX className="w-3.5 h-3.5 text-rose-400" />
@@ -1131,7 +1311,7 @@ export const MotherlandLiveView: React.FC<MotherlandLiveViewProps> = ({
                       value={selectedQuality}
                       onChange={(e) => handleQualityChange(Number(e.target.value))}
                       aria-label="Stream quality"
-                      className="h-9 px-2 rounded-lg bg-white/5 border border-white/10 text-[11px] font-semibold text-white focus:outline-none focus:border-rose-500"
+                      className="h-9 px-2 rounded-lg ml-glass-icon-dark text-[11px] font-semibold text-white focus:outline-none focus:border-rose-500"
                     >
                       <option value={-1} className="bg-[#131720]">
                         Auto
@@ -1148,7 +1328,7 @@ export const MotherlandLiveView: React.FC<MotherlandLiveViewProps> = ({
                     type="button"
                     onClick={handleFullscreen}
                     aria-label="Fullscreen"
-                    className="w-9 h-9 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-white flex items-center justify-center transition-colors"
+                    className="w-9 h-9 rounded-lg ml-glass-icon-dark text-white flex items-center justify-center transition-colors"
                   >
                     <Maximize2 className="w-3.5 h-3.5" />
                   </button>
@@ -1157,7 +1337,7 @@ export const MotherlandLiveView: React.FC<MotherlandLiveViewProps> = ({
             </div>
 
             {/* LIKE · COMMENT · SHARE · SAVE ACTION BAR DIRECTLY BELOW VIDEO */}
-            <div className="px-3 sm:px-4 py-2 border-t border-white/10 bg-[#0E121A] flex items-center gap-2 overflow-x-auto no-scrollbar shrink-0">
+            <div className="px-3 sm:px-4 py-2 border-t border-amber-400/20 bg-[#0E121A] flex items-center gap-2 overflow-x-auto no-scrollbar shrink-0">
               <button
                 type="button"
                 onClick={handleToggleLike}
@@ -1166,7 +1346,7 @@ export const MotherlandLiveView: React.FC<MotherlandLiveViewProps> = ({
                 className={`min-h-[36px] sm:min-h-[40px] px-3 sm:px-4 rounded-xl border text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors ${
                   isLiked
                     ? 'bg-rose-600/20 border-rose-500/50 text-rose-400'
-                    : 'bg-white/5 hover:bg-white/10 border-white/10 text-slate-200'
+                    : 'ml-glass-icon-dark text-slate-200'
                 }`}
               >
                 <ThumbsUp className={`w-3.5 h-3.5 ${isLiked ? 'fill-current' : ''}`} />
@@ -1181,7 +1361,7 @@ export const MotherlandLiveView: React.FC<MotherlandLiveViewProps> = ({
                 className={`min-h-[36px] sm:min-h-[40px] px-3 sm:px-4 rounded-xl border text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors ${
                   showComments
                     ? 'bg-white text-[#0A0C10] border-white'
-                    : 'bg-white/5 hover:bg-white/10 border-white/10 text-slate-200'
+                    : 'ml-glass-icon-dark text-slate-200'
                 }`}
               >
                 <MessageCircle className="w-3.5 h-3.5" />
@@ -1193,7 +1373,7 @@ export const MotherlandLiveView: React.FC<MotherlandLiveViewProps> = ({
                 type="button"
                 onClick={handleShareChannel}
                 data-testid="live-share-btn"
-                className="min-h-[36px] sm:min-h-[40px] px-3 sm:px-4 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-slate-200 text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
+                className="min-h-[36px] sm:min-h-[40px] px-3 sm:px-4 rounded-xl ml-glass-icon-dark text-slate-200 text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
               >
                 {shareCopied ? (
                   <>
@@ -1215,7 +1395,7 @@ export const MotherlandLiveView: React.FC<MotherlandLiveViewProps> = ({
                 className={`min-h-[36px] sm:min-h-[40px] px-3 sm:px-4 rounded-xl border text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors ${
                   isCurrentFav
                     ? 'bg-rose-600/20 border-rose-500/50 text-rose-400'
-                    : 'bg-white/5 hover:bg-white/10 border-white/10 text-slate-200'
+                    : 'ml-glass-icon-dark text-slate-200'
                 }`}
               >
                 <Bookmark className={`w-3.5 h-3.5 ${isCurrentFav ? 'fill-current' : ''}`} />
@@ -1232,178 +1412,148 @@ export const MotherlandLiveView: React.FC<MotherlandLiveViewProps> = ({
             {/* Mobile inline comments inside scrollable lower area so pinned player stays compact */}
             <div className="lg:hidden">{renderCommentsPanel()}</div>
 
-            {renderFilterControls(true)}
-
             <div className="flex items-center justify-between gap-2">
-              <h2 className="text-xs sm:text-sm font-bold text-white">
-                Switch Channel While Watching
-              </h2>
-              <span className="text-[11px] font-mono tabular-nums text-slate-400">
-                {filteredChannels.length} channels
+              <button
+                type="button"
+                onClick={() => setCountryPickerOpen(true)}
+                data-testid="live-watch-country-btn"
+                className="min-h-[34px] px-3 py-1 rounded-xl ml-glass-icon-dark border border-amber-400/40 text-xs font-bold text-white flex items-center gap-1.5 hover:border-amber-400/70 transition-colors shrink-0"
+              >
+                <Globe className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                <span>Country</span>
+                <ChevronDown className="w-3.5 h-3.5 text-slate-300 shrink-0" />
+              </button>
+
+              <span className="text-[11px] font-medium text-slate-300 truncate">
+                {activeLocationFlag} {activeLocationLabel} ({filteredChannels.length.toLocaleString()})
               </span>
             </div>
+
+            {renderBdSubRegionToggle(true)}
 
             {filteredChannels.length === 0 ? (
               <div className="p-6 rounded-2xl bg-[#131720] border border-white/10 text-center space-y-2.5">
                 <Tv className="w-8 h-8 text-slate-500 mx-auto" />
-                <p className="text-xs font-semibold text-white">No matching channels found</p>
+                <p className="text-xs font-semibold text-white">No live channels in {activeLocationLabel}</p>
                 <button
                   type="button"
-                  onClick={() => {
-                    setSearchQuery('');
-                    setRegion('all');
-                    setCategory('all');
-                  }}
-                  className="min-h-[38px] px-3.5 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold"
+                  onClick={() => setCountryPickerOpen(true)}
+                  className="min-h-[36px] px-3.5 py-1.5 rounded-xl ml-glass-icon-dark border border-amber-400/40 text-white text-xs font-semibold"
                 >
-                  Show All Channels
+                  Country
                 </button>
               </div>
             ) : (
-              <div
-                data-testid="live-channel-switcher-grid"
-                className="grid grid-cols-3 gap-2 sm:gap-2.5"
-              >
-                {filteredChannels.map((ch) => {
-                  const isSelected = activeChannel.id === ch.id;
-                  return (
-                    <button
-                      key={ch.id}
-                      type="button"
-                      onClick={() => handleSelectChannel(ch)}
-                      data-testid={`live-channel-card-${ch.id}`}
-                      className={`group relative rounded-xl p-2 sm:p-2.5 flex flex-col items-center text-center gap-1.5 border transition-all active:scale-[0.98] ${
-                        isSelected
-                          ? 'bg-rose-600/15 border-rose-500 ring-1 ring-rose-500/40'
-                          : 'bg-[#131720] border-white/10 hover:border-white/25 hover:bg-white/[0.04]'
-                      }`}
-                    >
-                      {isSelected && (
-                        <span className="absolute top-1.5 right-1.5 w-2 h-2 rounded-full bg-rose-500 animate-pulse" />
-                      )}
+              <>
+                <div
+                  data-testid="live-channel-switcher-grid"
+                  className="grid grid-cols-3 gap-2 sm:gap-2.5"
+                >
+                  {filteredChannels.slice(0, switcherLimit).map((ch) => {
+                    const isSelected = activeChannel.id === ch.id;
+                    return (
+                      <button
+                        key={ch.id}
+                        type="button"
+                        onClick={() => handleSelectChannel(ch)}
+                        data-testid={`live-channel-card-${ch.id}`}
+                        className={`group relative rounded-xl p-2 sm:p-2.5 flex flex-col items-center text-center gap-1.5 transition-all active:scale-[0.98] ${
+                          isSelected
+                            ? 'bg-rose-600/15 border border-rose-500 ring-1 ring-rose-500/40'
+                            : 'ml-floating-tile hover:border-amber-400/50'
+                        }`}
+                      >
+                        {isSelected && (
+                          <span className="absolute top-1.5 right-1.5 w-2 h-2 rounded-full bg-rose-500 animate-pulse" />
+                        )}
 
-                      <ChannelLogoBadge
-                        logo={ch.logo}
-                        name={ch.name}
-                        sizeClass="w-11 h-11 sm:w-12 sm:h-12"
-                      />
+                        <ChannelLogoBadge
+                          logo={ch.logo}
+                          name={ch.name}
+                          sizeClass="w-11 h-11 sm:w-12 sm:h-12"
+                        />
 
-                      <div className="w-full min-w-0 space-y-0.5">
                         <p
-                          className={`text-[11px] font-semibold truncate ${
+                          className={`w-full text-[11px] font-semibold truncate ${
                             isSelected ? 'text-rose-300' : 'text-white group-hover:text-rose-300'
                           }`}
                         >
                           {ch.name}
                         </p>
-                        <p className="text-[10px] text-slate-400 truncate">
-                          {COUNTRY_NAMES[ch.country] || ch.country} · {ch.categories[0] || 'TV'}
-                        </p>
-                      </div>
-                    </button>
-                  );
-                })}
-              </div>
-            )}
-
-            {recentIds.length > 0 && channels.length > 0 && category !== 'saved' && (
-              <section className="pt-3 border-t border-white/10 space-y-2 pb-4">
-                <h3 className="text-[11px] font-semibold text-slate-400">Recently Watched Channels</h3>
-                <div className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-1">
-                  {recentIds
-                    .map((id) => channels.find((c) => c.id === id))
-                    .filter((ch): ch is LiveTvChannelItem => Boolean(ch))
-                    .slice(0, 12)
-                    .map((ch) => (
-                      <button
-                        key={ch.id}
-                        type="button"
-                        onClick={() => handleSelectChannel(ch)}
-                        className="shrink-0 px-2.5 py-1.5 rounded-xl bg-[#131720] border border-white/10 hover:border-white/25 flex items-center gap-2 text-left transition-colors"
-                      >
-                        <ChannelLogoBadge logo={ch.logo} name={ch.name} sizeClass="w-7 h-7" />
-                        <div className="min-w-0">
-                          <p className="text-[11px] font-semibold text-white truncate max-w-[100px]">
-                            {ch.name}
-                          </p>
-                        </div>
                       </button>
-                    ))}
+                    );
+                  })}
                 </div>
-              </section>
+
+                {switcherLimit < filteredChannels.length && (
+                  <div ref={switcherLoadMoreRef} className="pt-2 flex justify-center">
+                    <button
+                      type="button"
+                      onClick={() => setSwitcherLimit((n) => n + 60)}
+                      className="min-h-[36px] px-4 py-1.5 rounded-xl ml-glass-icon-dark text-xs font-semibold text-slate-200 hover:text-white"
+                    >
+                      Load more ({(filteredChannels.length - switcherLimit).toLocaleString()} left)
+                    </button>
+                  </div>
+                )}
+              </>
             )}
           </div>
         </div>
+        {renderCountryPickerModal()}
       </div>
     );
   }
 
   // =========================================================================
-  // BROWSE MODE: YouTube-Style Homepage Grid (3 cards per row)
+  // BROWSE MODE: Clean Single-Country Grid + Only Top-Left "Country" Selector
   // =========================================================================
   return (
     <div
       data-testid="motherland-live-view"
       className="min-h-[calc(100vh-56px)] bg-[#0A0C10] text-[#F8FAFC] pb-14"
     >
-      {/* 1. YouTube-Style Sticky Header with Integrated Live TV Search */}
-      <div className="sticky top-0 z-30 bg-[#0A0C10]/95 backdrop-blur-xl border-b border-white/10">
-        <div className="max-w-7xl mx-auto px-3 sm:px-5 h-14 flex items-center justify-between gap-2 sm:gap-4">
-          <div className="flex items-center gap-2 min-w-0 shrink-0">
+      {/* Top Sticky Bar: Top-Left "Country" Button Only */}
+      <div className="sticky top-0 z-30 bg-[#0A0C10]/95 backdrop-blur-md border-b border-amber-400/25">
+        <div className="max-w-7xl mx-auto px-3 sm:px-5 h-14 flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0">
             <button
               type="button"
               onClick={onBack}
               data-testid="motherland-live-back-btn"
               aria-label="Back to MOTHERLAND"
-              className="min-w-[44px] min-h-[44px] -ml-1.5 rounded-xl flex items-center justify-center text-slate-300 hover:text-white hover:bg-white/10 transition-colors shrink-0"
+              className="min-w-[40px] min-h-[40px] -ml-1 rounded-xl ml-glass-icon-dark flex items-center justify-center text-slate-300 hover:text-white transition-colors shrink-0"
             >
               <ArrowLeft className="w-5 h-5" />
             </button>
 
-            <div className="flex items-center gap-2.5 min-w-0 text-left">
-              <div className="w-9 h-9 rounded-xl bg-rose-600/15 border border-rose-500/30 flex items-center justify-center shrink-0">
-                <MotherlandLiveIcon className="w-5 h-5" />
-              </div>
-              <div className="min-w-0">
-                <h1 className="text-sm sm:text-base font-bold tracking-tight text-white truncate leading-tight">
-                  Motherland live
-                </h1>
-                <p className="text-[11px] text-slate-400 truncate leading-tight tabular-nums">
-                  {counts.all > 0 ? `${counts.all} Live TV Channels` : 'Live Television'}
-                </p>
-              </div>
+            <button
+              type="button"
+              onClick={() => setCountryPickerOpen(true)}
+              data-testid="live-country-picker-btn"
+              className="min-h-[40px] px-3.5 py-1.5 rounded-xl ml-glass-icon-dark border border-amber-400/45 hover:border-amber-400/75 text-white text-xs sm:text-sm font-bold flex items-center gap-1.5 transition-colors shrink-0"
+            >
+              <Globe className="w-4 h-4 text-amber-400 shrink-0" />
+              <span>Country</span>
+              <ChevronDown className="w-3.5 h-3.5 text-slate-300 shrink-0" />
+            </button>
+          </div>
+
+          <div className="flex items-center gap-2 min-w-0 shrink-0">
+            <div className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl ml-glass-icon-dark text-xs font-semibold text-slate-200 max-w-[180px] sm:max-w-xs">
+              <span className="leading-none shrink-0">{activeLocationFlag}</span>
+              <span className="truncate">{activeLocationLabel}</span>
+              <span className="text-[11px] text-slate-400 tabular-nums shrink-0">
+                ({filteredChannels.length.toLocaleString()})
+              </span>
             </div>
-          </div>
 
-          {/* Desktop Integrated YouTube-Style Search Bar */}
-          <div className="hidden md:flex flex-1 max-w-md relative">
-            <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-            <input
-              type="text"
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder={`Search ${counts.all || 500} Live TV channels (Somoy, Geo, Cartoon Network...)`}
-              className="w-full h-10 pl-10 pr-9 rounded-full bg-[#131720] border border-white/15 text-xs sm:text-sm text-white placeholder:text-slate-500 focus:outline-none focus:border-rose-500"
-            />
-            {searchQuery && (
-              <button
-                type="button"
-                onClick={() => setSearchQuery('')}
-                aria-label="Clear channel search"
-                className="absolute right-2 top-1/2 -translate-y-1/2 w-7 h-7 rounded-full flex items-center justify-center text-slate-400 hover:text-white"
-              >
-                <X className="w-3.5 h-3.5" />
-              </button>
-            )}
-          </div>
-
-          <div className="flex items-center gap-1.5 shrink-0">
             <button
               type="button"
               onClick={() => loadChannels(true)}
               disabled={isLoadingCatalog}
               aria-label="Refresh channels"
-              className="min-w-[44px] min-h-[44px] rounded-xl bg-white/5 border border-white/10 text-slate-300 hover:bg-white/10 hover:text-white flex items-center justify-center transition-colors disabled:opacity-50"
+              className="min-w-[40px] min-h-[40px] rounded-xl ml-glass-icon-dark text-slate-300 hover:text-white flex items-center justify-center transition-colors disabled:opacity-50 shrink-0"
             >
               <RefreshCw className={`w-4 h-4 ${isLoadingCatalog ? 'animate-spin' : ''}`} />
             </button>
@@ -1411,9 +1561,9 @@ export const MotherlandLiveView: React.FC<MotherlandLiveViewProps> = ({
         </div>
       </div>
 
-      {/* Main Browse Content */}
-      <div className="max-w-7xl mx-auto px-3 sm:px-5 pt-4 space-y-5">
-        {renderFilterControls(false)}
+      {/* Main Clean Single-Country Channel Grid */}
+      <div className="max-w-7xl mx-auto px-3 sm:px-5 pt-4 space-y-4">
+        {renderBdSubRegionToggle(false)}
 
         {catalogError && (
           <div className="p-4 rounded-2xl bg-rose-950/40 border border-rose-500/30 flex items-center justify-between gap-3">
@@ -1428,62 +1578,45 @@ export const MotherlandLiveView: React.FC<MotherlandLiveViewProps> = ({
           </div>
         )}
 
-        <section className="space-y-3">
-          <div className="flex items-center justify-between gap-2">
-            <h2 className="text-sm sm:text-base font-bold text-white">Live TV Channels</h2>
-            <span className="text-xs font-mono tabular-nums text-slate-400">
-              {filteredChannels.length} channels
-            </span>
-          </div>
-
-          {isLoadingCatalog ? (
-            <div className="grid grid-cols-3 gap-2 sm:gap-3.5 md:gap-4">
-              {Array.from({ length: 12 }).map((_, i) => (
-                <div
-                  key={i}
-                  className="rounded-xl sm:rounded-2xl bg-[#131720] border border-white/10 p-2 sm:p-3 flex flex-col gap-2 sm:gap-3 animate-pulse"
-                >
-                  <div className="aspect-video w-full rounded-lg sm:rounded-xl bg-white/10" />
-                  <div className="h-3 sm:h-3.5 w-3/4 rounded bg-white/10" />
-                  <div className="h-2.5 sm:h-3 w-1/2 rounded bg-white/5" />
-                </div>
-              ))}
-            </div>
-          ) : filteredChannels.length === 0 ? (
-            <div className="p-8 rounded-2xl bg-[#131720] border border-white/10 text-center space-y-3">
-              <Tv className="w-9 h-9 text-slate-500 mx-auto" />
-              <div className="space-y-1">
-                <p className="text-sm font-semibold text-white">No matching channels found</p>
-                <p className="text-xs text-slate-400">
-                  {category === 'saved'
-                    ? 'Save any channel while watching to find it quickly here.'
-                    : 'Try clearing your search or switching to All Channels.'}
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => {
-                  setSearchQuery('');
-                  setRegion('all');
-                  setCategory('all');
-                }}
-                className="min-h-[42px] px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold"
+        {isLoadingCatalog ? (
+          <div className="grid grid-cols-3 gap-2 sm:gap-3.5 md:gap-4">
+            {Array.from({ length: 12 }).map((_, i) => (
+              <div
+                key={i}
+                className="rounded-xl sm:rounded-2xl bg-[#131720] border border-white/10 p-2 sm:p-3 flex flex-col gap-2 sm:gap-3 animate-pulse"
               >
-                Show All Channels
-              </button>
-            </div>
-          ) : (
+                <div className="aspect-video w-full rounded-lg sm:rounded-xl bg-white/10" />
+                <div className="h-3 sm:h-3.5 w-3/4 rounded bg-white/10" />
+              </div>
+            ))}
+          </div>
+        ) : filteredChannels.length === 0 ? (
+          <div className="p-8 rounded-2xl bg-[#131720] border border-white/10 text-center space-y-3">
+            <Tv className="w-9 h-9 text-slate-500 mx-auto" />
+            <p className="text-sm font-semibold text-white">
+              No live channels found for {activeLocationLabel}
+            </p>
+            <button
+              type="button"
+              onClick={() => setCountryPickerOpen(true)}
+              className="min-h-[40px] px-4 py-2 rounded-xl ml-glass-icon-dark text-white text-xs font-semibold border border-amber-400/40"
+            >
+              Country
+            </button>
+          </div>
+        ) : (
+          <>
             <div
               data-testid="live-homepage-grid"
               className="grid grid-cols-3 gap-2 sm:gap-3.5 md:gap-4"
             >
-              {filteredChannels.map((ch) => (
+              {filteredChannels.slice(0, browseLimit).map((ch) => (
                 <button
                   key={ch.id}
                   type="button"
                   onClick={() => handleSelectChannel(ch)}
                   data-testid={`live-channel-card-${ch.id}`}
-                  className="group text-left rounded-xl sm:rounded-2xl overflow-hidden bg-[#131720] border border-white/10 hover:border-rose-500/40 transition-all active:scale-[0.99] flex flex-col min-w-0"
+                  className="group text-left rounded-xl sm:rounded-2xl overflow-hidden ml-floating-tile hover:border-amber-400/50 transition-all active:scale-[0.99] flex flex-col min-w-0"
                 >
                   <div className="relative aspect-video w-full bg-gradient-to-br from-[#171C28] via-[#10141D] to-[#0B0E14] flex items-center justify-center p-2 sm:p-5 overflow-hidden">
                     <ChannelLogoBadge
@@ -1498,63 +1631,37 @@ export const MotherlandLiveView: React.FC<MotherlandLiveViewProps> = ({
                     </div>
                   </div>
 
-                  <div className="p-2 sm:p-3 flex items-start gap-2 sm:gap-3 min-w-0">
+                  <div className="p-2 sm:p-3 flex items-center gap-2 sm:gap-3 min-w-0">
                     <div className="hidden sm:block shrink-0">
                       <ChannelLogoBadge
                         logo={ch.logo}
                         name={ch.name}
-                        sizeClass="w-9 h-9 md:w-10 md:h-10"
+                        sizeClass="w-8 h-8 md:w-9 md:h-9"
                       />
                     </div>
-                    <div className="min-w-0 flex-1">
-                      <h3 className="text-[11px] sm:text-sm font-bold text-white group-hover:text-rose-400 transition-colors truncate">
-                        {ch.name}
-                      </h3>
-                      <p className="text-[10px] sm:text-xs text-slate-400 mt-0.5 truncate">
-                        {COUNTRY_NAMES[ch.country] || ch.country}
-                        <span className="hidden sm:inline mx-1.5 text-slate-600">·</span>
-                        <span className="hidden sm:inline capitalize">
-                          {ch.isCartoon ? 'Cartoon & Kids' : ch.categories[0] || 'Live TV'}
-                        </span>
-                      </p>
-                    </div>
+                    <h3 className="text-[11px] sm:text-sm font-bold text-white group-hover:text-rose-400 transition-colors truncate">
+                      {ch.name}
+                    </h3>
                   </div>
                 </button>
               ))}
             </div>
-          )}
-        </section>
 
-        {recentIds.length > 0 && channels.length > 0 && category !== 'saved' && (
-          <section className="pt-3 border-t border-white/10 space-y-2.5">
-            <h3 className="text-xs font-semibold text-slate-400">Recently Watched Channels</h3>
-            <div className="flex items-center gap-2.5 overflow-x-auto no-scrollbar pb-1">
-              {recentIds
-                .map((id) => channels.find((c) => c.id === id))
-                .filter((ch): ch is LiveTvChannelItem => Boolean(ch))
-                .slice(0, 12)
-                .map((ch) => (
-                  <button
-                    key={ch.id}
-                    type="button"
-                    onClick={() => handleSelectChannel(ch)}
-                    className="shrink-0 px-3 py-2 rounded-xl bg-[#131720] border border-white/10 hover:border-white/25 flex items-center gap-2.5 text-left transition-colors"
-                  >
-                    <ChannelLogoBadge logo={ch.logo} name={ch.name} sizeClass="w-8 h-8" />
-                    <div className="min-w-0">
-                      <p className="text-xs font-semibold text-white truncate max-w-[120px]">
-                        {ch.name}
-                      </p>
-                      <p className="text-[10px] text-slate-400">
-                        {COUNTRY_NAMES[ch.country] || ch.country}
-                      </p>
-                    </div>
-                  </button>
-                ))}
-            </div>
-          </section>
+            {browseLimit < filteredChannels.length && (
+              <div ref={browseLoadMoreRef} className="flex justify-center pt-2">
+                <button
+                  type="button"
+                  onClick={() => setBrowseLimit((n) => n + 60)}
+                  className="min-h-[40px] px-5 py-2 rounded-xl ml-glass-icon-dark text-xs font-semibold text-slate-200 hover:text-white border border-amber-400/25"
+                >
+                  Load More ({(filteredChannels.length - browseLimit).toLocaleString()} left)
+                </button>
+              </div>
+            )}
+          </>
         )}
       </div>
+      {renderCountryPickerModal()}
     </div>
   );
 };

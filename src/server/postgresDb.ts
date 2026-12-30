@@ -33,6 +33,7 @@ import {
   createEmptyRecommendationProfile,
   applySignalToRecommendationProfile,
 } from './recommendationEngine.ts';
+import { getCountryTranslationLang } from '../services/countryCatalog.ts';
 import {
   UserAccount,
   Session,
@@ -802,7 +803,13 @@ export class MotherlandPostgresDb implements DatabaseBackend {
         ...user.privacy,
       },
       notificationPrefs: isSelf ? { ...defaultNotifPrefs, ...(user.notificationPrefs || {}) } : undefined,
-      translationPrefs: isSelf ? { enabled: true, targetLang: 'bn', ...(user.translationPrefs || {}) } : undefined,
+      translationPrefs: isSelf
+        ? {
+            enabled: true,
+            targetLang: getCountryTranslationLang(user.country),
+            ...(user.translationPrefs || {}),
+          }
+        : undefined,
       dataSaver: isSelf ? Boolean(user.dataSaver) : undefined,
       lastActiveAt: showLastSeen ? user.lastActiveAt || user.updatedAt : undefined,
       socialLinks: user.socialLinks,

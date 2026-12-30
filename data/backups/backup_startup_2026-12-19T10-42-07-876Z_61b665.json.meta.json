@@ -1,0 +1,17 @@
+{
+  "filename": "backup_startup_2026-12-19T10-42-07-876Z_61b665.json",
+  "filePath": "/app/applet/data/backups/backup_startup_2026-12-19T10-42-07-876Z_61b665.json",
+  "reason": "startup",
+  "createdAt": "2026-12-19T10:42:07.877Z",
+  "byteSize": 2947,
+  "sha256": "560e1a1e3e4ac3cc4687bd5e97712da9f1a290187521537be6fadf729a48ff1d",
+  "schemaVersion": 4,
+  "counts": {
+    "users": 0,
+    "posts": 0,
+    "stories": 0,
+    "sessions": 0,
+    "mediaAssets": 0,
+    "conversations": 0
+  }
+}

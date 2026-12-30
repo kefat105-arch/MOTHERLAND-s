@@ -361,6 +361,17 @@ function playOutgoingCycleOnce(volume = 0.32) {
   }, 2600);
 }
 
+function canVibrateNow(): boolean {
+  if (typeof navigator === 'undefined' || typeof navigator.vibrate !== 'function') {
+    return false;
+  }
+  const nav = navigator as Navigator & { userActivation?: { hasBeenActive?: boolean } };
+  if (nav.userActivation && !nav.userActivation.hasBeenActive) {
+    return false;
+  }
+  return true;
+}
+
 export function startCallRingtoneLoop(mode: 'incoming' | 'outgoing'): void {
   // Strictly ring ONLY the receiver's phone ('incoming'). Caller device stays completely silent.
   if (mode !== 'incoming') {
@@ -376,7 +387,7 @@ export function startCallRingtoneLoop(mode: 'incoming' | 'outgoing'): void {
     if (currentCallLoopMode !== 'incoming') return;
     playIncomingCycleOnce();
     try {
-      if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function' && !callRingTemporarilyMuted && !isGlobalSoundMuted()) {
+      if (canVibrateNow() && !callRingTemporarilyMuted && !isGlobalSoundMuted()) {
         navigator.vibrate([220, 110, 220]);
       }
     } catch {
@@ -403,7 +414,7 @@ export function stopCallRingtones(): void {
   }
   stopAllActiveVoices();
   try {
-    if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+    if (canVibrateNow()) {
       navigator.vibrate(0);
     }
   } catch {
@@ -421,7 +432,7 @@ export function toggleCallRingTemporarilyMuted(): boolean {
   if (callRingTemporarilyMuted) {
     stopAllActiveVoices();
     try {
-      if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+      if (canVibrateNow()) {
         navigator.vibrate(0);
       }
     } catch {

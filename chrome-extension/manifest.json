@@ -1,0 +1,32 @@
+{
+  "manifest_version": 3,
+  "name": "MOTHERLAND In-App Browser Frame Bridge",
+  "version": "1.0.0",
+  "description": "Enables ChatGPT, Gemini, Claude, Canva, DeepSeek, Grok, Perplexity, Meta AI, Copilot, and Leonardo to run directly inside MOTHERLAND's in-app browser frames.",
+  "permissions": [
+    "declarativeNetRequest"
+  ],
+  "host_permissions": [
+    "https://*/*"
+  ],
+  "declarative_net_request": {
+    "rule_resources": [
+      {
+        "id": "motherland_frame_rules",
+        "enabled": true,
+        "path": "rules.json"
+      }
+    ]
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://ais-dev-oi7vb2566czzjq6lsx4y5l-659697151808.asia-east1.run.app/*",
+        "https://ais-pre-oi7vb2566czzjq6lsx4y5l-659697151808.asia-east1.run.app/*",
+        "http://localhost/*"
+      ],
+      "js": ["bridge.js"],
+      "run_at": "document_start"
+    }
+  ]
+}

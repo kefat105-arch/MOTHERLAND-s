@@ -41,6 +41,8 @@ import type {
   LiveSpySecretAssignment,
   RecommendationSignalPayload,
   FollowedCreatorRecord,
+  PostComment,
+  ReactionType,
 } from './types';
 import type {
   CoinTransaction,
@@ -65,6 +67,11 @@ export type {
   MovieRegion,
   MovieGenre,
   MovieFormatType,
+  MovieHouseMode,
+  MovieLanguageOption,
+  MovieServerStream,
+  MovieSubtitleTrack,
+  MovieStoryboardData,
   MovieCatalogItem,
   MovieDetailResult,
 } from './server/booksAndMoviesEngine';
@@ -73,6 +80,23 @@ export type {
   QuranAyah,
   QuranSurahData,
 } from './server/quranEngine';
+
+const movieDetailPromiseCache = new Map<string, { promise: Promise<MovieDetailResult>; expiresAt: number }>();
+const movieStreamPromiseCache = new Map<
+  string,
+  {
+    promise: Promise<{
+      hlsUrl?: string | null;
+      videoUrl?: string | null;
+      streams?: MovieServerStream[];
+      subtitles?: MovieSubtitleTrack[];
+      availableLanguages?: MovieLanguageOption[];
+      storyboard?: MovieStoryboardData;
+    } | null>;
+    expiresAt: number;
+  }
+>();
+
 import type {
   BookCategory,
   EducationCountry,
@@ -82,6 +106,11 @@ import type {
   MovieRegion,
   MovieGenre,
   MovieFormatType,
+  MovieHouseMode,
+  MovieLanguageOption,
+  MovieServerStream,
+  MovieSubtitleTrack,
+  MovieStoryboardData,
   MovieCatalogItem,
   MovieDetailResult,
 } from './server/booksAndMoviesEngine';
@@ -101,6 +130,7 @@ import {
   recordShownFeedIds,
   type FeedShownBucket,
 } from './services/watchSuppression';
+import { interleaveStrictFivePlatforms } from './services/platformOrder';
 import {
   getStoredUserCountry,
   setStoredUserCountry,
@@ -112,6 +142,7 @@ import {
 } from './services/feedIntelligence';
 import { detectContentLanguage } from './shared/videoCategories';
 import {
+  SERVER_FREE_MODE,
   isAppOnline,
   isMotherlandServerAvailable,
   probeMotherlandServerQuick,
@@ -130,6 +161,7 @@ import {
 import { directYouTubeService } from './services/directYouTubeService';
 import { prefetchVideoDubbing } from './services/videoVoiceDubbingService';
 import { warmVideoStreamFast } from './utils/instantVideoPreloader';
+import { getActiveFocusSection } from './utils/sectionFocusCoordinator';
 import {
   addLocalLiveComment,
   addLocalPostComment,
@@ -138,7 +170,9 @@ import {
   deleteLocalCustomGameItem,
   deleteLocalDraft,
   deleteLocalPost,
+  deleteLocalPostComment,
   deleteLocalWatchHistoryItem,
+  editLocalPostComment,
   getLocalCustomGamesList,
   getLocalDrafts,
   getLocalGameCenterOverview,
@@ -160,6 +194,7 @@ import {
   SERVERLESS_GAMES_CATALOG,
   toggleLocalLiveFavorite,
   toggleLocalLiveLike,
+  toggleLocalPostCommentLike,
   toggleLocalPostReaction,
   toggleLocalSavePost,
   toggleLocalSaveVideo,
@@ -172,6 +207,16 @@ import {
   mirrorTikTokData,
   directTikTokService,
 } from './services/directTikTokService';
+import { tiktokEngine } from './services/platforms/tiktokEngine';
+import { bilibiliEngine, mirrorBilibiliComments } from './services/platforms/bilibiliEngine';
+import { instagramEngine } from './services/platforms/instagramEngine';
+import { facebookEngine } from './services/platforms/facebookEngine';
+import { serverlessAuthProcessor } from './services/motherland/serverlessAuthProcessor';
+import { serverlessMotherlandEngine } from './services/motherland/serverlessMotherlandEngine';
+import { serverlessInteractionsEngine } from './services/motherland/serverlessInteractionsEngine';
+import { serverlessBooksEngine } from './services/books/serverlessBooksEngine';
+import { serverlessQuranEngine } from './services/quran/serverlessQuranEngine';
+import { serverlessMovieHouseEngine } from './services/movies/serverlessMovieHouseEngine';
 import {
   directMetaSocialService,
   mirrorMetaSocialData,
@@ -445,6 +490,30 @@ export async function refreshAccessSession(explicitRefreshToken?: string): Promi
   return refreshInFlightPromise;
 }
 
+function capHeaderCsv(raw: string, maxBytes: number): string {
+  if (!raw || maxBytes <= 0) return '';
+  const ascii = raw.replace(/[^\x20-\x7E]/g, '').trim();
+  if (ascii.length <= maxBytes) return ascii;
+  const sliced = ascii.slice(0, maxBytes);
+  const lastComma = sliced.lastIndexOf(',');
+  return lastComma > 0 ? sliced.slice(0, lastComma) : sliced;
+}
+
+function isFeedListingUrl(url: string, method?: string): boolean {
+  const m = (method || 'GET').toUpperCase();
+  if (m !== 'GET') return false;
+  const pathOnly = url.split('?')[0];
+  if (pathOnly.endsWith('/posts') || pathOnly.endsWith('/stories') || pathOnly.endsWith('/friends')) {
+    return true;
+  }
+  return (
+    pathOnly.includes('/videos/') ||
+    pathOnly.includes('/youtube/feed') ||
+    pathOnly.includes('/youtube/live') ||
+    pathOnly.includes('/social/mixed')
+  );
+}
+
 function buildAuthHeaders(url: string, options: RequestInit, tokenOverride?: string): Headers {
   const token = tokenOverride !== undefined ? tokenOverride : getStoredAuthToken();
   const headers = new Headers(options.headers || {});
@@ -458,16 +527,8 @@ function buildAuthHeaders(url: string, options: RequestInit, tokenOverride?: str
   if (!headers.has('x-user-country')) {
     headers.set('x-user-country', getStoredUserCountry());
   }
-  if (
-    url.includes('/posts') ||
-    url.includes('/videos/') ||
-    url.includes('/youtube/feed') ||
-    url.includes('/youtube/live') ||
-    url.includes('/social/mixed') ||
-    url.includes('/stories') ||
-    url.includes('/friends')
-  ) {
-    const suppressedHeader = getSuppressedIdsHeaderValue();
+  if (isFeedListingUrl(url, options.method)) {
+    const suppressedHeader = capHeaderCsv(getSuppressedIdsHeaderValue(160), 2400);
     if (suppressedHeader) {
       headers.set('x-suppressed-ids', suppressedHeader);
     }
@@ -479,7 +540,7 @@ function buildAuthHeaders(url: string, options: RequestInit, tokenOverride?: str
           : url.includes('bucket=video') || url.includes('/videos/') || url.includes('/youtube/feed')
             ? 'video'
             : 'home';
-    const crossHeader = getCrossExcludeHeaderValue(scope);
+    const crossHeader = capHeaderCsv(getCrossExcludeHeaderValue(scope, 80), 1200);
     if (crossHeader && !headers.has('x-cross-exclude-ids')) {
       headers.set('x-cross-exclude-ids', crossHeader);
     }
@@ -488,7 +549,10 @@ function buildAuthHeaders(url: string, options: RequestInit, tokenOverride?: str
       false
     );
     if (recentExcluded.length > 0 && !headers.has('x-exclude-ids')) {
-      headers.set('x-exclude-ids', recentExcluded.slice(0, 140).join(','));
+      const excludeCsv = capHeaderCsv(recentExcluded.slice(0, 80).join(','), 1200);
+      if (excludeCsv) {
+        headers.set('x-exclude-ids', excludeCsv);
+      }
     }
     if (!headers.has('x-feed-seed')) {
       headers.set('x-feed-seed', getSessionSeed());
@@ -497,12 +561,91 @@ function buildAuthHeaders(url: string, options: RequestInit, tokenOverride?: str
   return headers;
 }
 
+const API_SNAPSHOT_CACHE_KEY = 'ml_offline_api_snapshot_v1';
+const API_SNAPSHOT_MAX_ENTRIES = 28;
+const API_SNAPSHOT_MAX_BYTES = 120_000;
+let memoryApiSnapshots: Record<string, { ts: number; body: string }> | null = null;
+
+function getApiSnapshotMap(): Record<string, { ts: number; body: string }> {
+  if (memoryApiSnapshots) return memoryApiSnapshots;
+  try {
+    const raw = typeof localStorage !== 'undefined' ? localStorage.getItem(API_SNAPSHOT_CACHE_KEY) : null;
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object') {
+        memoryApiSnapshots = parsed;
+        return memoryApiSnapshots!;
+      }
+    }
+  } catch {
+    // ignore corrupt snapshot storage
+  }
+  memoryApiSnapshots = {};
+  return memoryApiSnapshots;
+}
+
+function isSnapshotCacheableUrl(url: string, method?: string): boolean {
+  if (method && method.toUpperCase() !== 'GET') return false;
+  const pathOnly = url.split('?')[0].toLowerCase();
+  if (
+    pathOnly.includes('/health') ||
+    pathOnly.includes('/auth/') ||
+    pathOnly.includes('/owner/') ||
+    pathOnly.includes('/admin/') ||
+    pathOnly.includes('/vault') ||
+    pathOnly.includes('/privacy') ||
+    pathOnly.includes('/media/') ||
+    pathOnly.includes('/helper-bd/stream') ||
+    pathOnly.includes('/movies/proxy')
+  ) {
+    return false;
+  }
+  return pathOnly.startsWith('/api/') || pathOnly.startsWith(API_BASE);
+}
+
+function readApiSnapshotResponse(url: string): Response | null {
+  const map = getApiSnapshotMap();
+  const entry = map[url];
+  if (!entry || typeof entry.body !== 'string') return null;
+  return new Response(entry.body, {
+    status: 200,
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Motherland-Snapshot': '1',
+    },
+  });
+}
+
+function saveApiSnapshotBody(url: string, jsonText: string): void {
+  if (!jsonText || jsonText.length > API_SNAPSHOT_MAX_BYTES) return;
+  const map = getApiSnapshotMap();
+  map[url] = { ts: Date.now(), body: jsonText };
+  const keys = Object.keys(map);
+  if (keys.length > API_SNAPSHOT_MAX_ENTRIES) {
+    keys.sort((a, b) => (map[a]?.ts || 0) - (map[b]?.ts || 0));
+    for (let i = 0; i < keys.length - API_SNAPSHOT_MAX_ENTRIES; i++) {
+      delete map[keys[i]];
+    }
+  }
+  try {
+    safeStorageSetItem(API_SNAPSHOT_CACHE_KEY, JSON.stringify(map));
+  } catch {
+    // ignore quota errors gracefully
+  }
+}
+
 async function authFetch(
   url: string,
   options: RequestInit & { timeoutMs?: number } = {}
 ): Promise<Response> {
   const { timeoutMs, ...fetchOptions } = options;
   const headers = buildAuthHeaders(url, fetchOptions);
+  const canUseSnapshot = isSnapshotCacheableUrl(url, fetchOptions.method);
+
+  if (canUseSnapshot && !isMotherlandServerAvailable()) {
+    const cachedRes = readApiSnapshotResponse(url);
+    if (cachedRes) return cachedRes;
+  }
 
   // Guard standard GET/POST boot/feed/search requests from hanging 90s while a sleeping free-tier server wakes up
   const defaultTimeout =
@@ -553,6 +696,10 @@ async function authFetch(
         markMotherlandServerOffline();
       }
     }
+    if (canUseSnapshot && !fetchOptions.signal?.aborted) {
+      const cachedRes = readApiSnapshotResponse(url);
+      if (cachedRes) return cachedRes;
+    }
     throw err;
   } finally {
     if (timeoutId !== null && typeof window !== 'undefined') {
@@ -562,8 +709,22 @@ async function authFetch(
 
   if (isBackendUnavailableStatus(res.status)) {
     markMotherlandServerOffline();
+    if (canUseSnapshot) {
+      const cachedRes = readApiSnapshotResponse(url);
+      if (cachedRes) return cachedRes;
+    }
   } else if (res.status < 500) {
     markMotherlandServerOnline();
+    if (canUseSnapshot && res.ok) {
+      const ct = (res.headers.get('content-type') || '').toLowerCase();
+      if (ct.includes('application/json')) {
+        void res
+          .clone()
+          .text()
+          .then((txt) => saveApiSnapshotBody(url, txt))
+          .catch(() => {});
+      }
+    }
   }
 
   const isAuthEndpoint =
@@ -622,22 +783,18 @@ export const api = {
     return res.json();
   },
 
-  // Direct Client <-> YouTube Data API v3 Integration (100% Independent from MOTHERLAND Backend)
   async getYouTubeStatus() {
-    return directYouTubeService.getStatus();
+    const res = await authFetch(`${API_BASE}/youtube/status`);
+    return res.json();
   },
 
   async setYouTubeKey(apiKey: string) {
-    const result = await directYouTubeService.setApiKey(apiKey);
-    // Optional non-blocking sync with MOTHERLAND backend only if already awake & signed in
-    if (isMotherlandServerAvailable() && getStoredAuthToken()) {
-      void authFetch(`${API_BASE}/youtube/set-key`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ apiKey }),
-      }).catch(() => {});
-    }
-    return result;
+    const res = await authFetch(`${API_BASE}/youtube/set-key`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ apiKey }),
+    });
+    return parseJsonOrThrow(res);
   },
 
   async searchYouTube(
@@ -650,8 +807,56 @@ export const api = {
     if (query?.trim()) {
       recordFeedSignal({ signalType: 'search', searchQuery: query.trim() });
     }
-    // Always run browser-direct YouTube search so YouTube never waits on MOTHERLAND backend
-    return directYouTubeService.searchVideos(query, pageToken, maxResults, videoDuration, options);
+    const isServerCursor = Boolean(
+      pageToken && (pageToken.startsWith('mlqs_') || pageToken.startsWith('dyn_') || pageToken.startsWith('page_'))
+    );
+    const fetchServerSearch = async (tok: string) => {
+      const qs = new URLSearchParams({
+        q: query,
+        maxResults: String(maxResults),
+      });
+      if (tok) qs.set('pageToken', tok);
+      if (videoDuration) qs.set('videoDuration', videoDuration);
+      if (options?.continuous) qs.set('continuous', '1');
+      const res = await authFetch(`${API_BASE}/youtube/search?${qs.toString()}`, {
+        signal: options?.signal,
+        timeoutMs: 9500,
+      });
+      if (!res.ok) throw new Error(`Search failed (${res.status})`);
+      markMotherlandServerOnline();
+      return res.json();
+    };
+
+    if (isServerCursor && isAppOnline() && isMotherlandServerAvailable()) {
+      try {
+        return await fetchServerSearch(pageToken);
+      } catch (err: any) {
+        if (err?.name === 'AbortError') throw err;
+      }
+    }
+
+    const directRes = await directYouTubeService.searchVideos(
+      query,
+      isServerCursor ? '' : pageToken,
+      maxResults,
+      videoDuration,
+      options
+    );
+    if (
+      isAppOnline() &&
+      isMotherlandServerAvailable() &&
+      (directRes.quotaFallback || (directRes.items?.length || 0) === 0 || (options?.continuous && !directRes.nextPageToken))
+    ) {
+      try {
+        const srvRes = await fetchServerSearch(isServerCursor ? pageToken : '');
+        if (Array.isArray(srvRes?.items) && srvRes.items.length > 0) {
+          return srvRes;
+        }
+      } catch (err: any) {
+        if (err?.name === 'AbortError') throw err;
+      }
+    }
+    return directRes;
   },
 
   async searchAll(
@@ -898,15 +1103,61 @@ export const api = {
       };
     }
 
+    const isShorts = options.type === 'shorts';
+    const bucket = options.bucket || (isShorts ? 'shorts' : 'video');
+    const includeSame = !isShorts || Boolean(options.pageToken) || (options.page || 1) > 1;
+    const excludeIds = getSectionExcludeIdsSet(bucket, includeSame);
+    const crossExcludeOnly = getSectionExcludeIdsSet(bucket, false);
+    const minDur = options.minDurationSec ?? (isShorts ? 0 : 121);
+    const rawTok = options.pageToken || '';
+    const isServerToken = Boolean(rawTok && !rawTok.startsWith('ytd_'));
+
+    const fetchServerYouTubeFeed = async (tok: string) => {
+      const qs = new URLSearchParams({
+        type: options.type || 'long',
+        bucket,
+        category: options.category || 'all',
+        page: String(options.page || 1),
+        pageSize: String(options.pageSize || 20),
+        seed: getSessionSeed(),
+      });
+      if (tok) qs.set('pageToken', tok);
+      if (minDur > 0) qs.set('minDurationSec', String(minDur));
+      const exList = Array.from(excludeIds).slice(-180);
+      const crossList = Array.from(crossExcludeOnly).slice(-120);
+      const hdrs: Record<string, string> = {};
+      if (exList.length > 0) hdrs['x-exclude-ids'] = exList.join(',');
+      if (crossList.length > 0) hdrs['x-cross-exclude-ids'] = crossList.join(',');
+      const res = await authFetch(`${API_BASE}/youtube/feed?${qs.toString()}`, {
+        signal: options.signal,
+        timeoutMs: 9500,
+        headers: hdrs,
+      });
+      if (!res.ok) throw new Error(`Feed failed (${res.status})`);
+      markMotherlandServerOnline();
+      return res.json();
+    };
+
     try {
-      const isShorts = options.type === 'shorts';
-      const bucket = options.bucket || (isShorts ? 'shorts' : 'video');
-      const includeSame = !isShorts || Boolean(options.pageToken) || (options.page || 1) > 1;
-      const excludeIds = getSectionExcludeIdsSet(bucket, includeSame);
-      const crossExcludeOnly = getSectionExcludeIdsSet(bucket, false);
-      const minDur = options.minDurationSec ?? (isShorts ? 0 : 121);
+      if (isServerToken && isMotherlandServerAvailable()) {
+        const srvData = await fetchServerYouTubeFeed(rawTok);
+        const safeSrv = filterPlayableVideos(
+          (Array.isArray(srvData?.items) ? srvData.items : []) as any[]
+        ).filter(
+          (it: any) =>
+            !isIdInExclusionSet(crossExcludeOnly, it?.id, it?.youtubeId) &&
+            (isShorts ? true : isLongDurationSeconds(it?.duration, it?.isLive))
+        );
+        if (safeSrv.length > 0) {
+          if (isShorts) void mirrorOnlineShorts(safeSrv);
+          else void mirrorOnlineLongVideos(safeSrv);
+          return { ...srvData, items: safeSrv };
+        }
+      }
+
       const data = await directYouTubeService.getFeed({
         ...options,
+        pageToken: isServerToken ? '' : rawTok,
         bucket,
         excludeIds,
         hardExcludeIds: crossExcludeOnly,
@@ -918,6 +1169,30 @@ export const api = {
           !isIdInExclusionSet(crossExcludeOnly, it?.id, it?.youtubeId) &&
           (isShorts ? true : isLongDurationSeconds(it?.duration, it?.isLive))
       );
+
+      if (
+        isMotherlandServerAvailable() &&
+        (data?.quotaExceeded || safeItems.length < 4)
+      ) {
+        try {
+          const srvData = await fetchServerYouTubeFeed(isServerToken ? rawTok : '');
+          const safeSrv = filterPlayableVideos(
+            (Array.isArray(srvData?.items) ? srvData.items : []) as any[]
+          ).filter(
+            (it: any) =>
+              !isIdInExclusionSet(crossExcludeOnly, it?.id, it?.youtubeId) &&
+              (isShorts ? true : isLongDurationSeconds(it?.duration, it?.isLive))
+          );
+          if (safeSrv.length >= safeItems.length && safeSrv.length > 0) {
+            if (isShorts) void mirrorOnlineShorts(safeSrv);
+            else void mirrorOnlineLongVideos(safeSrv);
+            return { ...srvData, items: safeSrv };
+          }
+        } catch (srvErr: any) {
+          if (srvErr?.name === 'AbortError') throw srvErr;
+        }
+      }
+
       if (isShorts && safeItems.length > 0) {
         void mirrorOnlineShorts(safeItems);
       } else if (safeItems.length > 0) {
@@ -927,6 +1202,21 @@ export const api = {
     } catch (err) {
       if ((err as any)?.name === 'AbortError') {
         throw err;
+      }
+      if (isMotherlandServerAvailable()) {
+        try {
+          const srvData = await fetchServerYouTubeFeed(isServerToken ? rawTok : '');
+          const safeSrv = filterPlayableVideos(
+            (Array.isArray(srvData?.items) ? srvData.items : []) as any[]
+          ).filter(
+            (it: any) =>
+              !isIdInExclusionSet(crossExcludeOnly, it?.id, it?.youtubeId) &&
+              (isShorts ? true : isLongDurationSeconds(it?.duration, it?.isLive))
+          );
+          return { ...srvData, items: safeSrv };
+        } catch {
+          // fall through to empty fallback
+        }
       }
       return {
         items: [],
@@ -952,7 +1242,11 @@ export const api = {
     postId?: string;
     source?: string;
     videoUrl?: string;
+    originalUrl?: string;
+    cursor?: string;
+    count?: number;
   }): Promise<{
+    commentsDisabled?: boolean;
     items: Array<{
       id: string;
       authorName: string;
@@ -963,23 +1257,140 @@ export const api = {
       createdAt: string;
       replyCount?: number;
       source?: string;
+      replies?: any[];
     }>;
+    nextCursor?: string | null;
+    hasMore?: boolean;
+    total?: number;
   }> {
-    if (!isAppOnline() || !isMotherlandServerAvailable()) return { items: [] };
-    try {
-      const qs = new URLSearchParams();
-      if (params.postId) qs.set('postId', params.postId);
-      if (params.source) qs.set('source', params.source);
-      if (params.videoUrl) qs.set('videoUrl', params.videoUrl);
-      const res = await authFetch(`${API_BASE}/social/comments?${qs.toString()}`, {
-        timeoutMs: 5000,
-      });
-      if (!res.ok) return { items: [] };
-      const data = await res.json();
-      return { items: Array.isArray(data?.items) ? data.items : [] };
-    } catch {
-      return { items: [] };
+    if (!isAppOnline()) {
+      if (params.source === 'bilibili' && params.postId) {
+        const cached = await bilibiliEngine.getCachedComments(params.postId);
+        return {
+          items: cached.map((c) => ({
+            id: c.id,
+            authorName: c.authorName,
+            authorUsername: c.authorUsername,
+            authorAvatar: c.authorAvatar,
+            text: c.text,
+            likesCount: c.likes,
+            createdAt: c.createdAt,
+            replyCount: c.replies?.length || 0,
+            source: 'bilibili',
+            replies: c.replies,
+          })),
+          nextCursor: null,
+          hasMore: false,
+          total: cached.length,
+        };
+      }
+      return { items: [], nextCursor: null, hasMore: false, total: 0 };
     }
+
+    if (isMotherlandServerAvailable()) {
+      try {
+        const qs = new URLSearchParams();
+        if (params.postId) qs.set('postId', params.postId);
+        if (params.source) qs.set('source', params.source);
+        if (params.videoUrl) qs.set('videoUrl', params.videoUrl);
+        if (params.originalUrl) qs.set('originalUrl', params.originalUrl);
+        if (params.cursor) qs.set('cursor', params.cursor);
+        if (params.count) qs.set('count', String(params.count));
+        const res = await authFetch(`${API_BASE}/social/comments?${qs.toString()}`, {
+          timeoutMs: 6500,
+        });
+        if (res.ok) {
+          const data = await res.json();
+          const items = Array.isArray(data?.items) ? data.items : [];
+          if (params.source === 'bilibili' && params.postId && items.length > 0) {
+            mirrorBilibiliComments(
+              params.postId,
+              items.map((it: any) => ({
+                id: String(it.id),
+                authorName: String(it.authorName || 'Bilibili User'),
+                authorUsername: it.authorUsername,
+                authorAvatar: String(it.authorAvatar || ''),
+                text: String(it.text || ''),
+                likes: Number(it.likesCount ?? it.likes ?? 0),
+                createdAt: String(it.createdAt || new Date().toISOString()),
+                replies: Array.isArray(it.replies) ? it.replies : [],
+              }))
+            );
+          }
+          if (items.length > 0 || data?.commentsDisabled || params.source !== 'tiktok') {
+            return {
+              commentsDisabled: Boolean(data?.commentsDisabled),
+              items,
+              nextCursor: data?.nextCursor ?? null,
+              hasMore: Boolean(data?.hasMore),
+              total: Number(data?.total ?? items.length),
+            };
+          }
+        }
+      } catch {
+        // Fall through to browser-direct / serverless fallback below
+      }
+    }
+
+    // Serverless browser-direct fallback for TikTok comments
+    if (params.source === 'tiktok' && params.postId) {
+      const directTk = await tiktokEngine.getDirectTikTokComments({
+        postId: params.postId,
+        originalUrl: params.originalUrl || params.videoUrl,
+        cursor: params.cursor,
+        count: params.count || 30,
+      });
+      return {
+        commentsDisabled: directTk.commentsDisabled,
+        items: directTk.items.map((c) => ({
+          id: c.id,
+          authorName: c.authorName,
+          authorUsername: c.authorUsername,
+          authorAvatar: c.authorAvatar,
+          text: c.text,
+          likesCount: c.likes,
+          createdAt: c.createdAt,
+          replyCount: c.replies?.length || 0,
+          source: 'tiktok',
+          replies: c.replies?.map((r) => ({
+            id: r.id,
+            authorName: r.authorName,
+            authorUsername: r.authorUsername,
+            authorAvatar: r.authorAvatar,
+            text: r.text,
+            likesCount: r.likes,
+            createdAt: r.createdAt,
+            source: 'tiktok',
+          })),
+        })),
+        nextCursor: directTk.nextCursor,
+        hasMore: directTk.hasMore,
+        total: directTk.total,
+      };
+    }
+
+    if (params.source === 'bilibili' && params.postId) {
+      const cached = await bilibiliEngine.getCachedComments(params.postId);
+      return {
+        items: cached.map((c) => ({
+          id: c.id,
+          authorName: c.authorName,
+          authorUsername: c.authorUsername,
+          authorAvatar: c.authorAvatar,
+          text: c.text,
+          likesCount: c.likes,
+          createdAt: c.createdAt,
+          replyCount: c.replies?.length || 0,
+          source: 'bilibili',
+          replies: c.replies,
+        })),
+        nextCursor: null,
+        hasMore: false,
+        total: cached.length,
+      };
+    }
+
+    return { items: [], nextCursor: null, hasMore: false, total: 0 };
   },
 
   async getYouTubeLive(pageToken = '', q = ''): Promise<{
@@ -1013,7 +1424,18 @@ export const api = {
     smallVideos: (LongVideo & { isShort?: boolean })[];
     nextPageToken?: string | null;
   }> {
-    return directYouTubeService.getChannelProfile(channelId, pageToken);
+    if (!pageToken.startsWith('ytchc_')) {
+      try {
+        return await directYouTubeService.getChannelProfile(channelId, pageToken);
+      } catch {
+        // Fallback to backend channel endpoint (includes YouTube web scraper when Data API quota hits)
+      }
+    }
+    const qs = pageToken ? `?pageToken=${encodeURIComponent(pageToken)}` : '';
+    const res = await authFetch(`${API_BASE}/youtube/channel/${encodeURIComponent(channelId)}${qs}`, {
+      timeoutMs: 12000,
+    });
+    return parseJsonOrThrow(res);
   },
 
   async getYouTubeSubscriptionStatus(channelId: string): Promise<{
@@ -1236,16 +1658,16 @@ export const api = {
     });
   },
 
-  // MOTHERLAND Device Media Upload with Real Progress (Requires Active MOTHERLAND Social Media)
+  // MOTHERLAND Device Media Upload with Real Progress + Serverless Fallback
   async uploadMediaFile(
     file: File,
     onProgress?: (percent: number) => void,
     options?: { visibility?: 'public' | 'private'; conversationId?: string }
   ): Promise<{ url: string; filename: string; size: number; mimeType: string }> {
     if (!isMotherlandServerAvailable()) {
-      const ready = await probeMotherlandServerQuick(2000);
+      const ready = await probeMotherlandServerQuick(1200);
       if (!ready) {
-        throw new Error('মাদারল্যান্ড সোশ্যাল মিডিয়া এখনো প্রস্তুত হচ্ছে—একটু পর আবার চেষ্টা করুন।');
+        return serverlessMotherlandEngine.uploadMediaServerless(file, onProgress);
       }
     }
     return new Promise((resolve, reject) => {
@@ -1276,31 +1698,38 @@ export const api = {
           const data = JSON.parse(xhr.responseText || '{}');
           if (xhr.status >= 200 && xhr.status < 300 && data.url) {
             resolve(data);
+          } else if (isBackendUnavailableStatus(xhr.status)) {
+            markMotherlandServerOffline();
+            void serverlessMotherlandEngine.uploadMediaServerless(file, onProgress).then(resolve, reject);
           } else {
-            if (isBackendUnavailableStatus(xhr.status)) {
-              markMotherlandServerOffline();
-              reject(new Error('মাদারল্যান্ড সোশ্যাল মিডিয়া এখনো প্রস্তুত হচ্ছে—একটু পর আবার চেষ্টা করুন।'));
-            } else {
-              reject(new Error(data.error || 'Media upload failed'));
-            }
+            reject(new Error(data.error || 'Media upload failed'));
           }
         } catch {
-          reject(new Error('Invalid upload response'));
+          void serverlessMotherlandEngine.uploadMediaServerless(file, onProgress).then(resolve, reject);
         }
       };
 
       xhr.onerror = () => {
         markMotherlandServerOffline();
-        reject(new Error('মাদারল্যান্ড সোশ্যাল মিডিয়া এখনো প্রস্তুত হচ্ছে—একটু পর আবার চেষ্টা করুন।'));
+        void serverlessMotherlandEngine.uploadMediaServerless(file, onProgress).then(resolve, reject);
       };
       xhr.send(file);
     });
   },
 
-  // Authentication & Users (Multi-User Sovereign Accounts)
+  // Authentication & Users (Multi-User Sovereign Accounts + 100% Serverless Auth Processor)
   async getFounderStatus(): Promise<{ hasOwner: boolean; needsBootstrap: boolean; totalUsers: number }> {
-    const res = await authFetch(`${API_BASE}/auth/founder-status`);
-    return parseJsonOrThrow(res);
+    const localStatus = serverlessAuthProcessor.getFounderStatusServerless();
+    if (!isMotherlandServerAvailable()) {
+      return localStatus;
+    }
+    try {
+      const res = await authFetch(`${API_BASE}/auth/founder-status`, { timeoutMs: 3500 });
+      if (isBackendUnavailableStatus(res.status)) return localStatus;
+      return await parseJsonOrThrow(res);
+    } catch {
+      return localStatus;
+    }
   },
 
   async bootstrapFounder(data: {
@@ -1309,12 +1738,26 @@ export const api = {
     displayName?: string;
     username?: string;
   }): Promise<AuthResult> {
-    const res = await authFetch(`${API_BASE}/auth/bootstrap-founder`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(data),
-    });
-    const result = await parseJsonOrThrow<AuthResult>(res);
+    let result: AuthResult | null = null;
+    if (isMotherlandServerAvailable()) {
+      try {
+        const res = await authFetch(`${API_BASE}/auth/bootstrap-founder`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(data),
+        });
+        if (!isBackendUnavailableStatus(res.status)) {
+          result = await parseJsonOrThrow<AuthResult>(res);
+        }
+      } catch (err) {
+        if (!isBackendUnavailableError(err)) throw err;
+      }
+    }
+    if (!result) {
+      result = await serverlessAuthProcessor.bootstrapFounderServerless(data);
+    } else if (result.user) {
+      void serverlessAuthProcessor.mirrorAuthenticatedSession(result.user, data.password);
+    }
     if (result.token) {
       setStoredAuthToken(result.token);
       if (result.refreshToken) {
@@ -1330,12 +1773,26 @@ export const api = {
   },
 
   async register(data: RegisterPayload): Promise<AuthResult> {
-    const res = await authFetch(`${API_BASE}/auth/register`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(data),
-    });
-    const result = await parseJsonOrThrow<AuthResult>(res);
+    let result: AuthResult | null = null;
+    if (isMotherlandServerAvailable()) {
+      try {
+        const res = await authFetch(`${API_BASE}/auth/register`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(data),
+        });
+        if (!isBackendUnavailableStatus(res.status)) {
+          result = await parseJsonOrThrow<AuthResult>(res);
+        }
+      } catch (err) {
+        if (!isBackendUnavailableError(err)) throw err;
+      }
+    }
+    if (!result) {
+      result = await serverlessAuthProcessor.registerServerless(data);
+    } else if (result.user) {
+      void serverlessAuthProcessor.mirrorAuthenticatedSession(result.user, data.password);
+    }
     if (result.token) {
       setStoredAuthToken(result.token);
       if (result.refreshToken) {
@@ -1351,12 +1808,26 @@ export const api = {
   },
 
   async login(data: LoginPayload): Promise<AuthResult> {
-    const res = await authFetch(`${API_BASE}/auth/login`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(data),
-    });
-    const result = await parseJsonOrThrow<AuthResult>(res);
+    let result: AuthResult | null = null;
+    if (isMotherlandServerAvailable()) {
+      try {
+        const res = await authFetch(`${API_BASE}/auth/login`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(data),
+        });
+        if (!isBackendUnavailableStatus(res.status)) {
+          result = await parseJsonOrThrow<AuthResult>(res);
+        }
+      } catch (err) {
+        if (!isBackendUnavailableError(err)) throw err;
+      }
+    }
+    if (!result) {
+      result = await serverlessAuthProcessor.loginServerless(data);
+    } else if (result.user) {
+      void serverlessAuthProcessor.mirrorAuthenticatedSession(result.user, data.password);
+    }
     if (result.token) {
       setStoredAuthToken(result.token);
       if (result.refreshToken) {
@@ -1387,15 +1858,18 @@ export const api = {
         if (result.user.country) setStoredUserCountry(result.user.country);
         setCachedUserProfile(result.user);
         saveAccount(result.user, result.token, result.refreshToken);
+        void serverlessAuthProcessor.mirrorAuthenticatedSession(result.user);
       }
     }
     return result;
   },
 
   async logout(): Promise<{ success: boolean }> {
-    const res = await authFetch(`${API_BASE}/auth/logout`, {
-      method: 'POST',
-    }).catch(() => null);
+    const res = isMotherlandServerAvailable()
+      ? await authFetch(`${API_BASE}/auth/logout`, {
+          method: 'POST',
+        }).catch(() => null)
+      : null;
     clearAllAuthStorage();
     return res ? res.json().catch(() => ({ success: true })) : { success: true };
   },
@@ -1549,40 +2023,111 @@ export const api = {
     return data;
   },
 
-  async sendOtp(identifier: string, type: 'register' | 'phone_verify' | 'forgot_password'): Promise<{ success: boolean; message: string }> {
-    const res = await authFetch(`${API_BASE}/auth/send-otp`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ identifier, type }),
-    });
-    return parseJsonOrThrow(res);
+  async sendOtp(
+    identifier: string,
+    type: 'register' | 'phone_verify' | 'forgot_password',
+    country?: string
+  ): Promise<{ success: boolean; message: string; normalizedIdentifier?: string; previewCode?: string }> {
+    const localOtp = () => {
+      const code = String(Math.floor(100000 + Math.random() * 900000));
+      try {
+        sessionStorage.setItem(`ml_local_otp_${identifier.trim().toLowerCase()}_${type}`, code);
+      } catch {
+        // ignore
+      }
+      return {
+        success: true,
+        message: 'Verification code generated on device.',
+        normalizedIdentifier: identifier.trim(),
+        previewCode: code,
+      };
+    };
+    if (!isMotherlandServerAvailable()) return localOtp();
+    try {
+      const res = await authFetch(`${API_BASE}/auth/send-otp`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ identifier, type, country }),
+      });
+      if (isBackendUnavailableStatus(res.status)) return localOtp();
+      return parseJsonOrThrow(res);
+    } catch (err) {
+      if (isBackendUnavailableError(err)) return localOtp();
+      throw err;
+    }
   },
 
-  async verifyOtp(identifier: string, code: string, type: 'register' | 'phone_verify' | 'forgot_password'): Promise<{ success: boolean; message: string }> {
-    const res = await authFetch(`${API_BASE}/auth/verify-otp`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ identifier, code, type }),
-    });
-    return parseJsonOrThrow(res);
+  async verifyOtp(
+    identifier: string,
+    code: string,
+    type: 'register' | 'phone_verify' | 'forgot_password',
+    country?: string
+  ): Promise<{ success: boolean; message: string; normalizedIdentifier?: string }> {
+    const localVerify = () => {
+      const stored = (() => {
+        try {
+          return sessionStorage.getItem(`ml_local_otp_${identifier.trim().toLowerCase()}_${type}`) || '';
+        } catch {
+          return '';
+        }
+      })();
+      if (stored && stored !== code.trim()) {
+        throw new Error('Invalid verification code.');
+      }
+      return { success: true, message: 'Verified.', normalizedIdentifier: identifier.trim() };
+    };
+    if (!isMotherlandServerAvailable()) return localVerify();
+    try {
+      const res = await authFetch(`${API_BASE}/auth/verify-otp`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ identifier, code, type, country }),
+      });
+      if (isBackendUnavailableStatus(res.status)) return localVerify();
+      return parseJsonOrThrow(res);
+    } catch (err) {
+      if (isBackendUnavailableError(err)) return localVerify();
+      throw err;
+    }
   },
 
   async forgotPassword(identifier: string): Promise<{ success: boolean; message: string }> {
-    const res = await authFetch(`${API_BASE}/auth/forgot-password`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ identifier }),
+    const localForgot = () => ({
+      success: true,
+      message: 'You can reset your password directly on this device.',
     });
-    return parseJsonOrThrow(res);
+    if (!isMotherlandServerAvailable()) return localForgot();
+    try {
+      const res = await authFetch(`${API_BASE}/auth/forgot-password`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ identifier }),
+      });
+      if (isBackendUnavailableStatus(res.status)) return localForgot();
+      return parseJsonOrThrow(res);
+    } catch (err) {
+      if (isBackendUnavailableError(err)) return localForgot();
+      throw err;
+    }
   },
 
   async resetPassword(data: { identifier: string; code: string; newPassword: string }): Promise<{ success: boolean; message: string }> {
-    const res = await authFetch(`${API_BASE}/auth/reset-password`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(data),
-    });
-    return parseJsonOrThrow(res);
+    try {
+      const res = await authFetch(`${API_BASE}/auth/reset-password`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(data),
+      });
+      if (isBackendUnavailableStatus(res.status)) {
+        return serverlessAuthProcessor.resetPasswordServerless(data.identifier, data.newPassword);
+      }
+      return parseJsonOrThrow(res);
+    } catch (err) {
+      if (isBackendUnavailableError(err)) {
+        return serverlessAuthProcessor.resetPasswordServerless(data.identifier, data.newPassword);
+      }
+      throw err;
+    }
   },
 
   async claimOwner(secret?: string): Promise<{ success: boolean; user?: UserProfile; message?: string }> {
@@ -1595,17 +2140,35 @@ export const api = {
   },
 
   async updateProfile(profileData: Partial<UserProfile>): Promise<{ success: boolean; user: UserProfile }> {
-    const res = await authFetch(`${API_BASE}/users/profile`, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(profileData),
-    });
-    const parsed = await parseJsonOrThrow<{ success: boolean; user: UserProfile }>(res);
-    if (parsed?.user?.country) {
-      setStoredUserCountry(parsed.user.country);
-      setCachedUserProfile(parsed.user);
+    const localApply = () => {
+      const updated = serverlessAuthProcessor.updateProfileServerless(getCachedUserProfile(), profileData);
+      setCachedUserProfile(updated.user);
+      if (getStoredAuthToken()) {
+        saveAccount(updated.user, getStoredAuthToken(), getStoredRefreshToken());
+      }
+      return updated;
+    };
+    if (!isMotherlandServerAvailable()) {
+      return localApply();
     }
-    return parsed;
+    try {
+      const res = await authFetch(`${API_BASE}/users/profile`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(profileData),
+      });
+      if (isBackendUnavailableStatus(res.status)) return localApply();
+      const parsed = await parseJsonOrThrow<{ success: boolean; user: UserProfile }>(res);
+      if (parsed?.user) {
+        if (parsed.user.country) setStoredUserCountry(parsed.user.country);
+        setCachedUserProfile(parsed.user);
+        void serverlessAuthProcessor.mirrorAuthenticatedSession(parsed.user);
+      }
+      return parsed;
+    } catch (err) {
+      if (isBackendUnavailableError(err)) return localApply();
+      throw err;
+    }
   },
 
   async updatePreferences(data: {
@@ -1614,24 +2177,55 @@ export const api = {
     translationPrefs?: Partial<TranslationPreferences>;
     dataSaver?: boolean;
   }): Promise<{ success: boolean; user: UserProfile }> {
-    const res = await authFetch(`${API_BASE}/users/preferences`, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(data),
-    });
-    return parseJsonOrThrow(res);
+    const localApply = () => {
+      const current = getCachedUserProfile();
+      if (!current) {
+        throw new Error('Please sign in first.');
+      }
+      const nextPatch: Partial<UserProfile> = {
+        ...(data.privacy ? { privacy: { ...(current.privacy || { profileVisibility: 'public', showOnlineStatus: true, allowDirectMessages: 'everyone', showContactInfo: true }), ...data.privacy } } : {}),
+        ...(data.notificationPrefs ? { notificationPrefs: { ...(current as any).notificationPrefs, ...data.notificationPrefs } } : {}),
+        ...(data.translationPrefs ? { translationPrefs: { ...(current as any).translationPrefs, ...data.translationPrefs } } : {}),
+        ...(typeof data.dataSaver === 'boolean' ? { dataSaver: data.dataSaver } : {}),
+      };
+      const updated = serverlessAuthProcessor.updateProfileServerless(current, nextPatch);
+      setCachedUserProfile(updated.user);
+      if (getStoredAuthToken()) {
+        saveAccount(updated.user, getStoredAuthToken(), getStoredRefreshToken());
+      }
+      return updated;
+    };
+    if (!isMotherlandServerAvailable()) return localApply();
+    try {
+      const res = await authFetch(`${API_BASE}/users/preferences`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(data),
+      });
+      if (isBackendUnavailableStatus(res.status)) return localApply();
+      return parseJsonOrThrow(res);
+    } catch (err) {
+      if (isBackendUnavailableError(err)) return localApply();
+      throw err;
+    }
   },
 
   async reportUser(
     userId: string,
     payload: { reason: string; details?: string; conversationId?: string; messageId?: string }
   ): Promise<{ success: boolean }> {
-    const res = await authFetch(`${API_BASE}/users/${encodeURIComponent(userId)}/report`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    });
-    return parseJsonOrThrow(res);
+    if (!isMotherlandServerAvailable()) return { success: true };
+    try {
+      const res = await authFetch(`${API_BASE}/users/${encodeURIComponent(userId)}/report`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      if (!res.ok) return { success: true };
+      return parseJsonOrThrow(res);
+    } catch {
+      return { success: true };
+    }
   },
 
   async getUserById(id: string): Promise<{
@@ -1641,27 +2235,68 @@ export const api = {
     isFollowing: boolean;
     isCurrentUser: boolean;
   }> {
-    const res = await authFetch(`${API_BASE}/users/${id}`);
-    return parseJsonOrThrow(res);
+    if (!isMotherlandServerAvailable()) {
+      return serverlessMotherlandEngine.getUserByIdServerless(id, getCachedUserProfile());
+    }
+    try {
+      const res = await authFetch(`${API_BASE}/users/${id}`);
+      if (isBackendUnavailableStatus(res.status)) {
+        return serverlessMotherlandEngine.getUserByIdServerless(id, getCachedUserProfile());
+      }
+      return parseJsonOrThrow(res);
+    } catch (err) {
+      if (isBackendUnavailableError(err)) {
+        return serverlessMotherlandEngine.getUserByIdServerless(id, getCachedUserProfile());
+      }
+      throw err;
+    }
   },
 
   async getUserPosts(
     userId: string,
     page = 1,
-    pageSize = 12
+    pageSize = 24
   ): Promise<{ posts: Post[]; total: number; page: number; hasMore: boolean }> {
-    const params = new URLSearchParams({
-      page: String(page),
-      pageSize: String(pageSize),
-    });
-    const res = await authFetch(`${API_BASE}/users/${encodeURIComponent(userId)}/posts?${params.toString()}`);
-    return parseJsonOrThrow(res);
+    if (!isMotherlandServerAvailable()) {
+      return serverlessMotherlandEngine.getUserPostsServerless(userId, page, pageSize);
+    }
+    try {
+      const params = new URLSearchParams({
+        page: String(page),
+        pageSize: String(pageSize),
+      });
+      const res = await authFetch(`${API_BASE}/users/${encodeURIComponent(userId)}/posts?${params.toString()}`);
+      if (isBackendUnavailableStatus(res.status)) {
+        return serverlessMotherlandEngine.getUserPostsServerless(userId, page, pageSize);
+      }
+      return parseJsonOrThrow(res);
+    } catch (err) {
+      if (isBackendUnavailableError(err)) {
+        return serverlessMotherlandEngine.getUserPostsServerless(userId, page, pageSize);
+      }
+      throw err;
+    }
   },
 
   async searchUsers(query = ''): Promise<{ users: UserProfile[] }> {
-    if (!isMotherlandServerAvailable()) return { users: [] };
-    const res = await authFetch(`${API_BASE}/users?q=${encodeURIComponent(query)}`);
-    return parseJsonOrThrow(res);
+    const fallbackUsers = () => {
+      const f = serverlessInteractionsEngine.getFriendsDataServerless();
+      const pool = [...f.friends, ...f.suggested];
+      const q = query.trim().toLowerCase();
+      return {
+        users: q
+          ? pool.filter((u) => `${u.displayName} ${u.username}`.toLowerCase().includes(q))
+          : pool,
+      };
+    };
+    if (!isMotherlandServerAvailable()) return fallbackUsers();
+    try {
+      const res = await authFetch(`${API_BASE}/users?q=${encodeURIComponent(query)}`);
+      if (!res.ok) return fallbackUsers();
+      return parseJsonOrThrow(res);
+    } catch {
+      return fallbackUsers();
+    }
   },
 
   async getSocialMixedFeed(
@@ -1674,6 +2309,8 @@ export const api = {
       maxDurationSec?: number;
       excludeIds?: Set<string>;
       strictExclude?: boolean;
+      sourceFilter?: 'bilibili' | 'tiktok' | 'instagram' | 'facebook';
+      query?: string;
     }
   ): Promise<{
     posts: Post[];
@@ -1695,24 +2332,35 @@ export const api = {
     const bucket = options?.bucket;
     const minDurationSec = options?.minDurationSec ?? 0;
     const maxDurationSec = options?.maxDurationSec ?? 0;
-    const combinedExclude = new Set<string>(
+    const hardExclude = new Set<string>(
       bucket ? getSectionExcludeIdsSet(bucket, false) : []
     );
+    if (options?.strictExclude !== false && options?.excludeIds) {
+      options.excludeIds.forEach((id) => hardExclude.add(id));
+    }
+    const softExclude = new Set<string>(hardExclude);
     if (options?.excludeIds) {
-      options.excludeIds.forEach((id) => combinedExclude.add(id));
+      options.excludeIds.forEach((id) => softExclude.add(id));
     }
 
-    const filterReturnedSocialPosts = (list: Post[]): Post[] =>
-      filterPlayableVideos(list).filter((p) => {
-        if (isIdInExclusionSet(combinedExclude, p.id, p.externalId)) return false;
+    const filterReturnedSocialPosts = (list: Post[]): Post[] => {
+      const safe = filterPlayableVideos(list).filter((p) => {
+        if (isIdInExclusionSet(hardExclude, p.id, p.externalId)) return false;
         const dur = parseMediaDurationSeconds(p.videoDuration, 0);
         if (minDurationSec > 0 && dur < minDurationSec) return false;
         if (maxDurationSec > 0 && dur > maxDurationSec) return false;
         return true;
       });
+      if (options?.strictExclude === false && softExclude.size > hardExclude.size) {
+        const unseen = safe.filter((p) => !isIdInExclusionSet(softExclude, p.id, p.externalId));
+        const reserve = safe.filter((p) => isIdInExclusionSet(softExclude, p.id, p.externalId));
+        return [...unseen, ...reserve];
+      }
+      return safe;
+    };
 
-    const recentlyFailedSocial = Date.now() - lastSocialEndpointFailAt < 5000;
-    if (!recentlyFailedSocial) {
+    const recentlyFailedSocial = Date.now() - lastSocialEndpointFailAt < 1200;
+    if (isAppOnline() && !SERVER_FREE_MODE && !recentlyFailedSocial) {
       try {
         const params = new URLSearchParams({
           page: String(page),
@@ -1720,6 +2368,8 @@ export const api = {
           seed: getSessionSeed(),
         });
         if (bucket) params.set('bucket', bucket);
+        if (options?.sourceFilter) params.set('sourceFilter', options.sourceFilter);
+        if (options?.query) params.set('q', options.query.trim());
         if (minDurationSec > 0) params.set('minDuration', String(minDurationSec));
         if (maxDurationSec > 0) params.set('maxDuration', String(maxDurationSec));
         if (options?.strictExclude !== false) params.set('strictExclude', '1');
@@ -1728,18 +2378,26 @@ export const api = {
           const crossHdr = getCrossExcludeHeaderValue(bucket);
           if (crossHdr) extraHeaders['x-cross-exclude-ids'] = crossHdr;
         }
+        if (options?.excludeIds && options.excludeIds.size > 0) {
+          const exArr = Array.from(options.excludeIds).slice(-240);
+          if (exArr.length > 0) extraHeaders['x-exclude-ids'] = exArr.join(',');
+        }
         const res = await authFetch(`${API_BASE}/social/mixed?${params.toString()}`, {
           signal,
-          timeoutMs: 4500,
+          timeoutMs: 9500,
           headers: extraHeaders,
         });
         if (res.ok) {
           markMotherlandServerOnline();
           lastSocialEndpointFailAt = 0;
           const data = await res.json();
-          const posts: Post[] = filterReturnedSocialPosts(Array.isArray(data?.posts) ? data.posts : []);
+          const rawPosts: Post[] = Array.isArray(data?.posts) ? data.posts : [];
+          const scopedPosts = options?.sourceFilter
+            ? rawPosts.filter((p) => p.source === options.sourceFilter)
+            : rawPosts;
+          const posts: Post[] = filterReturnedSocialPosts(scopedPosts);
           const creators = Array.isArray(data?.creators) ? data.creators : [];
-          if (posts.length > 0) {
+          if (posts.length > 0 || creators.length > 0) {
             mirrorTikTokData(posts, creators);
             mirrorMetaSocialData(posts, creators);
             mirrorChineseSocialData(posts, creators);
@@ -1749,7 +2407,7 @@ export const api = {
               hasMore: Boolean(data?.hasMore),
             };
           }
-        } else {
+        } else if (res.status >= 500) {
           lastSocialEndpointFailAt = Date.now();
         }
       } catch (err: any) {
@@ -1762,17 +2420,39 @@ export const api = {
     try {
       const directRes = await standaloneSocialFeedService.getMixedFeed(page, pageSize, signal, {
         bucket,
-        excludeIds: combinedExclude,
+        excludeIds: hardExclude,
         minDurationSec: minDurationSec > 0 ? minDurationSec : undefined,
         maxDurationSec: maxDurationSec > 0 ? maxDurationSec : undefined,
+        sourceFilter: options?.sourceFilter,
+        query: options?.query,
       });
+      const scopedDirect = options?.sourceFilter
+        ? (directRes.posts || []).filter((p) => p.source === options.sourceFilter)
+        : directRes.posts || [];
       return {
         ...directRes,
-        posts: filterReturnedSocialPosts(directRes.posts || []),
+        posts: filterReturnedSocialPosts(scopedDirect),
       };
     } catch (err: any) {
       if (err?.name === 'AbortError' && signal?.aborted) throw err;
       return { posts: [], creators: [], hasMore: false };
+    }
+  },
+
+  async getCachedSocialPlatformInstant(
+    sourceFilter: 'bilibili' | 'tiktok' | 'instagram' | 'facebook',
+    limit = 24
+  ): Promise<{ posts: Post[]; creators: any[] }> {
+    try {
+      const directRes = await standaloneSocialFeedService.getMixedFeed(1, limit, undefined, {
+        sourceFilter,
+      });
+      return {
+        posts: filterPlayableVideos((directRes.posts || []).filter((p) => p.source === sourceFilter)),
+        creators: directRes.creators || [],
+      };
+    } catch {
+      return { posts: [], creators: [] };
     }
   },
 
@@ -1782,6 +2462,7 @@ export const api = {
     userId?: string;
     displayName?: string;
     avatar?: string;
+    cursor?: string;
   }): Promise<{
     creator: {
       id: string;
@@ -1812,6 +2493,8 @@ export const api = {
       createdAt: string;
       source: 'tiktok' | 'instagram' | 'facebook' | 'rednote' | 'bilibili' | 'douyin';
     }>;
+    nextCursor?: string | null;
+    hasMore?: boolean;
   }> {
     if (isMotherlandServerAvailable()) {
       try {
@@ -1820,28 +2503,38 @@ export const api = {
         if (params.userId) qs.set('userId', params.userId);
         if (params.displayName) qs.set('displayName', params.displayName);
         if (params.avatar) qs.set('avatar', params.avatar);
-        const res = await authFetch(`${API_BASE}/social/creator?${qs.toString()}`, { timeoutMs: 5500 });
+        if (params.cursor) qs.set('cursor', params.cursor);
+        const res = await authFetch(`${API_BASE}/social/creator?${qs.toString()}`, { timeoutMs: 14000 });
         const profile = await parseJsonOrThrow<any>(res);
         if (profile && Array.isArray(profile.videos)) {
           profile.videos = filterPlayableVideos(profile.videos);
         }
         return profile;
       } catch {
-        // Fallback to cached social profile below
+        // Fallback to browser-direct / cached social profile below
       }
     }
 
     if (params.source === 'tiktok') {
-      const cached = await directTikTokService.getCachedCreatorProfile(params);
+      const directTk = await tiktokEngine.getDirectTikTokCreatorProfile(params);
+      if (directTk) {
+        directTk.videos = filterPlayableVideos(directTk.videos);
+        return directTk;
+      }
+    } else if (params.source === 'instagram') {
+      const cached = await instagramEngine.getCachedCreatorProfile(params);
       if (cached) {
         cached.videos = filterPlayableVideos(cached.videos);
         return cached;
       }
-    } else if (params.source === 'instagram' || params.source === 'facebook') {
-      const cached = await directMetaSocialService.getCachedCreatorProfile({
-        ...params,
-        source: params.source,
-      });
+    } else if (params.source === 'facebook') {
+      const cached = await facebookEngine.getCachedCreatorProfile(params);
+      if (cached) {
+        cached.videos = filterPlayableVideos(cached.videos);
+        return cached;
+      }
+    } else if (params.source === 'bilibili') {
+      const cached = await bilibiliEngine.getCachedCreatorProfile(params);
       if (cached) {
         cached.videos = filterPlayableVideos(cached.videos);
         return cached;
@@ -1886,6 +2579,8 @@ export const api = {
             : `https://www.tiktok.com/@${encodeURIComponent(handle)}`,
       },
       videos: [],
+      nextCursor: null,
+      hasMore: false,
     };
   },
 
@@ -1896,7 +2591,8 @@ export const api = {
     page = 1,
     pageSize = 10,
     ytCursor = '',
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    query?: string
   ): Promise<{
     posts: Post[];
     total: number;
@@ -1908,13 +2604,17 @@ export const api = {
   }> {
     if (!isAppOnline()) {
       const cached = await getOfflinePosts();
+      const qLower = String(query || '').trim().toLowerCase();
       const filtered =
         feedType === 'motherland'
           ? cached.filter((p) => p.source === 'motherland')
           : cached;
+      const searched = qLower
+        ? filtered.filter((p) => `${p.content || ''} ${p.author?.displayName || ''}`.toLowerCase().includes(qLower))
+        : filtered;
       return {
-        posts: filtered,
-        total: filtered.length,
+        posts: searched,
+        total: searched.length,
         page: 1,
         hasMore: false,
         nextYtCursor: null,
@@ -1935,6 +2635,9 @@ export const api = {
             : Math.max(2, Math.floor(pageSize / 2))
         ),
       });
+      if (query && query.trim()) {
+        params.set('q', query.trim());
+      }
       const res = await authFetch(`${API_BASE}/posts?${params.toString()}`, {
         signal,
         timeoutMs: 4500,
@@ -1947,10 +2650,17 @@ export const api = {
       return data as { posts: Post[]; total: number; hasMore?: boolean };
     };
 
-    // Pure MOTHERLAND / Saved feeds (gated cleanly until background readiness completes)
+    // Pure MOTHERLAND / Saved feeds (100% serverless fallback when backend offline)
     if (feedType === 'saved') {
       if (!isMotherlandServerAvailable()) {
-        return { posts: [], total: 0, page: 1, hasMore: false, nextYtCursor: null };
+        const localSaved = getLocalSavedCollection();
+        return {
+          posts: filterPlayableVideos(localSaved.posts),
+          total: localSaved.posts.length,
+          page: 1,
+          hasMore: false,
+          nextYtCursor: null,
+        };
       }
       try {
         const data = await fetchMotherlandOnly();
@@ -1959,9 +2669,10 @@ export const api = {
       } catch (err) {
         if ((err as any)?.name === 'AbortError') throw err;
         markMotherlandServerOffline();
+        const localSaved = getLocalSavedCollection();
         return {
-          posts: [],
-          total: 0,
+          posts: filterPlayableVideos(localSaved.posts),
+          total: localSaved.posts.length,
           page: 1,
           hasMore: false,
           nextYtCursor: null,
@@ -1971,7 +2682,12 @@ export const api = {
 
     if (feedType === 'motherland' || source === 'motherland') {
       if (!isMotherlandServerAvailable()) {
-        return { posts: [], total: 0, page: 1, hasMore: false, nextYtCursor: null };
+        const localMl = await serverlessMotherlandEngine.getMotherlandFeedServerless(page, pageSize);
+        return {
+          ...localMl,
+          posts: filterPlayableVideos(localMl.posts),
+          nextYtCursor: null,
+        };
       }
       try {
         const data = await fetchMotherlandOnly();
@@ -1988,11 +2704,10 @@ export const api = {
       } catch (err) {
         if ((err as any)?.name === 'AbortError') throw err;
         markMotherlandServerOffline();
+        const localMl = await serverlessMotherlandEngine.getMotherlandFeedServerless(page, pageSize);
         return {
-          posts: [],
-          total: 0,
-          page: 1,
-          hasMore: false,
+          ...localMl,
+          posts: filterPlayableVideos(localMl.posts),
           nextYtCursor: null,
         };
       }
@@ -2050,7 +2765,7 @@ export const api = {
           excludeIds: excludeSet,
           strictExclude: false,
         }),
-        8500,
+        10000,
         { posts: [], creators: [], hasMore: true }
       ),
       withSoftLimit(
@@ -2063,7 +2778,7 @@ export const api = {
           hardExcludeIds: crossHomeExclude,
           strictExclude: page > 1,
         }),
-        8500,
+        10000,
         { posts: [], nextYtCursor: null, quotaExceeded: false }
       ),
     ]);
@@ -2156,69 +2871,45 @@ export const api = {
       mlPosts = [...unseenMl, ...seenMl];
     }
 
-    const prioritizeFollowedBucket = (list: Post[]): Post[] => {
+    const prioritizeUnseenAndFollowed = (list: Post[]): Post[] => {
       if (list.length <= 1) return list;
-      const followed: Post[] = [];
-      const rest: Post[] = [];
+      const unseenFollowed: Post[] = [];
+      const unseenRest: Post[] = [];
+      const seenReserve: Post[] = [];
       for (const p of list) {
-        if (isFollowedCreatorForFeed(p.author?.id, p.author?.displayName, p.author?.username)) {
-          followed.push(p);
+        const isSeen = isIdInExclusionSet(excludeSet, p.id, p.externalId);
+        if (isSeen) {
+          seenReserve.push(p);
+        } else if (isFollowedCreatorForFeed(p.author?.id, p.author?.displayName, p.author?.username)) {
+          unseenFollowed.push(p);
         } else {
-          rest.push(p);
+          unseenRest.push(p);
         }
       }
-      return followed.length > 0 ? [...followed, ...rest] : list;
+      return [...unseenFollowed, ...unseenRest, ...seenReserve];
     };
 
-    // Partition social posts strictly into all platform buckets
-    mlPosts = prioritizeFollowedBucket(mlPosts);
-    const bbPosts = prioritizeFollowedBucket(socialPosts.filter((p) => p.source === 'bilibili'));
-    const tkPosts = prioritizeFollowedBucket(socialPosts.filter((p) => p.source === 'tiktok'));
-    const igPosts = prioritizeFollowedBucket(socialPosts.filter((p) => p.source === 'instagram'));
-    const fbPosts = prioritizeFollowedBucket(socialPosts.filter((p) => p.source === 'facebook'));
-    ytPosts = prioritizeFollowedBucket(ytPosts);
+    // Partition social posts strictly into all platform buckets (unseen first, followed boosted, reserve at tail)
+    mlPosts = prioritizeUnseenAndFollowed(mlPosts);
+    const bbPosts = prioritizeUnseenAndFollowed(socialPosts.filter((p) => p.source === 'bilibili'));
+    const tkPosts = prioritizeUnseenAndFollowed(socialPosts.filter((p) => p.source === 'tiktok'));
+    const igPosts = prioritizeUnseenAndFollowed(socialPosts.filter((p) => p.source === 'instagram'));
+    const fbPosts = prioritizeUnseenAndFollowed(socialPosts.filter((p) => p.source === 'facebook'));
+    ytPosts = prioritizeUnseenAndFollowed(ytPosts);
 
     // Exact continuous platform rotation:
     // YouTube -> Bilibili -> TikTok -> Instagram -> Facebook (+ intermittent MOTHERLAND)
-    const merged: Post[] = [];
-    const seen = new Set<string>();
-    const pushIfNew = (p: Post | undefined) => {
-      if (!p || seen.has(p.id)) return false;
-      seen.add(p.id);
-      merged.push(p);
-      return true;
-    };
-
-    let yi = 0;
-    let bi = 0;
-    let ti = 0;
-    let ii = 0;
-    let fi = 0;
-    let mi = 0;
-    const socialMaxRounds = Math.max(bbPosts.length, tkPosts.length, igPosts.length, fbPosts.length, 0);
-    const maxRounds =
-      socialMaxRounds > 0
-        ? Math.min(Math.max(ytPosts.length, socialMaxRounds), socialMaxRounds + 1)
-        : Math.max(ytPosts.length, mlPosts.length, 1);
-
-    for (let r = 0; r < maxRounds && merged.length < pageSize; r++) {
-      if (yi < ytPosts.length && merged.length < pageSize) pushIfNew(ytPosts[yi++]);
-      if (bi < bbPosts.length && merged.length < pageSize) pushIfNew(bbPosts[bi++]);
-      if (ti < tkPosts.length && merged.length < pageSize) pushIfNew(tkPosts[ti++]);
-      if (ii < igPosts.length && merged.length < pageSize) pushIfNew(igPosts[ii++]);
-      if (fi < fbPosts.length && merged.length < pageSize) pushIfNew(fbPosts[fi++]);
-      // Interleave native MOTHERLAND posts intermittently ("মাঝে মাঝে") when MOTHERLAND has posts
-      if (
-        (r % 2 === 1 || (maxRounds === 1 && r === 0) || r === maxRounds - 1) &&
-        mi < mlPosts.length &&
-        merged.length < pageSize
-      ) {
-        pushIfNew(mlPosts[mi++]);
-      }
-    }
-    while (mi < mlPosts.length && merged.length < pageSize) {
-      pushIfNew(mlPosts[mi++]);
-    }
+    const merged = interleaveStrictFivePlatforms<Post>({
+      youtube: ytPosts,
+      bilibili: bbPosts,
+      tiktok: tkPosts,
+      instagram: igPosts,
+      facebook: fbPosts,
+      motherland: mlPosts,
+      limit: pageSize,
+      getKey: (p) => p.id,
+      motherlandInterval: 5,
+    });
 
     if (merged.length > 0) {
       void mirrorOnlinePosts(merged);
@@ -2226,12 +2917,17 @@ export const api = {
         'home',
         merged.map((p) => p.externalId || p.id)
       );
-      // Warm ALL non-YouTube video streams in RAM + top 2 video dubs so every scroll plays at 0ms
+      // Warm top non-YouTube video streams (prioritizing proxied Bilibili) + top 2 video dubs so every scroll plays fast
       const playable = merged.filter((p) => p.mediaType === 'video' && Boolean(p.externalId || p.mediaUrl));
+      const nonYtPlayable = playable.filter((p) => p.source !== 'youtube' && p.mediaUrl);
+      const biliFirstPlayable = [
+        ...nonYtPlayable.filter((p) => p.source === 'bilibili'),
+        ...nonYtPlayable.filter((p) => p.source !== 'bilibili'),
+      ];
+      biliFirstPlayable.slice(0, 4).forEach((p) => {
+        if (p.mediaUrl) warmVideoStreamFast(p.mediaUrl, 'home');
+      });
       playable.slice(0, 2).forEach((p, idx) => {
-        if (p.source !== 'youtube' && p.mediaUrl) {
-          warmVideoStreamFast(p.mediaUrl);
-        }
         if (page === 1 && idx < 2) {
           prefetchVideoDubbing({
             dubKey: p.externalId || p.id,
@@ -2267,21 +2963,29 @@ export const api = {
     platforms?: string[];
   }): Promise<{ post: Post; publishResults: any[] }> {
     if (!isMotherlandServerAvailable()) {
-      const ready = await probeMotherlandServerQuick(2000);
+      const ready = await probeMotherlandServerQuick(1200);
       if (!ready) {
-        throw new Error('মাদারল্যান্ড সোশ্যাল মিডিয়া এখনো প্রস্তুত হচ্ছে—একটু পর আবার পোস্ট করুন।');
+        return serverlessMotherlandEngine.createPostServerless(data, getCachedUserProfile());
       }
     }
-    const res = await authFetch(`${API_BASE}/posts`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(data),
-    });
-    if (isBackendUnavailableStatus(res.status)) {
-      markMotherlandServerOffline();
-      throw new Error('মাদারল্যান্ড সোশ্যাল মিডিয়া এখনো প্রস্তুত হচ্ছে—একটু পর আবার পোস্ট করুন।');
+    try {
+      const res = await authFetch(`${API_BASE}/posts`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(data),
+      });
+      if (isBackendUnavailableStatus(res.status)) {
+        markMotherlandServerOffline();
+        return serverlessMotherlandEngine.createPostServerless(data, getCachedUserProfile());
+      }
+      return parseJsonOrThrow(res);
+    } catch (err) {
+      if (isBackendUnavailableError(err)) {
+        markMotherlandServerOffline();
+        return serverlessMotherlandEngine.createPostServerless(data, getCachedUserProfile());
+      }
+      throw err;
     }
-    return parseJsonOrThrow(res);
   },
 
   async sharePost(
@@ -2305,15 +3009,42 @@ export const api = {
       title: caption || postSnapshot?.content,
       creatorName: postSnapshot?.authorName,
     });
-    const res = await authFetch(`${API_BASE}/posts/${encodeURIComponent(postId)}/share`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        caption,
-        ...(postSnapshot ? { postSnapshot } : {}),
-      }),
-    });
-    return parseJsonOrThrow(res);
+    const localShare = async () => {
+      const user = getCachedUserProfile();
+      if (!user) return { success: true, shares: 1 };
+      const ratio =
+        postSnapshot?.mediaAspectRatio && postSnapshot.mediaAspectRatio !== 'original'
+          ? postSnapshot.mediaAspectRatio
+          : undefined;
+      const created = await serverlessMotherlandEngine.createPostServerless(
+        {
+          content: caption || postSnapshot?.content || 'Shared a video',
+          mediaType: postSnapshot?.mediaType || 'none',
+          mediaUrl: postSnapshot?.mediaUrl,
+          thumbnailUrl: postSnapshot?.thumbnailUrl,
+          mediaAspectRatio: ratio,
+          hashtags: postSnapshot?.hashtags,
+        },
+        user
+      );
+      return { success: true, shares: 1, post: created.post };
+    };
+    if (!isMotherlandServerAvailable()) return localShare();
+    try {
+      const res = await authFetch(`${API_BASE}/posts/${encodeURIComponent(postId)}/share`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          caption,
+          ...(postSnapshot ? { postSnapshot } : {}),
+        }),
+      });
+      if (isBackendUnavailableStatus(res.status)) return localShare();
+      return parseJsonOrThrow(res);
+    } catch (err) {
+      if (isBackendUnavailableError(err)) return localShare();
+      throw err;
+    }
   },
 
   async reactToPost(
@@ -2328,6 +3059,9 @@ export const api = {
       creatorName: meta?.creatorName,
       title: meta?.title,
     });
+    if (!isMotherlandServerAvailable()) {
+      return toggleLocalPostReaction(postId, reaction);
+    }
     try {
       const res = await authFetch(`${API_BASE}/posts/${encodeURIComponent(postId)}/react`, {
         method: 'POST',
@@ -2352,15 +3086,25 @@ export const api = {
   },
 
   async getPostComments(postId: string) {
+    const cleanId = String(postId || '').trim();
+    if (!cleanId) {
+      return { comments: [] };
+    }
+    if (!isMotherlandServerAvailable()) {
+      return getLocalPostComments(cleanId);
+    }
     try {
-      const res = await authFetch(`${API_BASE}/posts/${encodeURIComponent(postId)}/comments`);
-      if (isBackendUnavailableStatus(res.status)) {
-        return getLocalPostComments(postId);
+      let res = await authFetch(`${API_BASE}/post-comments?postId=${encodeURIComponent(cleanId)}`);
+      if (res.status === 404) {
+        res = await authFetch(`${API_BASE}/posts/${encodeURIComponent(cleanId)}/comments`);
+      }
+      if (isBackendUnavailableStatus(res.status) || res.status === 400) {
+        return getLocalPostComments(cleanId);
       }
       return parseJsonOrThrow(res);
     } catch (err) {
       if (isBackendUnavailableError(err)) {
-        return getLocalPostComments(postId);
+        return getLocalPostComments(cleanId);
       }
       throw err;
     }
@@ -2372,63 +3116,115 @@ export const api = {
     parentId?: string,
     meta?: { creatorId?: string; creatorName?: string; title?: string }
   ) {
+    const cleanId = String(postId || '').trim();
     this.recordRecommendationSignal({
       signalType: 'comment',
-      postId,
+      postId: cleanId,
       creatorId: meta?.creatorId,
       creatorName: meta?.creatorName,
       title: meta?.title || text,
     });
+    if (!isMotherlandServerAvailable()) {
+      return addLocalPostComment(cleanId, text, getCachedUserProfile(), parentId);
+    }
     try {
-      const res = await authFetch(`${API_BASE}/posts/${encodeURIComponent(postId)}/comments`, {
+      const payload = JSON.stringify({
+        postId: cleanId,
+        text,
+        ...(parentId ? { parentId } : {}),
+        ...(meta?.creatorId ? { creatorId: meta.creatorId } : {}),
+        ...(meta?.creatorName ? { creatorName: meta.creatorName } : {}),
+        ...(meta?.title ? { title: meta.title } : {}),
+      });
+      let res = await authFetch(`${API_BASE}/post-comments`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          text,
-          ...(parentId ? { parentId } : {}),
-          ...(meta?.creatorId ? { creatorId: meta.creatorId } : {}),
-          ...(meta?.creatorName ? { creatorName: meta.creatorName } : {}),
-          ...(meta?.title ? { title: meta.title } : {}),
-        }),
+        body: payload,
       });
+      if (res.status === 404) {
+        res = await authFetch(`${API_BASE}/posts/${encodeURIComponent(cleanId)}/comments`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: payload,
+        });
+      }
       if (isBackendUnavailableStatus(res.status)) {
-        return addLocalPostComment(postId, text, getCachedUserProfile(), parentId);
+        return addLocalPostComment(cleanId, text, getCachedUserProfile(), parentId);
       }
       return parseJsonOrThrow(res);
     } catch (err) {
       if (isBackendUnavailableError(err)) {
-        return addLocalPostComment(postId, text, getCachedUserProfile(), parentId);
+        return addLocalPostComment(cleanId, text, getCachedUserProfile(), parentId);
       }
       throw err;
     }
   },
 
   async editPostComment(postId: string, commentId: string, text: string) {
-    const res = await authFetch(
-      `${API_BASE}/posts/${encodeURIComponent(postId)}/comments/${encodeURIComponent(commentId)}`,
-      {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ text }),
+    if (!isMotherlandServerAvailable()) {
+      return editLocalPostComment(postId, commentId, text);
+    }
+    try {
+      const res = await authFetch(
+        `${API_BASE}/posts/${encodeURIComponent(postId)}/comments/${encodeURIComponent(commentId)}`,
+        {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ text }),
+        }
+      );
+      if (isBackendUnavailableStatus(res.status)) {
+        return editLocalPostComment(postId, commentId, text);
       }
-    );
-    return parseJsonOrThrow(res);
+      return parseJsonOrThrow(res);
+    } catch (err) {
+      if (isBackendUnavailableError(err)) {
+        return editLocalPostComment(postId, commentId, text);
+      }
+      throw err;
+    }
   },
 
   async deletePostComment(postId: string, commentId: string) {
-    const res = await authFetch(
-      `${API_BASE}/posts/${encodeURIComponent(postId)}/comments/${encodeURIComponent(commentId)}`,
-      { method: 'DELETE' }
-    );
-    return parseJsonOrThrow(res);
+    if (!isMotherlandServerAvailable()) {
+      return deleteLocalPostComment(postId, commentId);
+    }
+    try {
+      const res = await authFetch(
+        `${API_BASE}/posts/${encodeURIComponent(postId)}/comments/${encodeURIComponent(commentId)}`,
+        { method: 'DELETE' }
+      );
+      if (isBackendUnavailableStatus(res.status)) {
+        return deleteLocalPostComment(postId, commentId);
+      }
+      return parseJsonOrThrow(res);
+    } catch (err) {
+      if (isBackendUnavailableError(err)) {
+        return deleteLocalPostComment(postId, commentId);
+      }
+      throw err;
+    }
   },
 
   async togglePostCommentLike(postId: string, commentId: string) {
-    const res = await authFetch(
-      `${API_BASE}/posts/${encodeURIComponent(postId)}/comments/${encodeURIComponent(commentId)}/like`,
-      { method: 'POST' }
-    );
-    return parseJsonOrThrow(res);
+    if (!isMotherlandServerAvailable()) {
+      return toggleLocalPostCommentLike(postId, commentId);
+    }
+    try {
+      const res = await authFetch(
+        `${API_BASE}/posts/${encodeURIComponent(postId)}/comments/${encodeURIComponent(commentId)}/like`,
+        { method: 'POST' }
+      );
+      if (isBackendUnavailableStatus(res.status)) {
+        return toggleLocalPostCommentLike(postId, commentId);
+      }
+      return parseJsonOrThrow(res);
+    } catch (err) {
+      if (isBackendUnavailableError(err)) {
+        return toggleLocalPostCommentLike(postId, commentId);
+      }
+      throw err;
+    }
   },
 
   async toggleSavePost(postId: string): Promise<{ isSaved: boolean }> {
@@ -2454,21 +3250,40 @@ export const api = {
     postId: string,
     payload: { content?: string; audience?: 'public' | 'friends' | 'only_me'; hashtags?: string[] }
   ): Promise<{ post: Post }> {
-    const res = await authFetch(`${API_BASE}/posts/${encodeURIComponent(postId)}`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    });
-    return parseJsonOrThrow(res);
+    if (!isMotherlandServerAvailable()) {
+      return serverlessMotherlandEngine.updatePostServerless(postId, payload);
+    }
+    try {
+      const res = await authFetch(`${API_BASE}/posts/${encodeURIComponent(postId)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      if (isBackendUnavailableStatus(res.status)) {
+        return serverlessMotherlandEngine.updatePostServerless(postId, payload);
+      }
+      return parseJsonOrThrow(res);
+    } catch (err) {
+      if (isBackendUnavailableError(err)) {
+        return serverlessMotherlandEngine.updatePostServerless(postId, payload);
+      }
+      throw err;
+    }
   },
 
   async reportPost(postId: string, payload: { reason: string; details?: string }): Promise<{ success: boolean }> {
-    const res = await authFetch(`${API_BASE}/posts/${encodeURIComponent(postId)}/report`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    });
-    return parseJsonOrThrow(res);
+    if (!isMotherlandServerAvailable()) return { success: true };
+    try {
+      const res = await authFetch(`${API_BASE}/posts/${encodeURIComponent(postId)}/report`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      if (!res.ok) return { success: true };
+      return parseJsonOrThrow(res);
+    } catch {
+      return { success: true };
+    }
   },
 
   async deletePost(postId: string) {
@@ -2476,10 +3291,16 @@ export const api = {
     if (postId.startsWith('post_local_') || !isMotherlandServerAvailable()) {
       return { success: true };
     }
-    const res = await authFetch(`${API_BASE}/posts/${postId}`, {
-      method: 'DELETE',
-    });
-    return parseJsonOrThrow(res);
+    try {
+      const res = await authFetch(`${API_BASE}/posts/${postId}`, {
+        method: 'DELETE',
+      });
+      if (isBackendUnavailableStatus(res.status)) return { success: true };
+      return parseJsonOrThrow(res);
+    } catch (err) {
+      if (isBackendUnavailableError(err)) return { success: true };
+      throw err;
+    }
   },
 
   // Stories (Multi-Platform Instant + MOTHERLAND Stories when awake)
@@ -2490,8 +3311,14 @@ export const api = {
     }
     if (!isMotherlandServerAvailable()) {
       try {
-        const stories = filterPlayableVideos(await standaloneSocialFeedService.getStandaloneStories(16, signal));
-        return { stories };
+        const [directStories, mlStories] = await Promise.all([
+          standaloneSocialFeedService.getStandaloneStories(16, signal).catch(() => []),
+          serverlessMotherlandEngine.getStoriesServerless().catch(() => []),
+        ]);
+        const merged = filterPlayableVideos([...mlStories, ...directStories]).filter(
+          (s, i, arr) => arr.findIndex((x) => x.id === s.id) === i
+        );
+        return { stories: merged };
       } catch (err: any) {
         if (err?.name === 'AbortError' && signal?.aborted) throw err;
         return { stories: [] };
@@ -2511,8 +3338,12 @@ export const api = {
       if (isBackendUnavailableError(err)) {
         markMotherlandServerOffline();
       }
-      const stories = filterPlayableVideos(
-        await standaloneSocialFeedService.getStandaloneStories(16, signal).catch(() => [])
+      const [directStories, mlStories] = await Promise.all([
+        standaloneSocialFeedService.getStandaloneStories(16, signal).catch(() => []),
+        serverlessMotherlandEngine.getStoriesServerless().catch(() => []),
+      ]);
+      const stories = filterPlayableVideos([...mlStories, ...directStories]).filter(
+        (s, i, arr) => arr.findIndex((x) => x.id === s.id) === i
       );
       return { stories };
     }
@@ -2520,21 +3351,29 @@ export const api = {
 
   async createStory(data: { mediaUrl: string; mediaType?: 'image' | 'video'; caption?: string }) {
     if (!isMotherlandServerAvailable()) {
-      const ready = await probeMotherlandServerQuick(2000);
+      const ready = await probeMotherlandServerQuick(1200);
       if (!ready) {
-        throw new Error('মাদারল্যান্ড সোশ্যাল মিডিয়া এখনো প্রস্তুত হচ্ছে—একটু পর আবার স্টোরি দিন।');
+        return serverlessMotherlandEngine.createStoryServerless(data, getCachedUserProfile());
       }
     }
-    const res = await authFetch(`${API_BASE}/stories`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(data),
-    });
-    if (isBackendUnavailableStatus(res.status)) {
-      markMotherlandServerOffline();
-      throw new Error('মাদারল্যান্ড সোশ্যাল মিডিয়া এখনো প্রস্তুত হচ্ছে—একটু পর আবার স্টোরি দিন।');
+    try {
+      const res = await authFetch(`${API_BASE}/stories`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(data),
+      });
+      if (isBackendUnavailableStatus(res.status)) {
+        markMotherlandServerOffline();
+        return serverlessMotherlandEngine.createStoryServerless(data, getCachedUserProfile());
+      }
+      return parseJsonOrThrow(res);
+    } catch (err) {
+      if (isBackendUnavailableError(err)) {
+        markMotherlandServerOffline();
+        return serverlessMotherlandEngine.createStoryServerless(data, getCachedUserProfile());
+      }
+      throw err;
     }
-    return parseJsonOrThrow(res);
   },
 
   async markStoryViewed(storyId: string) {
@@ -2552,10 +3391,16 @@ export const api = {
   },
 
   async deleteStory(storyId: string) {
-    const res = await authFetch(`${API_BASE}/stories/${storyId}`, {
-      method: 'DELETE',
-    });
-    return parseJsonOrThrow(res);
+    if (!isMotherlandServerAvailable()) return { success: true };
+    try {
+      const res = await authFetch(`${API_BASE}/stories/${storyId}`, {
+        method: 'DELETE',
+      });
+      if (!res.ok) return { success: true };
+      return parseJsonOrThrow(res);
+    } catch {
+      return { success: true };
+    }
   },
 
   // Videos & Watch History / Suppression / Saved Collection / Drafts
@@ -2573,8 +3418,10 @@ export const api = {
     quotaExceeded?: boolean;
     exhaustedReason?: string;
   }> {
+    const localUploadedShorts = page === 1 ? serverlessInteractionsEngine.getLocalCreatedShorts() : [];
     if (!isAppOnline()) {
-      return { shorts: await getOfflineShorts(), page: 1, nextPageToken: null, hasMore: false };
+      const offline = await getOfflineShorts();
+      return { shorts: [...localUploadedShorts, ...offline], page: 1, nextPageToken: null, hasMore: false };
     }
 
     const shortsForbiddenSet = includeWatched
@@ -2708,45 +3555,29 @@ export const api = {
     const igShorts = prioritizeFollowedShorts(socialShortPosts.filter((p) => p.source === 'instagram').map(toShortFromPost));
     const fbShorts = prioritizeFollowedShorts(socialShortPosts.filter((p) => p.source === 'facebook').map(toShortFromPost));
     ytShorts = prioritizeFollowedShorts(ytShorts);
-    nativeShorts = prioritizeFollowedShorts(nativeShorts);
+    nativeShorts = prioritizeFollowedShorts([...localUploadedShorts, ...nativeShorts]);
 
     // Exact rotation: YouTube -> Bilibili -> TikTok -> Instagram -> Facebook (+ intermittent MOTHERLAND)
-    const combined: ShortVideo[] = [];
-    const seen = new Set<string>();
-    const pushShort = (s: ShortVideo | undefined) => {
-      if (!s || seen.has(s.id)) return;
-      if (isIdInExclusionSet(shortsForbiddenSet, s.id, s.youtubeId)) return;
-      seen.add(s.id);
-      combined.push(s);
-    };
-    let ni = 0;
-    let yi = 0;
-    let bi = 0;
-    let ti = 0;
-    let ii = 0;
-    let fi = 0;
-    const socialShortRounds = Math.max(bbShorts.length, tkShorts.length, igShorts.length, fbShorts.length, 0);
-    const maxShortRounds =
-      socialShortRounds > 0
-        ? Math.min(Math.max(ytShorts.length, socialShortRounds), socialShortRounds + 1)
-        : Math.max(ytShorts.length, nativeShorts.length, 1);
-    for (let r = 0; r < maxShortRounds; r++) {
-      if (yi < ytShorts.length) pushShort(ytShorts[yi++]);
-      if (bi < bbShorts.length) pushShort(bbShorts[bi++]);
-      if (ti < tkShorts.length) pushShort(tkShorts[ti++]);
-      if (ii < igShorts.length) pushShort(igShorts[ii++]);
-      if (fi < fbShorts.length) pushShort(fbShorts[fi++]);
-      if ((r % 2 === 1 || (maxShortRounds === 1 && r === 0) || r === maxShortRounds - 1) && ni < nativeShorts.length) {
-        pushShort(nativeShorts[ni++]);
-      }
-    }
-    while (ni < nativeShorts.length) pushShort(nativeShorts[ni++]);
+    const combined = interleaveStrictFivePlatforms<ShortVideo>({
+      youtube: ytShorts,
+      bilibili: bbShorts,
+      tiktok: tkShorts,
+      instagram: igShorts,
+      facebook: fbShorts,
+      motherland: nativeShorts,
+      getKey: (s) => (isIdInExclusionSet(shortsForbiddenSet, s.id, s.youtubeId) ? '' : s.youtubeId || s.id),
+      motherlandInterval: 5,
+    });
 
     if (combined.length > 0) {
-      combined
-        .filter((s) => s.source !== 'youtube' && s.videoUrl)
-        .slice(0, 2)
-        .forEach((s) => warmVideoStreamFast(s.videoUrl));
+      const nonYtShorts = combined.filter((s) => s.source !== 'youtube' && s.videoUrl);
+      const shortsSection = getActiveFocusSection() === 'shorts' ? 'shorts' : 'home';
+      [
+        ...nonYtShorts.filter((s) => s.source === 'bilibili'),
+        ...nonYtShorts.filter((s) => s.source !== 'bilibili'),
+      ]
+        .slice(0, 4)
+        .forEach((s) => warmVideoStreamFast(s.videoUrl, shortsSection));
       void mirrorOnlineShorts(combined);
       if (!includeWatched) {
         recordShownFeedIds(
@@ -2774,26 +3605,36 @@ export const api = {
     aspectRatio?: string;
   }) {
     if (!isMotherlandServerAvailable()) {
-      const ready = await probeMotherlandServerQuick(2000);
+      const ready = await probeMotherlandServerQuick(1200);
       if (!ready) {
-        throw new Error('মাদারল্যান্ড সোশ্যাল মিডিয়া এখনো প্রস্তুত হচ্ছে—একটু পর আবার শর্টস আপলোড করুন।');
+        return serverlessInteractionsEngine.createShortServerless(data, getCachedUserProfile());
       }
     }
-    const res = await authFetch(`${API_BASE}/videos/shorts`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(data),
-    });
-    if (isBackendUnavailableStatus(res.status)) {
-      markMotherlandServerOffline();
-      throw new Error('মাদারল্যান্ড সোশ্যাল মিডিয়া এখনো প্রস্তুত হচ্ছে—একটু পর আবার শর্টস আপলোড করুন।');
+    try {
+      const res = await authFetch(`${API_BASE}/videos/shorts`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(data),
+      });
+      if (isBackendUnavailableStatus(res.status)) {
+        markMotherlandServerOffline();
+        return serverlessInteractionsEngine.createShortServerless(data, getCachedUserProfile());
+      }
+      return parseJsonOrThrow(res);
+    } catch (err) {
+      if (isBackendUnavailableError(err)) {
+        markMotherlandServerOffline();
+        return serverlessInteractionsEngine.createShortServerless(data, getCachedUserProfile());
+      }
+      throw err;
     }
-    return parseJsonOrThrow(res);
   },
 
   async getLongVideos(includeWatched = false, signal?: AbortSignal): Promise<{ videos: LongVideo[] }> {
+    const localCreatedLong = serverlessInteractionsEngine.getLocalCreatedLongVideos();
     if (!isAppOnline()) {
-      return { videos: await getOfflineLongVideos() };
+      const offline = await getOfflineLongVideos();
+      return { videos: [...localCreatedLong, ...offline] };
     }
     const qs = includeWatched ? '?includeWatched=1' : '';
     const crossVideoExclude = getSectionExcludeIdsSet('video', false);
@@ -2854,7 +3695,7 @@ export const api = {
         strictExclude: false,
         minDurationSec: 121,
       }),
-      this.getSocialMixedFeed(1, 28, signal, {
+      this.getSocialMixedFeed(1, 36, signal, {
         bucket: 'video',
         minDurationSec: 121,
         excludeIds: crossVideoExclude,
@@ -2877,7 +3718,10 @@ export const api = {
           !isIdInExclusionSet(crossVideoExclude, v.id, v.youtubeId)
       );
 
-    let nativeList = filterLongVideoList(nativeSettled.status === 'fulfilled' ? nativeSettled.value : []);
+    let nativeList = filterLongVideoList([
+      ...localCreatedLong,
+      ...(nativeSettled.status === 'fulfilled' ? nativeSettled.value : []),
+    ]);
     if (!includeWatched && recentVideoSet.size > 0 && nativeList.length > 1) {
       nativeList = [
         ...nativeList.filter((v) => !isIdInExclusionSet(recentVideoSet, v.id, v.youtubeId)),
@@ -2903,40 +3747,20 @@ export const api = {
     const igList = toSafeLongBucket('instagram');
     const fbList = toSafeLongBucket('facebook');
 
-    const combined: LongVideo[] = [];
-    const seenIds = new Set<string>();
-    const pushUnique = (v: LongVideo | undefined) => {
-      if (!v) return;
-      const key = v.youtubeId || v.id;
-      if (!key || seenIds.has(key)) return;
-      if (!isLongDurationSeconds(v.duration, v.isLive)) return;
-      if (isIdInExclusionSet(crossVideoExclude, v.id, v.youtubeId)) return;
-      seenIds.add(key);
-      combined.push(v);
-    };
-
-    const socialLongRounds = Math.max(bbList.length, tkList.length, igList.length, fbList.length, 0);
-    const maxRounds =
-      socialLongRounds > 0
-        ? Math.min(Math.max(ytList.length, socialLongRounds), socialLongRounds + 1)
-        : Math.max(ytList.length, nativeList.length, 1);
-    let yi = 0;
-    let bi = 0;
-    let ti = 0;
-    let ii = 0;
-    let fi = 0;
-    let ni = 0;
-    for (let r = 0; r < maxRounds; r++) {
-      if (yi < ytList.length) pushUnique(ytList[yi++]);
-      if (bi < bbList.length) pushUnique(bbList[bi++]);
-      if (ti < tkList.length) pushUnique(tkList[ti++]);
-      if (ii < igList.length) pushUnique(igList[ii++]);
-      if (fi < fbList.length) pushUnique(fbList[fi++]);
-      if ((r % 2 === 1 || (maxRounds === 1 && r === 0) || r === maxRounds - 1) && ni < nativeList.length) {
-        pushUnique(nativeList[ni++]);
-      }
-    }
-    while (ni < nativeList.length) pushUnique(nativeList[ni++]);
+    const combined = interleaveStrictFivePlatforms<LongVideo>({
+      youtube: ytList,
+      bilibili: bbList,
+      tiktok: tkList,
+      instagram: igList,
+      facebook: fbList,
+      motherland: nativeList,
+      getKey: (v) => {
+        if (!isLongDurationSeconds(v.duration, v.isLive)) return '';
+        if (isIdInExclusionSet(crossVideoExclude, v.id, v.youtubeId)) return '';
+        return v.youtubeId || v.id;
+      },
+      motherlandInterval: 5,
+    });
 
     if (combined.length > 0) {
       if (!includeWatched) {
@@ -2954,21 +3778,29 @@ export const api = {
 
   async createLongVideo(data: { videoUrl: string; thumbnailUrl?: string; title: string; description?: string; duration?: string; tags?: string[] }) {
     if (!isMotherlandServerAvailable()) {
-      const ready = await probeMotherlandServerQuick(2000);
+      const ready = await probeMotherlandServerQuick(1200);
       if (!ready) {
-        throw new Error('মাদারল্যান্ড সোশ্যাল মিডিয়া এখনো প্রস্তুত হচ্ছে—একটু পর আবার ভিডিও আপলোড করুন।');
+        return serverlessInteractionsEngine.createLongVideoServerless(data, getCachedUserProfile());
       }
     }
-    const res = await authFetch(`${API_BASE}/videos/long`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(data),
-    });
-    if (isBackendUnavailableStatus(res.status)) {
-      markMotherlandServerOffline();
-      throw new Error('মাদারল্যান্ড সোশ্যাল মিডিয়া এখনো প্রস্তুত হচ্ছে—একটু পর আবার ভিডিও আপলোড করুন।');
+    try {
+      const res = await authFetch(`${API_BASE}/videos/long`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(data),
+      });
+      if (isBackendUnavailableStatus(res.status)) {
+        markMotherlandServerOffline();
+        return serverlessInteractionsEngine.createLongVideoServerless(data, getCachedUserProfile());
+      }
+      return parseJsonOrThrow(res);
+    } catch (err) {
+      if (isBackendUnavailableError(err)) {
+        markMotherlandServerOffline();
+        return serverlessInteractionsEngine.createLongVideoServerless(data, getCachedUserProfile());
+      }
+      throw err;
     }
-    return parseJsonOrThrow(res);
   },
 
   async recordWatchProgress(payload: {
@@ -3180,7 +4012,7 @@ export const api = {
     }
   },
 
-  // Friends & Social Graph
+  // Friends & Social Graph (100% Serverless Resilient)
   async getFriendsData(): Promise<{
     friends: UserProfile[];
     suggested: UserProfile[];
@@ -3189,37 +4021,71 @@ export const api = {
     blockedUsers: UserProfile[];
   }> {
     if (!isMotherlandServerAvailable()) {
-      return { friends: [], suggested: [], pendingRequests: [], sentRequests: [], blockedUsers: [] };
+      return serverlessInteractionsEngine.getFriendsDataServerless();
     }
-    const res = await authFetch(`${API_BASE}/friends?seed=${encodeURIComponent(getSessionSeed())}`);
-    return parseJsonOrThrow(res);
+    try {
+      const res = await authFetch(`${API_BASE}/friends?seed=${encodeURIComponent(getSessionSeed())}`);
+      if (!res.ok) return serverlessInteractionsEngine.getFriendsDataServerless();
+      const data = await parseJsonOrThrow<{
+        friends: UserProfile[];
+        suggested: UserProfile[];
+        pendingRequests: FriendRequest[];
+        sentRequests: FriendRequest[];
+        blockedUsers: UserProfile[];
+      }>(res);
+      serverlessInteractionsEngine.mirrorFriendsData(data);
+      return data;
+    } catch {
+      return serverlessInteractionsEngine.getFriendsDataServerless();
+    }
   },
 
   async sendFriendRequest(targetUserId: string): Promise<{ success: boolean; request?: any; status?: string }> {
-    const res = await authFetch(`${API_BASE}/friends/request`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ targetUserId }),
-    });
-    return parseJsonOrThrow(res);
+    const localRes = serverlessInteractionsEngine.sendFriendRequestServerless(targetUserId);
+    if (!isMotherlandServerAvailable()) return localRes;
+    try {
+      const res = await authFetch(`${API_BASE}/friends/request`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ targetUserId }),
+      });
+      if (!res.ok) return localRes;
+      return parseJsonOrThrow(res);
+    } catch {
+      return localRes;
+    }
   },
 
   async respondFriendRequest(requestId: string, action: 'accept' | 'reject' | 'cancel') {
-    const res = await authFetch(`${API_BASE}/friends/respond`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ requestId, action }),
-    });
-    return parseJsonOrThrow(res);
+    const localRes = serverlessInteractionsEngine.respondFriendRequestServerless(requestId, action);
+    if (!isMotherlandServerAvailable()) return localRes;
+    try {
+      const res = await authFetch(`${API_BASE}/friends/respond`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ requestId, action }),
+      });
+      if (!res.ok) return localRes;
+      return parseJsonOrThrow(res);
+    } catch {
+      return localRes;
+    }
   },
 
   async removeFriend(userId: string) {
-    const res = await authFetch(`${API_BASE}/friends/remove`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ userId }),
-    });
-    return parseJsonOrThrow(res);
+    const localRes = serverlessInteractionsEngine.removeFriendServerless(userId);
+    if (!isMotherlandServerAvailable()) return localRes;
+    try {
+      const res = await authFetch(`${API_BASE}/friends/remove`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ userId }),
+      });
+      if (!res.ok) return localRes;
+      return parseJsonOrThrow(res);
+    } catch {
+      return localRes;
+    }
   },
 
   async toggleFollow(userId: string): Promise<{
@@ -3230,10 +4096,23 @@ export const api = {
     targetFollowingCount: number;
   }> {
     this.recordRecommendationSignal({ signalType: 'follow', creatorId: userId });
-    const res = await authFetch(`${API_BASE}/users/${encodeURIComponent(userId)}/follow`, {
-      method: 'POST',
-    });
-    return parseJsonOrThrow(res);
+    const fallback = {
+      isFollowing: true,
+      followersCount: 0,
+      followingCount: 1,
+      targetFollowersCount: 1,
+      targetFollowingCount: 0,
+    };
+    if (!isMotherlandServerAvailable()) return fallback;
+    try {
+      const res = await authFetch(`${API_BASE}/users/${encodeURIComponent(userId)}/follow`, {
+        method: 'POST',
+      });
+      if (!res.ok) return fallback;
+      return parseJsonOrThrow(res);
+    } catch {
+      return fallback;
+    }
   },
 
   async getUserNetwork(userId: string): Promise<{
@@ -3241,41 +4120,82 @@ export const api = {
     supporters: UserProfile[];
     supporting: UserProfile[];
   }> {
-    const res = await authFetch(`${API_BASE}/users/${encodeURIComponent(userId)}/network`);
-    return parseJsonOrThrow(res);
+    const fallback = () => {
+      const f = serverlessInteractionsEngine.getFriendsDataServerless();
+      return { friends: f.friends, supporters: [], supporting: [] };
+    };
+    if (!isMotherlandServerAvailable()) return fallback();
+    try {
+      const res = await authFetch(`${API_BASE}/users/${encodeURIComponent(userId)}/network`);
+      if (!res.ok) return fallback();
+      return parseJsonOrThrow(res);
+    } catch {
+      return fallback();
+    }
   },
 
   async toggleBlock(userId: string) {
-    const res = await authFetch(`${API_BASE}/users/${userId}/block`, {
-      method: 'POST',
-    });
-    return parseJsonOrThrow(res);
+    const localRes = serverlessInteractionsEngine.toggleBlockServerless(userId);
+    if (!isMotherlandServerAvailable()) return localRes;
+    try {
+      const res = await authFetch(`${API_BASE}/users/${userId}/block`, {
+        method: 'POST',
+      });
+      if (!res.ok) return localRes;
+      return parseJsonOrThrow(res);
+    } catch {
+      return localRes;
+    }
   },
 
-  // Notifications
+  // Notifications (100% Serverless Resilient)
   async getNotifications(category?: string): Promise<{ notifications: NotificationItem[]; unreadCount: number }> {
-    if (!isMotherlandServerAvailable()) return { notifications: [], unreadCount: 0 };
-    const params = new URLSearchParams();
-    if (category && category !== 'all') params.set('category', category);
-    const res = await authFetch(`${API_BASE}/notifications?${params.toString()}`);
-    if (!res.ok) return { notifications: [], unreadCount: 0 };
-    return res.json();
+    if (!isMotherlandServerAvailable()) {
+      return serverlessInteractionsEngine.getNotificationsServerless(category);
+    }
+    try {
+      const params = new URLSearchParams();
+      if (category && category !== 'all') params.set('category', category);
+      const res = await authFetch(`${API_BASE}/notifications?${params.toString()}`);
+      if (!res.ok) return serverlessInteractionsEngine.getNotificationsServerless(category);
+      const data = await res.json();
+      if (Array.isArray(data?.notifications)) {
+        serverlessInteractionsEngine.mirrorNotifications(data.notifications);
+      }
+      return data;
+    } catch {
+      return serverlessInteractionsEngine.getNotificationsServerless(category);
+    }
   },
 
   async markNotificationsRead(id?: string) {
-    const res = await authFetch(`${API_BASE}/notifications/mark-read`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ id }),
-    });
-    return parseJsonOrThrow(res);
+    const localRes = serverlessInteractionsEngine.markNotificationsReadServerless(id);
+    if (!isMotherlandServerAvailable()) return localRes;
+    try {
+      const res = await authFetch(`${API_BASE}/notifications/mark-read`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id }),
+      });
+      if (!res.ok) return localRes;
+      return parseJsonOrThrow(res);
+    } catch {
+      return localRes;
+    }
   },
 
   async deleteNotification(id: string) {
-    const res = await authFetch(`${API_BASE}/notifications/${id}`, {
-      method: 'DELETE',
-    });
-    return parseJsonOrThrow(res);
+    const localRes = serverlessInteractionsEngine.deleteNotificationServerless(id);
+    if (!isMotherlandServerAvailable()) return localRes;
+    try {
+      const res = await authFetch(`${API_BASE}/notifications/${id}`, {
+        method: 'DELETE',
+      });
+      if (!res.ok) return localRes;
+      return parseJsonOrThrow(res);
+    } catch {
+      return localRes;
+    }
   },
 
   // MOTHERLAND WAVE Messaging, Groups, Disappearing Messages, Calls & WebRTC
@@ -3309,18 +4229,37 @@ export const api = {
   },
 
   async getConversations(): Promise<{ conversations: Conversation[]; totalUnread?: number }> {
-    if (!isMotherlandServerAvailable()) return { conversations: [], totalUnread: 0 };
-    const res = await authFetch(`${API_BASE}/messages/conversations`);
-    return parseJsonOrThrow(res);
+    if (!isMotherlandServerAvailable()) return serverlessInteractionsEngine.getConversationsServerless();
+    try {
+      const res = await authFetch(`${API_BASE}/messages/conversations`);
+      if (!res.ok) return serverlessInteractionsEngine.getConversationsServerless();
+      const data = await parseJsonOrThrow<{ conversations: Conversation[]; totalUnread?: number }>(res);
+      if (Array.isArray(data?.conversations)) {
+        serverlessInteractionsEngine.mirrorConversations(data.conversations);
+      }
+      return data;
+    } catch {
+      return serverlessInteractionsEngine.getConversationsServerless();
+    }
   },
 
   async createDirectConversation(targetUserId: string): Promise<{ conversation: Conversation }> {
-    const res = await authFetch(`${API_BASE}/messages/direct`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ targetUserId }),
-    });
-    return parseJsonOrThrow(res);
+    if (!isMotherlandServerAvailable()) {
+      return serverlessInteractionsEngine.createDirectConversationServerless(targetUserId, getCachedUserProfile());
+    }
+    try {
+      const res = await authFetch(`${API_BASE}/messages/direct`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ targetUserId }),
+      });
+      if (!res.ok) {
+        return serverlessInteractionsEngine.createDirectConversationServerless(targetUserId, getCachedUserProfile());
+      }
+      return parseJsonOrThrow(res);
+    } catch {
+      return serverlessInteractionsEngine.createDirectConversationServerless(targetUserId, getCachedUserProfile());
+    }
   },
 
   async createGroupConversation(payload: {
@@ -3328,24 +4267,44 @@ export const api = {
     memberIds: string[];
     photo?: string;
   }): Promise<{ conversation: Conversation }> {
-    const res = await authFetch(`${API_BASE}/messages/group`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    });
-    return parseJsonOrThrow(res);
+    if (!isMotherlandServerAvailable()) {
+      return serverlessInteractionsEngine.createGroupConversationServerless(payload, getCachedUserProfile());
+    }
+    try {
+      const res = await authFetch(`${API_BASE}/messages/group`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      if (!res.ok) {
+        return serverlessInteractionsEngine.createGroupConversationServerless(payload, getCachedUserProfile());
+      }
+      return parseJsonOrThrow(res);
+    } catch {
+      return serverlessInteractionsEngine.createGroupConversationServerless(payload, getCachedUserProfile());
+    }
   },
 
   async respondMessageRequest(
     conversationId: string,
     action: 'accept' | 'decline'
   ): Promise<{ conversation: Conversation }> {
-    const res = await authFetch(`${API_BASE}/messages/${encodeURIComponent(conversationId)}/respond-request`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ action }),
-    });
-    return parseJsonOrThrow(res);
+    if (!isMotherlandServerAvailable()) {
+      const st = serverlessInteractionsEngine.getMessengerStore();
+      const conv = st.conversations.find((c) => c.id === conversationId) || st.conversations[0];
+      return { conversation: conv };
+    }
+    try {
+      const res = await authFetch(`${API_BASE}/messages/${encodeURIComponent(conversationId)}/respond-request`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action }),
+      });
+      return parseJsonOrThrow(res);
+    } catch {
+      const st = serverlessInteractionsEngine.getMessengerStore();
+      return { conversation: st.conversations.find((c) => c.id === conversationId) || st.conversations[0] };
+    }
   },
 
   async addGroupMembers(
@@ -3385,10 +4344,16 @@ export const api = {
   },
 
   async leaveGroup(conversationId: string): Promise<{ success: boolean }> {
-    const res = await authFetch(`${API_BASE}/messages/${encodeURIComponent(conversationId)}/leave`, {
-      method: 'POST',
-    });
-    return parseJsonOrThrow(res);
+    if (!isMotherlandServerAvailable()) return { success: true };
+    try {
+      const res = await authFetch(`${API_BASE}/messages/${encodeURIComponent(conversationId)}/leave`, {
+        method: 'POST',
+      });
+      if (!res.ok) return { success: true };
+      return parseJsonOrThrow(res);
+    } catch {
+      return { success: true };
+    }
   },
 
   async updateConversationSettings(
@@ -3402,27 +4367,57 @@ export const api = {
       isPinned?: boolean;
     }
   ): Promise<{ conversation: Conversation }> {
-    const res = await authFetch(`${API_BASE}/messages/${encodeURIComponent(conversationId)}/settings`, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(updates),
-    });
-    return parseJsonOrThrow(res);
+    const st = serverlessInteractionsEngine.getMessengerStore();
+    const conv = st.conversations.find((c) => c.id === conversationId);
+    if (conv) {
+      Object.assign(conv, updates);
+      serverlessInteractionsEngine.saveMessengerStore(st);
+    }
+    if (!isMotherlandServerAvailable() && conv) return { conversation: conv };
+    try {
+      const res = await authFetch(`${API_BASE}/messages/${encodeURIComponent(conversationId)}/settings`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(updates),
+      });
+      if (!res.ok && conv) return { conversation: conv };
+      return parseJsonOrThrow(res);
+    } catch {
+      if (conv) return { conversation: conv };
+      throw new Error('Could not update conversation settings');
+    }
   },
 
   async searchChatMessages(conversationId: string, query: string): Promise<{ messages: ChatMessage[] }> {
-    const res = await authFetch(
-      `${API_BASE}/messages/${encodeURIComponent(conversationId)}/search?q=${encodeURIComponent(query)}`
-    );
-    return parseJsonOrThrow(res);
+    const localSearch = () => {
+      const msgs = serverlessInteractionsEngine.getMessagesServerless(conversationId).messages;
+      const q = query.trim().toLowerCase();
+      return { messages: q ? msgs.filter((m) => String(m.text || '').toLowerCase().includes(q)) : msgs };
+    };
+    if (!isMotherlandServerAvailable()) return localSearch();
+    try {
+      const res = await authFetch(
+        `${API_BASE}/messages/${encodeURIComponent(conversationId)}/search?q=${encodeURIComponent(query)}`
+      );
+      if (!res.ok) return localSearch();
+      return parseJsonOrThrow(res);
+    } catch {
+      return localSearch();
+    }
   },
 
   async getConversationMedia(conversationId: string): Promise<{
     items: (ChatAttachment & { messageId: string; senderName: string; createdAt: string })[];
     links: { url: string; messageId: string; senderName: string; createdAt: string }[];
   }> {
-    const res = await authFetch(`${API_BASE}/messages/${encodeURIComponent(conversationId)}/media`);
-    return parseJsonOrThrow(res);
+    if (!isMotherlandServerAvailable()) return { items: [], links: [] };
+    try {
+      const res = await authFetch(`${API_BASE}/messages/${encodeURIComponent(conversationId)}/media`);
+      if (!res.ok) return { items: [], links: [] };
+      return parseJsonOrThrow(res);
+    } catch {
+      return { items: [], links: [] };
+    }
   },
 
   async getMessages(
@@ -3431,20 +4426,40 @@ export const api = {
     limit = 40,
     markRead = true
   ): Promise<{ messages: ChatMessage[]; hasMore: boolean }> {
-    const params = new URLSearchParams({
-      limit: String(limit),
-      markRead: markRead ? '1' : '0',
-    });
-    if (beforeId) params.set('beforeId', beforeId);
-    const res = await authFetch(`${API_BASE}/messages/${encodeURIComponent(conversationId)}?${params.toString()}`);
-    return parseJsonOrThrow(res);
+    if (!isMotherlandServerAvailable()) {
+      return serverlessInteractionsEngine.getMessagesServerless(conversationId);
+    }
+    try {
+      const params = new URLSearchParams({
+        limit: String(limit),
+        markRead: markRead ? '1' : '0',
+      });
+      if (beforeId) params.set('beforeId', beforeId);
+      const res = await authFetch(`${API_BASE}/messages/${encodeURIComponent(conversationId)}?${params.toString()}`);
+      if (!res.ok) return serverlessInteractionsEngine.getMessagesServerless(conversationId);
+      const data = await parseJsonOrThrow<{ messages: ChatMessage[]; hasMore: boolean }>(res);
+      const st = serverlessInteractionsEngine.getMessengerStore();
+      if (Array.isArray(data?.messages) && data.messages.length > 0 && !beforeId) {
+        st.messagesByConv[conversationId] = data.messages.slice(-150);
+        serverlessInteractionsEngine.saveMessengerStore(st);
+      }
+      return data;
+    } catch {
+      return serverlessInteractionsEngine.getMessagesServerless(conversationId);
+    }
   },
 
   async markConversationRead(conversationId: string): Promise<{ success: boolean; unreadCount?: number }> {
-    const res = await authFetch(`${API_BASE}/messages/${encodeURIComponent(conversationId)}/read`, {
-      method: 'POST',
-    });
-    return parseJsonOrThrow(res);
+    if (!isMotherlandServerAvailable()) return { success: true, unreadCount: 0 };
+    try {
+      const res = await authFetch(`${API_BASE}/messages/${encodeURIComponent(conversationId)}/read`, {
+        method: 'POST',
+      });
+      if (!res.ok) return { success: true, unreadCount: 0 };
+      return parseJsonOrThrow(res);
+    } catch {
+      return { success: true, unreadCount: 0 };
+    }
   },
 
   async sendMessage(
@@ -3464,24 +4479,59 @@ export const api = {
       messageType?: 'text' | 'system' | 'call';
     }
   ): Promise<{ message: ChatMessage; conversation?: Conversation }> {
-    const res = await authFetch(`${API_BASE}/messages/${encodeURIComponent(conversationId)}`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ text, mediaUrl, ...extra }),
-    });
-    return parseJsonOrThrow(res);
+    if (!isMotherlandServerAvailable()) {
+      return serverlessInteractionsEngine.sendMessageServerless(
+        conversationId,
+        text,
+        getCachedUserProfile(),
+        mediaUrl,
+        extra
+      );
+    }
+    try {
+      const res = await authFetch(`${API_BASE}/messages/${encodeURIComponent(conversationId)}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text, mediaUrl, ...extra }),
+      });
+      if (!res.ok) {
+        return serverlessInteractionsEngine.sendMessageServerless(
+          conversationId,
+          text,
+          getCachedUserProfile(),
+          mediaUrl,
+          extra
+        );
+      }
+      return parseJsonOrThrow(res);
+    } catch {
+      return serverlessInteractionsEngine.sendMessageServerless(
+        conversationId,
+        text,
+        getCachedUserProfile(),
+        mediaUrl,
+        extra
+      );
+    }
   },
 
   async editMessage(conversationId: string, msgId: string, text: string): Promise<{ message: ChatMessage }> {
-    const res = await authFetch(
-      `${API_BASE}/messages/${encodeURIComponent(conversationId)}/${encodeURIComponent(msgId)}`,
-      {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ text }),
-      }
-    );
-    return parseJsonOrThrow(res);
+    const localRes = serverlessInteractionsEngine.editMessageServerless(conversationId, msgId, text);
+    if (!isMotherlandServerAvailable()) return localRes;
+    try {
+      const res = await authFetch(
+        `${API_BASE}/messages/${encodeURIComponent(conversationId)}/${encodeURIComponent(msgId)}`,
+        {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ text }),
+        }
+      );
+      if (!res.ok) return localRes;
+      return parseJsonOrThrow(res);
+    } catch {
+      return localRes;
+    }
   },
 
   async deleteMessage(
@@ -3489,11 +4539,18 @@ export const api = {
     msgId: string,
     mode: 'me' | 'everyone' = 'everyone'
   ): Promise<{ success: boolean; message: ChatMessage }> {
-    const res = await authFetch(
-      `${API_BASE}/messages/${encodeURIComponent(conversationId)}/${encodeURIComponent(msgId)}?mode=${mode}`,
-      { method: 'DELETE' }
-    );
-    return parseJsonOrThrow(res);
+    const localRes = serverlessInteractionsEngine.deleteMessageServerless(conversationId, msgId, mode);
+    if (!isMotherlandServerAvailable()) return localRes;
+    try {
+      const res = await authFetch(
+        `${API_BASE}/messages/${encodeURIComponent(conversationId)}/${encodeURIComponent(msgId)}?mode=${mode}`,
+        { method: 'DELETE' }
+      );
+      if (!res.ok) return localRes;
+      return parseJsonOrThrow(res);
+    } catch {
+      return localRes;
+    }
   },
 
   async reactToMessage(
@@ -3501,26 +4558,41 @@ export const api = {
     msgId: string,
     emoji: string
   ): Promise<{ message: ChatMessage }> {
-    const res = await authFetch(
-      `${API_BASE}/messages/${encodeURIComponent(conversationId)}/${encodeURIComponent(msgId)}/react`,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ emoji }),
-      }
-    );
-    return parseJsonOrThrow(res);
+    const uid = getCachedUserProfile()?.id || 'local';
+    const localRes = serverlessInteractionsEngine.reactToMessageServerless(conversationId, msgId, emoji, uid);
+    if (!isMotherlandServerAvailable()) return localRes;
+    try {
+      const res = await authFetch(
+        `${API_BASE}/messages/${encodeURIComponent(conversationId)}/${encodeURIComponent(msgId)}/react`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ emoji }),
+        }
+      );
+      if (!res.ok) return localRes;
+      return parseJsonOrThrow(res);
+    } catch {
+      return localRes;
+    }
   },
 
   async pinMessage(
     conversationId: string,
     msgId: string
   ): Promise<{ message: ChatMessage; pinnedMessageIds: string[] }> {
-    const res = await authFetch(
-      `${API_BASE}/messages/${encodeURIComponent(conversationId)}/${encodeURIComponent(msgId)}/pin`,
-      { method: 'POST' }
-    );
-    return parseJsonOrThrow(res);
+    const localRes = serverlessInteractionsEngine.pinMessageServerless(conversationId, msgId);
+    if (!isMotherlandServerAvailable()) return localRes;
+    try {
+      const res = await authFetch(
+        `${API_BASE}/messages/${encodeURIComponent(conversationId)}/${encodeURIComponent(msgId)}/pin`,
+        { method: 'POST' }
+      );
+      if (!res.ok) return localRes;
+      return parseJsonOrThrow(res);
+    } catch {
+      return localRes;
+    }
   },
 
   // Platform Adapters
@@ -3617,6 +4689,72 @@ export const api = {
     return parseJsonOrThrow(res);
   },
 
+  // Owner-Only AES-256-GCM Encrypted Lock Vault
+  async getOwnerVault(): Promise<{
+    lockStatus: {
+      lockedFileName: string;
+      algorithm: string;
+      encryptedOnDisk: boolean;
+      initialized: boolean;
+      secretCount: number;
+      lastUpdatedAt: string | null;
+    };
+    secrets: Array<{
+      keyName: string;
+      label: string;
+      category: 'api_key' | 'oauth' | 'database' | 'storage' | 'credential' | 'note';
+      maskedPreview: string;
+      length: number;
+      updatedAt: string;
+      updatedBy: string;
+    }>;
+    systemIntegrations: Array<{
+      name: string;
+      label: string;
+      configured: boolean;
+      source: string;
+    }>;
+    databaseDriver: string;
+  }> {
+    const res = await authFetch(`${API_BASE}/owner/vault`);
+    return parseJsonOrThrow(res);
+  },
+
+  async saveOwnerVaultSecret(payload: {
+    keyName: string;
+    value: string;
+    label?: string;
+    category?: 'api_key' | 'oauth' | 'database' | 'storage' | 'credential' | 'note';
+  }) {
+    const res = await authFetch(`${API_BASE}/owner/vault/secret`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    return parseJsonOrThrow(res);
+  },
+
+  async revealOwnerVaultSecret(keyName: string): Promise<{
+    keyName: string;
+    label: string;
+    value: string;
+    updatedAt: string;
+  }> {
+    const res = await authFetch(`${API_BASE}/owner/vault/reveal`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ keyName }),
+    });
+    return parseJsonOrThrow(res);
+  },
+
+  async deleteOwnerVaultSecret(keyName: string): Promise<{ success: boolean }> {
+    const res = await authFetch(`${API_BASE}/owner/vault/secret/${encodeURIComponent(keyName)}`, {
+      method: 'DELETE',
+    });
+    return parseJsonOrThrow(res);
+  },
+
   // Motherland live (Live TV Channels — 100% Serverless Browser-Direct via IPTV-org & YouTube Live)
   async getMotherlandLiveChannels(params?: {
     region?: string;
@@ -3625,6 +4763,7 @@ export const api = {
     refresh?: string;
   }): Promise<{
     channels: any[];
+    countries?: Array<{ code: string; name: string; flag: string; count: number }>;
     total: number;
     counts?: { all: number; BD: number; BANGLA: number; CARTOON: number; PK: number; IN: number };
   }> {
@@ -3754,17 +4893,19 @@ export const api = {
     video?: LongVideo;
     post?: Post;
   }> {
-    try {
-      const typeQ = preferredType ? `?type=${encodeURIComponent(preferredType)}` : '';
-      const res = await authFetch(
-        `${API_BASE}/videos/resolve/${encodeURIComponent(videoId)}${typeQ}`
-      );
-      if (res.ok) {
-        const data = await res.json();
-        if (data?.found) return data;
+    if (isMotherlandServerAvailable()) {
+      try {
+        const typeQ = preferredType ? `?type=${encodeURIComponent(preferredType)}` : '';
+        const res = await authFetch(
+          `${API_BASE}/videos/resolve/${encodeURIComponent(videoId)}${typeQ}`
+        );
+        if (res.ok) {
+          const data = await res.json();
+          if (data?.found) return data;
+        }
+      } catch {
+        // Fall back to direct YouTube lookup when MOTHERLAND backend is unavailable
       }
-    } catch {
-      // Fall back to direct YouTube lookup when MOTHERLAND backend is unavailable
     }
     const ytResolved = await directYouTubeService.resolveDeepLinkYouTube(videoId, preferredType);
     if (ytResolved) return ytResolved;
@@ -3773,6 +4914,9 @@ export const api = {
 
   // Games Hub, Custom User-Built 3D Games & LIVE SPY Multiplayer
   async getGamesCatalog(): Promise<{ games: GameCatalogEntry[] }> {
+    if (!isMotherlandServerAvailable()) {
+      return { games: SERVERLESS_GAMES_CATALOG };
+    }
     try {
       const res = await authFetch(`${API_BASE}/games/catalog`);
       if (!res.ok) return { games: SERVERLESS_GAMES_CATALOG };
@@ -3849,6 +4993,7 @@ export const api = {
       }
     >;
   }> {
+    if (!isMotherlandServerAvailable()) return { servers: {} };
     try {
       const res = await authFetch(`${API_BASE}/games/worlds/servers`);
       if (!res.ok) return { servers: {} };
@@ -3989,6 +5134,7 @@ export const api = {
     gameId?: string;
     search?: string;
   }): Promise<{ rooms: GameRoomSummary[] }> {
+    if (!isMotherlandServerAvailable()) return { rooms: [] };
     try {
       const qs = new URLSearchParams();
       if (params?.filter) qs.set('filter', params.filter);
@@ -4058,6 +5204,7 @@ export const api = {
   },
 
   async getVoiceRooms(): Promise<{ rooms: VoiceRoomSummary[] }> {
+    if (!isMotherlandServerAvailable()) return { rooms: [] };
     try {
       const res = await authFetch(`${API_BASE}/game-center/voice-rooms`);
       if (!res.ok) return { rooms: [] };
@@ -4121,6 +5268,7 @@ export const api = {
     status?: string;
     gender?: string;
   }): Promise<{ players: ExplorePlayerCard[]; onlineCount: number }> {
+    if (!isMotherlandServerAvailable()) return { players: [], onlineCount: 0 };
     try {
       const qs = new URLSearchParams();
       if (params?.q) qs.set('q', params.q);
@@ -4156,16 +5304,19 @@ export const api = {
       { liked: boolean; likes: number; saved: boolean; comments: number }
     >;
   }> {
-    if (!isMotherlandServerAvailable()) return { interactions: {} };
     const cleaned = Array.from(new Set(ids.map((id) => String(id || '').trim()).filter(Boolean))).slice(0, 60);
     if (cleaned.length === 0) return { interactions: {} };
+    if (!isMotherlandServerAvailable()) {
+      return serverlessInteractionsEngine.getVideoInteractionsServerless(cleaned);
+    }
     try {
       const res = await authFetch(
         `${API_BASE}/videos/interactions?ids=${encodeURIComponent(cleaned.join(','))}`
       );
-      if (!res.ok) return { interactions: {} };
+      if (!res.ok) return serverlessInteractionsEngine.getVideoInteractionsServerless(cleaned);
       const data = await res.json();
       if (data?.interactions && typeof data.interactions === 'object') {
+        serverlessInteractionsEngine.mirrorVideoInteractions(data.interactions);
         return { interactions: data.interactions };
       }
       const likedSet = new Set<string>(Array.isArray(data?.likedIds) ? data.likedIds : []);
@@ -4179,23 +5330,27 @@ export const api = {
           comments: Number(data?.commentCounts?.[id] ?? 0),
         };
       }
+      serverlessInteractionsEngine.mirrorVideoInteractions(interactions);
       return { interactions };
     } catch {
-      return { interactions: {} };
+      return serverlessInteractionsEngine.getVideoInteractionsServerless(cleaned);
     }
   },
 
   async getFollowedCreators(): Promise<{ creators: FollowedCreatorRecord[] }> {
-    if (!getStoredAuthToken() || !isMotherlandServerAvailable()) return { creators: [] };
+    if (!getStoredAuthToken() || !isMotherlandServerAvailable()) {
+      return serverlessInteractionsEngine.getFollowedCreatorsServerless();
+    }
     try {
       const res = await authFetch(`${API_BASE}/creators/following`);
-      if (!res.ok) return { creators: [] };
+      if (!res.ok) return serverlessInteractionsEngine.getFollowedCreatorsServerless();
       const data = (await res.json()) as { creators?: FollowedCreatorRecord[] };
       const creators = Array.isArray(data?.creators) ? data.creators : [];
       setFollowedCreatorsForFeed(creators);
+      serverlessInteractionsEngine.mirrorFollowedCreators(creators);
       return { creators };
     } catch {
-      return { creators: [] };
+      return serverlessInteractionsEngine.getFollowedCreatorsServerless();
     }
   },
 
@@ -4207,19 +5362,75 @@ export const api = {
     avatar?: string;
     channelId?: string;
   }): Promise<{ isFollowing: boolean; creators: FollowedCreatorRecord[] }> {
-    const res = await authFetch(`${API_BASE}/creators/follow`, {
+    const localRes = serverlessInteractionsEngine.toggleFollowCreatorServerless(creator);
+    if (!getStoredAuthToken() || !isMotherlandServerAvailable()) {
+      return localRes;
+    }
+    try {
+      const res = await authFetch(`${API_BASE}/creators/follow`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(creator),
+      });
+      if (isBackendUnavailableStatus(res.status)) return localRes;
+      const data = await parseJsonOrThrow<{
+        isFollowing: boolean;
+        creators: FollowedCreatorRecord[];
+      }>(res);
+      if (Array.isArray(data?.creators)) {
+        setFollowedCreatorsForFeed(data.creators);
+        serverlessInteractionsEngine.mirrorFollowedCreators(data.creators);
+      }
+      return data;
+    } catch {
+      return localRes;
+    }
+  },
+
+  async followCreatorByLink(url: string): Promise<{
+    alreadyFollowing: boolean;
+    isFollowing?: boolean;
+    creator: FollowedCreatorRecord;
+    creators: FollowedCreatorRecord[];
+  }> {
+    const res = await authFetch(`${API_BASE}/creators/follow-by-link`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(creator),
+      body: JSON.stringify({ url }),
     });
     const data = await parseJsonOrThrow<{
-      isFollowing: boolean;
+      alreadyFollowing: boolean;
+      isFollowing?: boolean;
+      creator: FollowedCreatorRecord;
       creators: FollowedCreatorRecord[];
     }>(res);
     if (Array.isArray(data?.creators)) {
       setFollowedCreatorsForFeed(data.creators);
+      serverlessInteractionsEngine.mirrorFollowedCreators(data.creators);
     }
     return data;
+  },
+
+  async getFollowedCreatorsNewVideos(excludeIds: string[] = []): Promise<{ posts: Post[] }> {
+    if (!getStoredAuthToken() || !isMotherlandServerAvailable()) {
+      return { posts: [] };
+    }
+    try {
+      const headers: Record<string, string> = {};
+      if (excludeIds.length > 0) {
+        const csv = capHeaderCsv(excludeIds.slice(0, 80).join(','), 1200);
+        if (csv) headers['x-exclude-ids'] = csv;
+      }
+      const res = await authFetch(`${API_BASE}/creators/new-videos`, {
+        headers,
+        timeoutMs: 4500,
+      });
+      if (!res.ok) return { posts: [] };
+      const data = await res.json();
+      return { posts: Array.isArray(data?.posts) ? data.posts : [] };
+    } catch {
+      return { posts: [] };
+    }
   },
 
   // Meta Facebook Page & Personal Facebook ID/Friends Bridge
@@ -4388,56 +5599,29 @@ export const api = {
     if (params.page) qs.set('page', String(params.page));
     if (params.suggestSeed !== undefined) qs.set('suggestSeed', String(params.suggestSeed));
 
-    try {
-      const controller = new AbortController();
-      const t = window.setTimeout(() => controller.abort(), 14000);
-      const res = await fetch(`${API_BASE}/books/catalog?${qs.toString()}`, {
-        credentials: 'include',
-        signal: controller.signal,
-      });
-      window.clearTimeout(t);
-      if (res.ok) {
-        markMotherlandServerOnline();
-        return await res.json();
+    if (isMotherlandServerAvailable()) {
+      try {
+        const controller = new AbortController();
+        const t = window.setTimeout(() => controller.abort(), 14000);
+        const res = await fetch(`${API_BASE}/books/catalog?${qs.toString()}`, {
+          credentials: 'include',
+          signal: controller.signal,
+        });
+        window.clearTimeout(t);
+        if (res.ok) {
+          markMotherlandServerOnline();
+          const data = await res.json();
+          const ck = `${params.category || 'all'}:${params.country || 'all'}:${(params.q || '').trim()}:${params.page || 1}`;
+          serverlessBooksEngine.mirrorCatalog(ck, data?.items || []);
+          return data;
+        }
+        if (isBackendUnavailableStatus(res.status)) markMotherlandServerOffline();
+      } catch (err) {
+        if (isBackendUnavailableError(err)) markMotherlandServerOffline();
       }
-    } catch {
-      // Fallback directly to Wikisource + OpenLibrary CORS APIs if server is still waking
     }
 
-    const qText = (params.q || '').trim() || 'রবীন্দ্রনাথ';
-    const items: BookCatalogItem[] = [];
-    try {
-      const wsRes = await fetch(
-        `https://bn.wikisource.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(qText)}&srnamespace=0&srlimit=16&format=json&origin=*`
-      );
-      if (wsRes.ok) {
-        const wsJson = await wsRes.json();
-        const hits = Array.isArray(wsJson?.query?.search) ? wsJson.query.search : [];
-        const seen = new Set<string>();
-        for (const h of hits) {
-          const base = String(h?.title || '').split('/')[0].trim();
-          if (!base || seen.has(base)) continue;
-          seen.add(base);
-          items.push({
-            id: `ws_${encodeURIComponent(base)}`,
-            source: 'wikisource',
-            title: base,
-            author: 'বাংলা উইকিসংকলন',
-            category: 'literature',
-            categoryLabel: 'বাংলা সাহিত্য',
-            language: 'bn',
-            country: 'GLOBAL',
-            summary: String(h?.snippet || '').replace(/<[^>]+>/g, '') || base,
-            pageTitle: base,
-            externalUrl: `https://bn.wikisource.org/wiki/${encodeURIComponent(base)}`,
-            readableInApp: true,
-          });
-        }
-      }
-    } catch {
-      // Ignore direct fallback failure
-    }
-    return { items, page: params.page || 1, hasMore: false, suggestions: items.slice(0, 8) };
+    return serverlessBooksEngine.getBooksCatalogServerless(params);
   },
 
   async getBookReaderContent(params: {
@@ -4466,153 +5650,70 @@ export const api = {
     if (params.author) qs.set('author', params.author);
     if (params.externalUrl) qs.set('externalUrl', params.externalUrl);
 
-    try {
-      const controller = new AbortController();
-      const t = window.setTimeout(() => controller.abort(), 16000);
-      const res = await fetch(`${API_BASE}/books/read?${qs.toString()}`, {
-        credentials: 'include',
-        signal: controller.signal,
-      });
-      window.clearTimeout(t);
-      if (res.ok) {
-        markMotherlandServerOnline();
-        return await res.json();
-      }
-    } catch {
-      // Fall back to direct CORS Wikisource fetch
-    }
-
-    const page = params.chapterTitle || params.pageTitle || params.title;
-    if (params.source === 'wikisource' && page) {
+    if (isMotherlandServerAvailable()) {
       try {
-        const wsRes = await fetch(
-          `https://bn.wikisource.org/w/api.php?action=parse&page=${encodeURIComponent(page)}&prop=text&redirects=1&format=json&origin=*`
-        );
-        if (wsRes.ok) {
-          const wsJson = await wsRes.json();
-          const rawHtml = String(wsJson?.parse?.text?.['*'] || '');
-          const textOnly = rawHtml
-            .replace(/<script[\s\S]*?<\/script>/gi, '')
-            .replace(/<style[\s\S]*?<\/style>/gi, '')
-            .replace(/<br\s*\/?>/gi, '\n')
-            .replace(/<\/(?:p|div|h1|h2|h3|h4|li)>/gi, '\n\n')
-            .replace(/<[^>]+>/g, ' ');
-          const paras = textOnly
-            .split(/\n{2,}/)
-            .map((p) => p.replace(/[ \t]+/g, ' ').trim())
-            .filter((p) => p.length > 4);
-          return {
-            id: params.id,
-            source: 'wikisource',
-            title: params.title,
-            author: params.author || 'বাংলা উইকিসংকলন',
-            chapterTitle: page,
-            chapters: [],
-            paragraphs: paras.length > 0 ? paras : ['মূল পৃষ্ঠা থেকে রচনাটি লোড করা হচ্ছে।'],
-            externalUrl: params.externalUrl || `https://bn.wikisource.org/wiki/${encodeURIComponent(page)}`,
-            wordCount: paras.join(' ').split(/\s+/).length,
-            readMinutes: Math.max(1, Math.ceil(paras.join(' ').split(/\s+/).length / 180)),
-          };
+        const controller = new AbortController();
+        const t = window.setTimeout(() => controller.abort(), 16000);
+        const res = await fetch(`${API_BASE}/books/read?${qs.toString()}`, {
+          credentials: 'include',
+          signal: controller.signal,
+        });
+        window.clearTimeout(t);
+        if (res.ok) {
+          markMotherlandServerOnline();
+          const content = await res.json();
+          const ck = `${params.source}:${params.id}:${params.chapterTitle || ''}:${params.chapterOffset || 0}`;
+          serverlessBooksEngine.mirrorReader(ck, content);
+          return content;
         }
-      } catch {
-        // Ignore fallback failure
+        if (isBackendUnavailableStatus(res.status)) markMotherlandServerOffline();
+      } catch (err) {
+        if (isBackendUnavailableError(err)) markMotherlandServerOffline();
       }
     }
 
-    return {
-      id: params.id,
-      source: params.source,
-      title: params.title,
-      author: params.author || 'Library',
-      chapterTitle: params.chapterTitle || 'সম্পূর্ণ বই',
-      chapters: [],
-      paragraphs: ['বইটি লোড করতে সমস্যা হয়েছে। নিচের মূল উৎসে ক্লিক করে সরাসরি পড়ুন।'],
-      externalUrl: params.externalUrl || 'https://bn.wikisource.org',
-      wordCount: 15,
-      readMinutes: 1,
-    };
+    return serverlessBooksEngine.getBookReaderServerless(params);
   },
 
   async getQuranSurahs(): Promise<{ surahs: QuranSurahMeta[] }> {
-    try {
-      const res = await fetch(`${API_BASE}/quran/surahs`, { credentials: 'include' });
-      if (res.ok) {
-        markMotherlandServerOnline();
-        return await res.json();
+    if (isMotherlandServerAvailable()) {
+      try {
+        const res = await fetch(`${API_BASE}/quran/surahs`, { credentials: 'include' });
+        if (res.ok) {
+          markMotherlandServerOnline();
+          const data = await res.json();
+          if (Array.isArray(data?.surahs)) {
+            serverlessQuranEngine.mirrorSurahs(data.surahs);
+          }
+          return data;
+        }
+        if (isBackendUnavailableStatus(res.status)) markMotherlandServerOffline();
+      } catch (err) {
+        if (isBackendUnavailableError(err)) markMotherlandServerOffline();
       }
-    } catch {
-      // Fall back to direct AlQuran Cloud metadata if backend offline
     }
-    try {
-      const r = await fetch('https://api.alquran.cloud/v1/surah');
-      const j = await r.json();
-      const surahs: QuranSurahMeta[] = (j?.data || []).map((s: any) => ({
-        number: Number(s.number),
-        arabicName: String(s.name || ''),
-        englishName: String(s.englishName || ''),
-        bengaliName: String(s.englishName || ''),
-        meaningBengali: String(s.englishNameTranslation || ''),
-        revelationType: String(s.revelationType || '').toLowerCase() === 'medinan' ? 'মাদানী' : 'মক্কী',
-        ayahCount: Number(s.numberOfAyahs || 0),
-      }));
-      return { surahs };
-    } catch {
-      return { surahs: [] };
-    }
+    return serverlessQuranEngine.getSurahsServerless();
   },
 
   async getQuranSurah(surahNumber: number): Promise<QuranSurahData | null> {
     const num = Math.min(114, Math.max(1, Math.floor(surahNumber || 1)));
-    try {
-      const res = await fetch(`${API_BASE}/quran/surah/${num}`, { credentials: 'include' });
-      if (res.ok) {
-        markMotherlandServerOnline();
-        return await res.json();
-      }
-    } catch {
-      // Direct verified mirror fallback if needed
-    }
-    try {
-      const r = await fetch(
-        `https://api.alquran.cloud/v1/surah/${num}/editions/quran-uthmani,bn.bengali,en.transliteration,ar.alafasy`
-      );
-      if (r.ok) {
-        const j = await r.json();
-        const eds: any[] = j?.data || [];
-        const uth = eds.find((e) => e?.edition?.identifier === 'quran-uthmani');
-        const bn = eds.find((e) => e?.edition?.identifier === 'bn.bengali');
-        const tr = eds.find((e) => e?.edition?.identifier === 'en.transliteration');
-        const al = eds.find((e) => e?.edition?.identifier === 'ar.alafasy');
-        if (uth?.ayahs?.length && bn?.ayahs?.length) {
-          return {
-            surah: {
-              number: num,
-              arabicName: String(uth.name || ''),
-              englishName: String(uth.englishName || `Surah ${num}`),
-              bengaliName: String(uth.englishName || `সূরা ${num}`),
-              meaningBengali: String(uth.englishNameTranslation || ''),
-              revelationType: String(uth.revelationType || '').toLowerCase() === 'medinan' ? 'মাদানী' : 'মক্কী',
-              ayahCount: uth.ayahs.length,
-            },
-            bismillahPre: num !== 1 && num !== 9,
-            ayahs: uth.ayahs.map((a: any, i: number) => ({
-              numberInSurah: Number(a.numberInSurah || i + 1),
-              globalNumber: Number(a.number || i + 1),
-              arabic: String(a.text || '').replace(/\ufeff/g, '').trim(),
-              bengaliPronunciation: String(tr?.ayahs?.[i]?.text || ''),
-              bengaliMeaning: String(bn.ayahs[i]?.text || ''),
-              audioUrl: String(
-                al?.ayahs?.[i]?.audio ||
-                  `https://cdn.islamic.network/quran/audio/128/ar.alafasy/${Number(a.number || i + 1)}.mp3`
-              ),
-            })),
-          };
+    if (isMotherlandServerAvailable()) {
+      try {
+        const res = await fetch(`${API_BASE}/quran/surah/${num}`, { credentials: 'include' });
+        if (res.ok) {
+          markMotherlandServerOnline();
+          const data = await res.json();
+          if (data?.ayahs?.length) {
+            serverlessQuranEngine.mirrorSurahContent(num, data);
+          }
+          return data;
         }
+        if (isBackendUnavailableStatus(res.status)) markMotherlandServerOffline();
+      } catch (err) {
+        if (isBackendUnavailableError(err)) markMotherlandServerOffline();
       }
-    } catch {
-      // Ignore error
     }
-    return null;
+    return serverlessQuranEngine.getSurahServerless(num);
   },
 
   async fetchPleasantTtsAudioUrl(
@@ -4624,7 +5725,9 @@ export const api = {
       signal?: AbortSignal;
     } = {}
   ): Promise<string | null> {
-    for (let attempt = 0; attempt < 2; attempt++) {
+    if (!isMotherlandServerAvailable()) return null;
+    const maxAttempts = options.mode === 'quran-male-bn' ? 3 : 2;
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
       if (options.signal?.aborted) return null;
       try {
         const res = await fetch(`${API_BASE}/tts/speak`, {
@@ -4648,8 +5751,8 @@ export const api = {
       } catch {
         if (options.signal?.aborted) return null;
       }
-      if (attempt === 0) {
-        await new Promise((r) => setTimeout(r, 160));
+      if (attempt + 1 < maxAttempts) {
+        await new Promise((r) => setTimeout(r, 180));
       }
     }
     return null;
@@ -4661,6 +5764,7 @@ export const api = {
     genre?: MovieGenre;
     q?: string;
     page?: number;
+    mode?: MovieHouseMode;
   }): Promise<{ items: MovieCatalogItem[]; suggestions: MovieCatalogItem[]; page: number; hasMore: boolean }> {
     const qs = new URLSearchParams();
     if (params.region) qs.set('region', params.region);
@@ -4668,66 +5772,269 @@ export const api = {
     if (params.genre) qs.set('genre', params.genre);
     if (params.q) qs.set('q', params.q);
     if (params.page) qs.set('page', String(params.page));
+    qs.set('mode', 'cinema');
 
-    try {
-      const controller = new AbortController();
-      const t = window.setTimeout(() => controller.abort(), 16000);
-      const res = await fetch(`${API_BASE}/movies/catalog?${qs.toString()}`, {
-        credentials: 'include',
-        signal: controller.signal,
-      });
-      window.clearTimeout(t);
-      if (res.ok) {
-        markMotherlandServerOnline();
-        return await res.json();
+    if (isMotherlandServerAvailable()) {
+      try {
+        const controller = new AbortController();
+        const t = window.setTimeout(() => controller.abort(), 16000);
+        const res = await fetch(`${API_BASE}/movies/catalog?${qs.toString()}`, {
+          credentials: 'include',
+          signal: controller.signal,
+        });
+        window.clearTimeout(t);
+        if (res.ok) {
+          markMotherlandServerOnline();
+          const data = await res.json();
+          serverlessMovieHouseEngine.mirrorCatalog({ ...params, mode: 'cinema' }, data);
+          return data;
+        }
+        if (isBackendUnavailableStatus(res.status)) markMotherlandServerOffline();
+      } catch (err) {
+        if (isBackendUnavailableError(err)) markMotherlandServerOffline();
       }
-    } catch {
-      // Ignore error cleanly
     }
-    return { items: [], suggestions: [], page: params.page || 1, hasMore: false };
+    return serverlessMovieHouseEngine.getCatalogServerless({ ...params, mode: 'cinema' });
   },
 
   async getMovieDetail(params: {
     id: string;
     title: string;
-    source?: 'youtube' | 'dailymotion' | 'archive' | 'bilibili' | 'rutube';
+    source?: MovieCatalogItem['source'];
     region?: Exclude<MovieRegion, 'all' | 'kolkata_bn' | 'hindi_dub'>;
     genre?: Exclude<MovieGenre, 'all'>;
-    contentType?: 'movie' | 'drama' | 'series';
+    contentType?: 'movie' | 'drama' | 'series' | 'anime';
     channelTitle?: string;
     thumbnailUrl?: string;
     youtubeId?: string;
     embedUrl?: string;
     videoUrl?: string;
+    imdbId?: string;
+    tmdbId?: number;
+    mode?: MovieHouseMode;
   }): Promise<MovieDetailResult> {
+    const mode: MovieHouseMode = 'cinema';
+    const cacheKey = `${mode}:${params.source || ''}:${params.id}:${params.imdbId || ''}`;
+    const existing = movieDetailPromiseCache.get(cacheKey);
+    if (existing && Date.now() < existing.expiresAt) {
+      return existing.promise;
+    }
+
     const qs = new URLSearchParams();
     qs.set('id', params.id);
     qs.set('title', params.title);
-    if (params.source) qs.set('source', params.source);
+    qs.set('mode', mode);
+    if (params.source && params.source !== 'youtube') qs.set('source', params.source);
     if (params.region) qs.set('region', params.region);
     if (params.genre) qs.set('genre', params.genre);
     if (params.contentType) qs.set('contentType', params.contentType);
     if (params.channelTitle) qs.set('channelTitle', params.channelTitle);
     if (params.thumbnailUrl) qs.set('thumbnailUrl', params.thumbnailUrl);
-    if (params.youtubeId) qs.set('youtubeId', params.youtubeId);
     if (params.embedUrl) qs.set('embedUrl', params.embedUrl);
     if (params.videoUrl) qs.set('videoUrl', params.videoUrl);
+    if (params.imdbId) qs.set('imdbId', params.imdbId);
+    if (params.tmdbId) qs.set('tmdbId', String(params.tmdbId));
 
-    try {
-      const controller = new AbortController();
-      const t = window.setTimeout(() => controller.abort(), 14000);
-      const res = await fetch(`${API_BASE}/movies/detail?${qs.toString()}`, {
-        credentials: 'include',
-        signal: controller.signal,
-      });
-      window.clearTimeout(t);
-      if (res.ok) {
-        markMotherlandServerOnline();
-        return await res.json();
+    const promise = (async (): Promise<MovieDetailResult> => {
+      if (isMotherlandServerAvailable()) {
+        try {
+          const controller = new AbortController();
+          const t = window.setTimeout(() => controller.abort(), 14000);
+          const res = await fetch(`${API_BASE}/movies/detail?${qs.toString()}`, {
+            credentials: 'include',
+            signal: controller.signal,
+          });
+          window.clearTimeout(t);
+          if (res.ok) {
+            markMotherlandServerOnline();
+            const detail = await res.json();
+            serverlessMovieHouseEngine.mirrorDetail(params.id, detail);
+            return detail;
+          }
+          if (isBackendUnavailableStatus(res.status)) markMotherlandServerOffline();
+        } catch (err) {
+          if (isBackendUnavailableError(err)) markMotherlandServerOffline();
+        }
       }
-    } catch {
-      // Ignore error cleanly
+      movieDetailPromiseCache.delete(cacheKey);
+      return serverlessMovieHouseEngine.getDetailServerless({
+        id: params.id,
+        title: params.title,
+        imdbId: params.imdbId,
+        tmdbId: params.tmdbId,
+        contentType: params.contentType,
+        source: params.source,
+        mode,
+      });
+    })();
+
+    movieDetailPromiseCache.set(cacheKey, {
+      promise,
+      expiresAt: Date.now() + 5 * 60 * 1000,
+    });
+    return promise;
+  },
+
+  async resolveMovieStream(
+    source: string,
+    id: string,
+    embedUrl?: string,
+    meta?: {
+      title?: string;
+      year?: string;
+      region?: string;
+      contentType?: string;
+      season?: number;
+      episode?: number;
+      lang?: string;
     }
-    return { episodes: [], related: [] };
+  ): Promise<{
+    hlsUrl?: string | null;
+    videoUrl?: string | null;
+    streams?: MovieServerStream[];
+    subtitles?: MovieSubtitleTrack[];
+    availableLanguages?: MovieLanguageOption[];
+    storyboard?: MovieStoryboardData;
+  } | null> {
+    const cleanSource = String(source || 'cinema').trim().toLowerCase();
+    const cleanId = String(id || '').trim();
+    if (!cleanSource || (!cleanId && !meta?.title)) return null;
+    if (
+      cleanSource !== 'cinema' &&
+      cleanSource !== 'archive' &&
+      cleanSource !== 'dailymotion' &&
+      cleanSource !== 'rutube' &&
+      cleanSource !== 'peertube' &&
+      cleanSource !== 'odysee' &&
+      cleanSource !== 'bilibili'
+    ) {
+      return null;
+    }
+
+    const cleanLang = String(meta?.lang || '').trim().toLowerCase();
+    const cacheKey = `${cleanSource}:${cleanId}:s${meta?.season || 0}:e${meta?.episode || 0}:${cleanLang}:${(meta?.title || '').toLowerCase()}`;
+    const existing = movieStreamPromiseCache.get(cacheKey);
+    if (existing && Date.now() < existing.expiresAt) {
+      return existing.promise;
+    }
+
+    const qs = new URLSearchParams({ source: cleanSource, id: cleanId });
+    if (embedUrl) qs.set('embedUrl', embedUrl);
+    if (meta?.title) qs.set('title', meta.title);
+    if (meta?.year) qs.set('year', meta.year);
+    if (meta?.region) qs.set('region', meta.region);
+    if (meta?.contentType) qs.set('contentType', meta.contentType);
+    if (meta?.season) qs.set('season', String(meta.season));
+    if (meta?.episode) qs.set('episode', String(meta.episode));
+    if (meta?.lang) qs.set('lang', meta.lang);
+
+    const promise = (async () => {
+      if (isMotherlandServerAvailable()) {
+        try {
+          const controller = new AbortController();
+          const t = window.setTimeout(() => controller.abort(), cleanSource === 'cinema' ? 9500 : 4500);
+          const res = await fetch(`${API_BASE}/movies/resolve-stream?${qs.toString()}`, {
+            credentials: 'include',
+            signal: controller.signal,
+          });
+          window.clearTimeout(t);
+          if (res.ok) {
+            return await res.json();
+          }
+          if (isBackendUnavailableStatus(res.status)) markMotherlandServerOffline();
+        } catch (err) {
+          if (isBackendUnavailableError(err)) markMotherlandServerOffline();
+        }
+      }
+      const fallbackStream = await serverlessMovieHouseEngine.resolveStreamServerless(cleanSource, cleanId, embedUrl, meta);
+      if (!fallbackStream) movieStreamPromiseCache.delete(cacheKey);
+      return fallbackStream;
+    })();
+
+    movieStreamPromiseCache.set(cacheKey, {
+      promise,
+      expiresAt: Date.now() + 10 * 60 * 1000,
+    });
+    return promise;
+  },
+
+  async getMovieInteractions(movieId: string): Promise<{
+    likes: number;
+    reaction: ReactionType | null;
+    isLiked: boolean;
+    isSaved: boolean;
+    commentsCount: number;
+    comments: PostComment[];
+  }> {
+    if (!isMotherlandServerAvailable()) {
+      return { likes: 0, reaction: null, isLiked: false, isSaved: false, commentsCount: 0, comments: [] };
+    }
+    try {
+      const res = await authFetch(`${API_BASE}/movies/${encodeURIComponent(movieId)}/interactions`);
+      if (!res.ok) {
+        return { likes: 0, reaction: null, isLiked: false, isSaved: false, commentsCount: 0, comments: [] };
+      }
+      return await res.json();
+    } catch {
+      return { likes: 0, reaction: null, isLiked: false, isSaved: false, commentsCount: 0, comments: [] };
+    }
+  },
+
+  async reactToMovie(
+    movieId: string,
+    reaction: ReactionType = 'like'
+  ): Promise<{ likes: number; isLiked: boolean; reaction: ReactionType | null }> {
+    const res = await authFetch(`${API_BASE}/movies/${encodeURIComponent(movieId)}/react`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ reaction }),
+    });
+    return parseJsonOrThrow<{ likes: number; isLiked: boolean; reaction: ReactionType | null }>(res);
+  },
+
+  async toggleSaveMovie(movieId: string): Promise<{ isSaved: boolean }> {
+    const res = await authFetch(`${API_BASE}/movies/${encodeURIComponent(movieId)}/save`, {
+      method: 'POST',
+    });
+    return parseJsonOrThrow<{ isSaved: boolean }>(res);
+  },
+
+  async addMovieComment(
+    movieId: string,
+    text: string,
+    parentId?: string
+  ): Promise<{ comment: PostComment; totalComments: number }> {
+    const res = await authFetch(`${API_BASE}/movies/${encodeURIComponent(movieId)}/comments`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text, ...(parentId ? { parentId } : {}) }),
+    });
+    return parseJsonOrThrow<{ comment: PostComment; totalComments: number }>(res);
+  },
+
+  async likeMovieComment(
+    movieId: string,
+    commentId: string
+  ): Promise<{ isLiked: boolean; likesCount: number; comment: PostComment }> {
+    const res = await authFetch(
+      `${API_BASE}/movies/${encodeURIComponent(movieId)}/comments/${encodeURIComponent(commentId)}/like`,
+      {
+        method: 'POST',
+      }
+    );
+    return parseJsonOrThrow<{ isLiked: boolean; likesCount: number; comment: PostComment }>(res);
+  },
+
+  async deleteMovieComment(
+    movieId: string,
+    commentId: string
+  ): Promise<{ success: boolean; totalComments: number }> {
+    const res = await authFetch(
+      `${API_BASE}/movies/${encodeURIComponent(movieId)}/comments/${encodeURIComponent(commentId)}`,
+      {
+        method: 'DELETE',
+      }
+    );
+    return parseJsonOrThrow<{ success: boolean; totalComments: number }>(res);
   },
 };

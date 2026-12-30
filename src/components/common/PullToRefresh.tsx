@@ -33,14 +33,10 @@ export const PullToRefresh: React.FC<PullToRefreshProps> = ({
     ) {
       return true;
     }
-    // Check if nested inside a scrolled inner element
+    // Check if nested inside a scrolled inner element without triggering getComputedStyle layout flush
     let cur: HTMLElement | null = target;
     while (cur && cur !== document.body) {
-      const style = window.getComputedStyle(cur);
-      if (
-        (style.overflowY === 'auto' || style.overflowY === 'scroll') &&
-        cur.scrollTop > 2
-      ) {
+      if (cur.scrollTop > 2 && cur.scrollHeight > cur.clientHeight + 4) {
         return true;
       }
       cur = cur.parentElement;
@@ -50,7 +46,7 @@ export const PullToRefresh: React.FC<PullToRefreshProps> = ({
 
   const handleTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
     if (disabled || isRefreshingRef.current) return;
-    if (typeof window !== 'undefined' && window.scrollY > 3) return;
+    if (typeof window !== 'undefined' && window.scrollY > 1) return;
     if (e.touches.length !== 1) return;
     if (shouldIgnoreTarget(e.target)) return;
 
@@ -64,9 +60,13 @@ export const PullToRefresh: React.FC<PullToRefreshProps> = ({
     if (disabled || isRefreshingRef.current || startYRef.current === null || startXRef.current === null) {
       return;
     }
-    if (typeof window !== 'undefined' && window.scrollY > 3) {
+    if (typeof window !== 'undefined' && window.scrollY > 1) {
       startYRef.current = null;
-      setPullPx(0);
+      startXRef.current = null;
+      if (isPullingRef.current) {
+        isPullingRef.current = false;
+        setPullPx(0);
+      }
       return;
     }
 
@@ -75,10 +75,10 @@ export const PullToRefresh: React.FC<PullToRefreshProps> = ({
     const dx = Math.abs(touch.clientX - startXRef.current);
 
     if (!isPullingRef.current) {
-      // Require vertical downward dominance so horizontal swipes / scrolling work untouched
-      if (dy > 10 && dy > dx * 1.4) {
+      // Require strong vertical downward pull at scrollY=0 so normal flicks/swipes never snag
+      if (dy > 16 && dy > dx * 1.65) {
         isPullingRef.current = true;
-      } else if (dx > 12 || dy < -8) {
+      } else if (dx > 12 || dy < -6) {
         startYRef.current = null;
         startXRef.current = null;
         return;
@@ -86,7 +86,7 @@ export const PullToRefresh: React.FC<PullToRefreshProps> = ({
     }
 
     if (isPullingRef.current && dy > 0) {
-      const damped = Math.min(MAX_PULL_PX, Math.round(dy * 0.48));
+      const damped = Math.min(MAX_PULL_PX, Math.round(dy * 0.45));
       setPullPx(damped);
     }
   };

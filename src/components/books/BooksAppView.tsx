@@ -1,13 +1,15 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   BookOpen,
   Bookmark,
+  Camera,
   ChevronLeft,
   ChevronRight,
   ExternalLink,
   FileText,
   GraduationCap,
+  Image as ImageIcon,
   Loader2,
   Moon,
   RefreshCw,
@@ -28,6 +30,16 @@ import {
 } from '../../api';
 import { useBackHandler } from '../../hooks/useBackNavigation';
 import { QuranReaderModal } from './QuranReaderModal';
+
+const LazyPdfStudioModal = lazy(() =>
+  import('./PdfStudioModal').then((mod) => ({ default: mod.PdfStudioModal }))
+);
+const LazyDigitalCameraModal = lazy(() =>
+  import('./DigitalCameraModal').then((mod) => ({ default: mod.DigitalCameraModal }))
+);
+const LazyPhotoGalleryModal = lazy(() =>
+  import('./PhotoGalleryModal').then((mod) => ({ default: mod.PhotoGalleryModal }))
+);
 
 interface BooksAppViewProps {
   onBack: () => void;
@@ -211,8 +223,11 @@ export const BooksAppView: React.FC<BooksAppViewProps> = ({ onBack }) => {
   const [savedBooks, setSavedBooks] = useState<BookCatalogItem[]>(loadSavedBooks);
   const [progressMap, setProgressMap] = useState<Record<string, SavedBookProgress>>(loadProgressMap);
 
-  // Quran 3D Reader Modal
+  // Quran 3D Reader, PDF Studio, Digital Camera & Photo Gallery Modals
   const [isQuranOpen, setIsQuranOpen] = useState(false);
+  const [isPdfOpen, setIsPdfOpen] = useState(false);
+  const [isDigitalCameraOpen, setIsDigitalCameraOpen] = useState(false);
+  const [isGalleryOpen, setIsGalleryOpen] = useState(false);
 
   // 3D Landscape Book Reader State
   const [selectedBook, setSelectedBook] = useState<BookCatalogItem | null>(null);
@@ -951,8 +966,8 @@ export const BooksAppView: React.FC<BooksAppViewProps> = ({ onBack }) => {
             aria-label={isSaved ? 'Remove bookmark' : 'Bookmark book'}
             className={`absolute -top-0.5 right-3 w-7 h-7 rounded-lg flex items-center justify-center shadow transition-opacity ${
               isSaved
-                ? 'bg-[var(--accent-primary)] text-[var(--accent-primary-contrast)] opacity-100'
-                : 'bg-black/60 text-white opacity-0 group-hover:opacity-100'
+                ? 'bg-[var(--accent-primary)] text-[var(--accent-primary-contrast)] border border-amber-300/60 opacity-100'
+                : 'ml-glass-icon-dark text-white opacity-0 group-hover:opacity-100'
             }`}
           >
             <Bookmark className={`w-3.5 h-3.5 ${isSaved ? 'fill-current' : ''}`} />
@@ -1069,20 +1084,22 @@ export const BooksAppView: React.FC<BooksAppViewProps> = ({ onBack }) => {
   return (
     <div data-testid="books-app-view" className="min-h-[82vh] pb-24 space-y-5 transition-colors">
       {/* Library Masthead + Prominent Large 3D Holy Quran Book Button beside Title */}
-      <div className="sticky top-[56px] z-20 -mx-2 sm:mx-0 px-3 py-3 rounded-b-2xl sm:rounded-2xl ml-glass border-b sm:border border-[var(--border-subtle)] space-y-3">
+      <div className="sticky top-[56px] z-20 -mx-2 sm:mx-0 px-3 py-3 rounded-b-2xl sm:rounded-2xl ml-glass border-b sm:border border-amber-400/25 space-y-3">
         <div className="flex items-center justify-between gap-2.5">
           <div className="flex items-center gap-2.5 min-w-0">
             <button
               type="button"
               onClick={onBack}
-              className="min-h-[44px] min-w-[44px] rounded-xl bg-[var(--bg-surface-alt)] hover:bg-[var(--bg-surface)] border border-[var(--border-subtle)] flex items-center justify-center text-[var(--text-primary)] shrink-0"
+              className="min-h-[44px] min-w-[44px] rounded-xl ml-glass-icon flex items-center justify-center text-[var(--text-primary)] shrink-0"
               aria-label="Back to feed"
             >
               <ArrowLeft className="w-5 h-5" />
             </button>
             <div className="min-w-0">
               <div className="flex items-center gap-2">
-                <BookOpen className="w-4 h-4 text-[var(--accent-primary)] shrink-0" />
+                <span className="w-7 h-7 rounded-lg ml-glass-icon flex items-center justify-center shrink-0">
+                  <BookOpen className="w-4 h-4 text-[var(--accent-primary)]" />
+                </span>
                 <h1 className="text-base sm:text-lg font-bold text-[var(--text-primary)] truncate">
                   গ্রন্থাগার ও পাঠ্যবই
                 </h1>
@@ -1093,8 +1110,8 @@ export const BooksAppView: React.FC<BooksAppViewProps> = ({ onBack }) => {
             </div>
           </div>
 
-          {/* PROMINENT LARGE 3D HOLY QURAN BOOK BUTTON RIGHT BESIDE TITLE */}
-          <div className="flex items-center gap-2.5 shrink-0">
+          {/* 3D HOLY QURAN + COMPACT STACKED DIGITAL CAMERA & GALLERY + SAVED BOOKS */}
+          <div className="flex items-center gap-2 shrink-0">
             <button
               type="button"
               data-testid="open-quran-3d-btn"
@@ -1119,13 +1136,37 @@ export const BooksAppView: React.FC<BooksAppViewProps> = ({ onBack }) => {
               </div>
             </button>
 
+            {/* SMALL MODERN DIGITAL CAMERA (TOP) + PHOTO GALLERY (BOTTOM) BESIDE QURAN */}
+            <div className="flex flex-col gap-1 shrink-0">
+              <button
+                type="button"
+                data-testid="open-digital-camera-btn"
+                onClick={() => setIsDigitalCameraOpen(true)}
+                className="w-8 h-7 sm:w-9 sm:h-[30px] rounded-lg bg-gradient-to-br from-slate-800 to-slate-950 border border-amber-400/45 shadow-sm flex items-center justify-center text-amber-300 hover:border-amber-300 transition-colors"
+                aria-label="আধুনিক ডিজিটাল ক্যামেরা খুলুন"
+                title="ডিজিটাল ক্যামেরা"
+              >
+                <Camera className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                data-testid="open-photo-gallery-btn"
+                onClick={() => setIsGalleryOpen(true)}
+                className="w-8 h-7 sm:w-9 sm:h-[30px] rounded-lg bg-gradient-to-br from-sky-700 to-indigo-900 border border-sky-300/45 shadow-sm flex items-center justify-center text-sky-100 hover:border-sky-200 transition-colors"
+                aria-label="গ্যালারি খুলুন"
+                title="গ্যালারি"
+              >
+                <ImageIcon className="w-3.5 h-3.5" />
+              </button>
+            </div>
+
             <button
               type="button"
               onClick={() => setShowSavedOnly((v) => !v)}
-              className={`min-h-[42px] px-3 rounded-xl border text-xs font-medium inline-flex items-center gap-1.5 transition-colors shrink-0 ${
+              className={`min-h-[42px] px-3 rounded-xl text-xs font-medium inline-flex items-center gap-1.5 transition-colors shrink-0 ${
                 showSavedOnly
-                  ? 'bg-[var(--accent-primary)] text-[var(--accent-primary-contrast)] border-[var(--accent-primary)]'
-                  : 'bg-[var(--bg-surface-alt)] text-[var(--text-primary)] border-[var(--border-subtle)]'
+                  ? 'bg-[var(--accent-primary)] text-[var(--accent-primary-contrast)] border border-amber-300/60 shadow-sm'
+                  : 'ml-glass-chip text-[var(--text-primary)]'
               }`}
             >
               <Bookmark className="w-4 h-4" />
@@ -1135,29 +1176,42 @@ export const BooksAppView: React.FC<BooksAppViewProps> = ({ onBack }) => {
           </div>
         </div>
 
-        {/* Universal Live Book Search */}
-        <div className="relative">
-          <Search className="w-4 h-4 text-[var(--text-muted)] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-          <input
-            type="text"
-            value={searchInput}
-            onChange={(e) => setSearchInput(e.target.value)}
-            placeholder="যেকোনো বই, লেখক, উপন্যাস বা শ্রেণি লিখুন (বাংলা ও বিশ্বসাহিত্য)..."
-            className="w-full min-h-[44px] pl-10 pr-10 py-2 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] text-sm text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--accent-primary)]"
-          />
-          {searchInput && (
-            <button
-              type="button"
-              onClick={() => {
-                setSearchInput('');
-                setActiveQuery('');
-              }}
-              className="absolute right-2 top-1/2 -translate-y-1/2 w-8 h-8 rounded-lg flex items-center justify-center text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-              aria-label="Clear book search"
-            >
-              <X className="w-4 h-4" />
-            </button>
-          )}
+        {/* Universal Live Book Search + Small Compact PDF Button on Right */}
+        <div className="flex items-center gap-2">
+          <div className="relative flex-1 min-w-0">
+            <Search className="w-4 h-4 text-[var(--text-muted)] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <input
+              type="text"
+              value={searchInput}
+              onChange={(e) => setSearchInput(e.target.value)}
+              placeholder="যেকোনো বই, লেখক, উপন্যাস বা শ্রেণি লিখুন (বাংলা ও বিশ্বসাহিত্য)..."
+              className="w-full min-h-[44px] pl-10 pr-10 py-2 rounded-xl bg-[var(--bg-surface)] border border-amber-400/20 text-sm text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--accent-primary)]"
+            />
+            {searchInput && (
+              <button
+                type="button"
+                onClick={() => {
+                  setSearchInput('');
+                  setActiveQuery('');
+                }}
+                className="absolute right-2 top-1/2 -translate-y-1/2 w-8 h-8 rounded-lg ml-glass-icon flex items-center justify-center text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                aria-label="Clear book search"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            )}
+          </div>
+
+          <button
+            type="button"
+            data-testid="open-pdf-studio-btn"
+            onClick={() => setIsPdfOpen(true)}
+            className="min-h-[44px] px-3 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold inline-flex items-center gap-1.5 shadow-sm shrink-0 transition-colors"
+            aria-label="পিডিএফ ক্যামেরা ও এডিটর খুলুন"
+          >
+            <FileText className="w-4 h-4" />
+            <span>PDF</span>
+          </button>
         </div>
 
         {/* Category Tabs */}
@@ -1172,8 +1226,8 @@ export const BooksAppView: React.FC<BooksAppViewProps> = ({ onBack }) => {
                   onClick={() => setCategory(tab.key)}
                   className={`min-h-[38px] px-3.5 py-1.5 rounded-xl text-xs font-medium whitespace-nowrap transition-all shrink-0 inline-flex items-center gap-1.5 ${
                     active
-                      ? 'bg-[var(--accent-primary)] text-[var(--accent-primary-contrast)] shadow-sm'
-                      : 'bg-[var(--bg-surface-alt)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                      ? 'bg-[var(--accent-primary)] text-[var(--accent-primary-contrast)] border border-amber-300/60 shadow-sm'
+                      : 'ml-glass-chip text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
                   }`}
                 >
                   {tab.key === 'education' && <GraduationCap className="w-3.5 h-3.5" />}
@@ -1202,7 +1256,7 @@ export const BooksAppView: React.FC<BooksAppViewProps> = ({ onBack }) => {
                   className={`min-h-[36px] px-3 py-1 rounded-lg text-xs font-medium whitespace-nowrap border transition-colors ${
                     eduCountry === c.key
                       ? 'bg-[var(--accent-gold-soft)] border-[var(--accent-gold-border)] text-[var(--text-primary)]'
-                      : 'bg-[var(--bg-surface)] border-[var(--border-subtle)] text-[var(--text-secondary)]'
+                      : 'ml-glass-chip text-[var(--text-secondary)]'
                   }`}
                 >
                   {c.label}
@@ -1219,7 +1273,7 @@ export const BooksAppView: React.FC<BooksAppViewProps> = ({ onBack }) => {
                   className={`min-h-[34px] px-2.5 py-1 rounded-lg text-[11px] font-medium whitespace-nowrap border transition-colors ${
                     eduClassLevel === lvl.key
                       ? 'bg-[var(--accent-primary)]/15 border-[var(--accent-primary)] text-[var(--accent-primary)]'
-                      : 'bg-transparent border-[var(--border-subtle)] text-[var(--text-secondary)]'
+                      : 'ml-glass-chip text-[var(--text-secondary)]'
                   }`}
                 >
                   {lvl.label}
@@ -1235,13 +1289,15 @@ export const BooksAppView: React.FC<BooksAppViewProps> = ({ onBack }) => {
         <section className="space-y-2.5">
           <div className="flex items-center justify-between px-1">
             <h2 className="text-sm sm:text-base font-bold text-[var(--text-primary)] flex items-center gap-1.5">
-              <Sparkles className="w-4 h-4 text-[var(--accent-primary)]" />
+              <span className="w-6 h-6 rounded-lg ml-glass-icon flex items-center justify-center shrink-0">
+                <Sparkles className="w-3.5 h-3.5 text-[var(--accent-primary)]" />
+              </span>
               <span>আপনার জন্য নতুন বইয়ের সাজেশন</span>
             </h2>
             <button
               type="button"
               onClick={() => setSuggestSeed((s) => s + 1)}
-              className="min-h-[34px] px-2.5 rounded-lg bg-[var(--bg-surface-alt)] hover:bg-[var(--bg-surface)] border border-[var(--border-subtle)] text-[11px] font-medium text-[var(--text-primary)] inline-flex items-center gap-1"
+              className="min-h-[34px] px-2.5 rounded-lg ml-glass-chip text-[11px] font-medium text-[var(--text-primary)] inline-flex items-center gap-1"
             >
               <RefreshCw className="w-3 h-3" />
               <span>নতুন সাজেশন</span>
@@ -1265,7 +1321,7 @@ export const BooksAppView: React.FC<BooksAppViewProps> = ({ onBack }) => {
           ))}
         </div>
       ) : visibleBooks.length === 0 ? (
-        <div className="ml-glass rounded-2xl p-10 text-center space-y-3">
+        <div className="ml-floating-tile rounded-2xl p-10 text-center space-y-3">
           <BookOpen className="w-8 h-8 text-[var(--text-muted)] mx-auto" />
           <p className="text-sm font-medium text-[var(--text-primary)]">
             {showSavedOnly ? 'এখনও কোনো বই সংরক্ষণ করা হয়নি' : 'এই অনুসন্ধানে কোনো বই পাওয়া যায়নি'}
@@ -1284,7 +1340,7 @@ export const BooksAppView: React.FC<BooksAppViewProps> = ({ onBack }) => {
                 type="button"
                 onClick={() => void handleLoadMoreBooks()}
                 disabled={isLoadingMore}
-                className="min-h-[44px] px-6 py-2 rounded-xl ml-glass border border-[var(--border-subtle)] hover:bg-[var(--bg-surface-alt)] text-xs font-medium text-[var(--text-primary)] inline-flex items-center gap-2"
+                className="min-h-[44px] px-6 py-2 rounded-xl ml-glass-chip text-xs font-medium text-[var(--text-primary)] inline-flex items-center gap-2"
               >
                 {isLoadingMore ? <Loader2 className="w-4 h-4 animate-spin" /> : <RefreshCw className="w-4 h-4" />}
                 <span>আরও বই লোড করুন</span>
@@ -1308,12 +1364,12 @@ export const BooksAppView: React.FC<BooksAppViewProps> = ({ onBack }) => {
               : 'fixed inset-0 z-[80] bg-[#18130F] text-stone-100 flex flex-col overflow-hidden select-none'
           }
         >
-          <header className="px-3 sm:px-5 py-2 bg-[#110D0A]/90 border-b border-white/10 flex items-center justify-between gap-2 shrink-0 z-30">
+          <header className="px-3 sm:px-5 py-2 bg-[#110D0A]/90 border-b border-amber-400/25 flex items-center justify-between gap-2 shrink-0 z-30">
             <div className="flex items-center gap-2 min-w-0">
               <button
                 type="button"
                 onClick={closeBookReader}
-                className="min-w-[40px] min-h-[40px] rounded-xl bg-white/10 hover:bg-white/15 flex items-center justify-center text-white"
+                className="min-w-[40px] min-h-[40px] rounded-xl ml-glass-icon-dark flex items-center justify-center text-white"
                 aria-label="Close book reader"
               >
                 <ArrowLeft className="w-4 h-4" />
@@ -1338,8 +1394,8 @@ export const BooksAppView: React.FC<BooksAppViewProps> = ({ onBack }) => {
                   }}
                   className={`min-h-[34px] px-2.5 rounded-lg text-[11px] font-medium inline-flex items-center gap-1.5 transition-colors ${
                     isAutoReading
-                      ? 'bg-emerald-600 text-white'
-                      : 'bg-white/10 hover:bg-white/15 text-amber-100 border border-white/15'
+                      ? 'bg-emerald-600 text-white border border-emerald-400/60'
+                      : 'ml-glass-icon-dark text-amber-100'
                   }`}
                 >
                   {isAutoReading ? <Square className="w-3 h-3 fill-current" /> : <Volume2 className="w-3.5 h-3.5" />}
@@ -1354,7 +1410,7 @@ export const BooksAppView: React.FC<BooksAppViewProps> = ({ onBack }) => {
                     stopAutoReading();
                     setReaderViewMode((m) => (m === 'book' ? 'embed' : 'book'));
                   }}
-                  className="min-h-[34px] px-2.5 rounded-lg bg-emerald-700 hover:bg-emerald-600 text-[11px] font-medium text-white inline-flex items-center gap-1"
+                  className="min-h-[34px] px-2.5 rounded-lg bg-emerald-700 hover:bg-emerald-600 border border-emerald-400/40 text-[11px] font-medium text-white inline-flex items-center gap-1"
                 >
                   <FileText className="w-3.5 h-3.5" />
                   <span>{readerViewMode === 'book' ? 'মূল স্ক্যান পৃষ্ঠা' : '৩ডি পৃষ্ঠা-উল্টানো'}</span>
@@ -1362,7 +1418,7 @@ export const BooksAppView: React.FC<BooksAppViewProps> = ({ onBack }) => {
               )}
 
               {/* Font Scale */}
-              <div className="flex items-center border border-white/15 rounded-lg overflow-hidden bg-white/5">
+              <div className="flex items-center rounded-lg overflow-hidden ml-glass-icon-dark">
                 <button
                   type="button"
                   onClick={() => setFontSizePx((s) => Math.max(14, s - 2))}
@@ -1374,7 +1430,7 @@ export const BooksAppView: React.FC<BooksAppViewProps> = ({ onBack }) => {
                 <button
                   type="button"
                   onClick={() => setFontSizePx((s) => Math.min(24, s + 2))}
-                  className="w-8 h-[34px] text-xs font-medium hover:bg-white/10 border-l border-white/15"
+                  className="w-8 h-[34px] text-xs font-medium hover:bg-white/10 border-l border-amber-400/20"
                   aria-label="Increase font size"
                 >
                   A+
@@ -1382,7 +1438,7 @@ export const BooksAppView: React.FC<BooksAppViewProps> = ({ onBack }) => {
               </div>
 
               {/* Paper / Sepia / Night Switcher */}
-              <div className="flex items-center border border-white/15 rounded-lg p-0.5 gap-0.5 bg-white/5">
+              <div className="flex items-center rounded-lg p-0.5 gap-0.5 ml-glass-icon-dark">
                 <button
                   type="button"
                   onClick={() => setReaderTheme('paper')}
@@ -1499,7 +1555,7 @@ export const BooksAppView: React.FC<BooksAppViewProps> = ({ onBack }) => {
                 <button
                   type="button"
                   onClick={turnPagePrev}
-                  className="w-9 sm:w-11 h-16 rounded-xl bg-white/10 hover:bg-white/20 text-white flex items-center justify-center shrink-0 transition-colors"
+                  className="w-9 sm:w-11 h-16 rounded-xl ml-glass-icon-dark text-white flex items-center justify-center shrink-0 transition-colors"
                   aria-label="Previous page"
                 >
                   <ChevronLeft className="w-5 h-5" />
@@ -1579,7 +1635,7 @@ export const BooksAppView: React.FC<BooksAppViewProps> = ({ onBack }) => {
                   type="button"
                   onClick={turnPageNext}
                   disabled={spreadIndex + 2 >= physicalPages.length}
-                  className="w-9 sm:w-11 h-16 rounded-xl bg-white/10 hover:bg-white/20 disabled:opacity-25 text-white flex items-center justify-center shrink-0 transition-colors"
+                  className="w-9 sm:w-11 h-16 rounded-xl ml-glass-icon-dark disabled:opacity-25 text-white flex items-center justify-center shrink-0 transition-colors"
                   aria-label="Next page"
                 >
                   <ChevronRight className="w-5 h-5" />
@@ -1592,6 +1648,57 @@ export const BooksAppView: React.FC<BooksAppViewProps> = ({ onBack }) => {
 
       {/* VERIFIED 3D HOLY QURAN LANDSCAPE READER MODAL */}
       {isQuranOpen && <QuranReaderModal onClose={() => setIsQuranOpen(false)} />}
+
+      {/* CAMERA -> CLEAN PDF CONVERTER STUDIO */}
+      {isPdfOpen && (
+        <Suspense
+          fallback={
+            <div className="fixed inset-0 z-[120] bg-[#0B0E14] flex items-center justify-center text-white">
+              <Loader2 className="w-7 h-7 animate-spin text-rose-400" />
+            </div>
+          }
+        >
+          <LazyPdfStudioModal onClose={() => setIsPdfOpen(false)} />
+        </Suspense>
+      )}
+
+      {/* MODERN PRO DIGITAL SMARTPHONE CAMERA */}
+      {isDigitalCameraOpen && (
+        <Suspense
+          fallback={
+            <div className="fixed inset-0 z-[125] bg-black flex items-center justify-center text-white">
+              <Loader2 className="w-7 h-7 animate-spin text-amber-400" />
+            </div>
+          }
+        >
+          <LazyDigitalCameraModal
+            onClose={() => setIsDigitalCameraOpen(false)}
+            onOpenGallery={() => {
+              setIsDigitalCameraOpen(false);
+              setIsGalleryOpen(true);
+            }}
+          />
+        </Suspense>
+      )}
+
+      {/* PHOTO GALLERY APP (APP CAMERA + PHONE CAMERA SYNC) */}
+      {isGalleryOpen && (
+        <Suspense
+          fallback={
+            <div className="fixed inset-0 z-[125] bg-[#0B0E14] flex items-center justify-center text-white">
+              <Loader2 className="w-7 h-7 animate-spin text-sky-400" />
+            </div>
+          }
+        >
+          <LazyPhotoGalleryModal
+            onClose={() => setIsGalleryOpen(false)}
+            onOpenCamera={() => {
+              setIsGalleryOpen(false);
+              setIsDigitalCameraOpen(true);
+            }}
+          />
+        </Suspense>
+      )}
     </div>
   );
 };

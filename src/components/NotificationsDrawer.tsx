@@ -14,7 +14,7 @@ import {
 } from 'lucide-react';
 import type { NotificationItem } from '../types';
 import { api } from '../api';
-import { useBackHandler } from '../hooks/useBackNavigation';
+import { useBackHandler, useHorizontalSwipeDismiss } from '../hooks/useBackNavigation';
 
 interface NotificationsDrawerProps {
   isOpen: boolean;
@@ -38,6 +38,7 @@ export const NotificationsDrawer: React.FC<NotificationsDrawerProps> = ({
   const dragStartYRef = useRef<number | null>(null);
 
   useBackHandler('notifications-drawer', isOpen, onClose, 65);
+  const sheetSwipe = useHorizontalSwipeDismiss(onClose, isOpen);
 
   useEffect(() => {
     if (isOpen) setDragY(0);
@@ -69,10 +70,18 @@ export const NotificationsDrawer: React.FC<NotificationsDrawerProps> = ({
     }
   };
 
+  const isSocialNotificationCategory = (cat?: string) =>
+    cat === 'facebook' ||
+    cat === 'instagram' ||
+    cat === 'tiktok' ||
+    cat === 'bilibili' ||
+    cat === 'rednote' ||
+    cat === 'douyin';
+
   const filteredNotifications = notifications.filter((n) => {
     if (selectedCategory === 'all') return true;
     if (selectedCategory === 'social') {
-      return n.category === 'facebook' || n.category === 'instagram';
+      return isSocialNotificationCategory(n.category);
     }
     return n.category === selectedCategory;
   });
@@ -115,7 +124,7 @@ export const NotificationsDrawer: React.FC<NotificationsDrawerProps> = ({
     { key: 'wave', label: 'Wave', count: notifications.filter((n) => n.category === 'wave').length },
     { key: 'youtube', label: 'YouTube', count: notifications.filter((n) => n.category === 'youtube').length },
     { key: 'google', label: 'Google', count: notifications.filter((n) => n.category === 'google').length },
-    { key: 'social', label: 'Social', count: notifications.filter((n) => n.category === 'facebook' || n.category === 'instagram').length },
+    { key: 'social', label: 'Social', count: notifications.filter((n) => isSocialNotificationCategory(n.category)).length },
   ];
 
   return (
@@ -124,13 +133,14 @@ export const NotificationsDrawer: React.FC<NotificationsDrawerProps> = ({
       onClick={onClose}
     >
       <div
+        {...sheetSwipe.handlers}
         className="w-full max-w-md ml-glass-elevated rounded-t-3xl sm:rounded-3xl h-[82dvh] flex flex-col shadow-2xl overflow-hidden animate-in slide-in-from-bottom duration-200 transition-transform"
-        style={{ transform: dragY > 0 ? `translateY(${dragY}px)` : undefined }}
+        style={sheetSwipe.style || { transform: dragY > 0 ? `translateY(${dragY}px)` : undefined }}
         onClick={(e) => e.stopPropagation()}
       >
         {/* Drag Handle + Header */}
         <div
-          className="pt-2 px-4 pb-3 border-b border-[var(--border-subtle)] bg-[var(--bg-elevated)] touch-none"
+          className="pt-2 px-4 pb-3 border-b border-amber-400/25 bg-[var(--bg-elevated)] touch-none"
           onTouchStart={handleHeaderTouchStart}
           onTouchMove={handleHeaderTouchMove}
           onTouchEnd={handleHeaderTouchEnd}
@@ -138,7 +148,7 @@ export const NotificationsDrawer: React.FC<NotificationsDrawerProps> = ({
           <div className="w-10 h-1 rounded-full bg-[var(--border-strong)] mx-auto mb-2.5 sm:hidden" />
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-2">
-              <div className="w-8 h-8 rounded-xl bg-[var(--accent-primary-soft)] text-[var(--accent-primary)] flex items-center justify-center">
+              <div className="w-8 h-8 rounded-xl ml-glass-icon text-[var(--accent-primary)] flex items-center justify-center">
                 <Bell className="w-4 h-4" />
               </div>
               <div>
@@ -149,14 +159,14 @@ export const NotificationsDrawer: React.FC<NotificationsDrawerProps> = ({
             <div className="flex items-center gap-2">
               <button
                 onClick={onMarkAllRead}
-                className="min-h-[38px] px-2.5 py-1 rounded-lg bg-[var(--accent-primary-soft)] hover:bg-[var(--accent-primary)] text-[11px] text-[var(--accent-primary)] hover:text-[var(--accent-primary-contrast)] font-semibold flex items-center gap-1 transition-colors"
+                className="min-h-[38px] px-2.5 py-1 rounded-lg ml-glass-chip text-[11px] text-[var(--accent-primary)] font-semibold flex items-center gap-1 transition-colors"
               >
                 <CheckCheck className="w-3.5 h-3.5" />
                 Mark read
               </button>
               <button
                 onClick={onClose}
-                className="w-10 h-10 rounded-xl flex items-center justify-center text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface-alt)] transition-colors"
+                className="w-10 h-10 rounded-xl ml-glass-icon flex items-center justify-center text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-colors"
                 aria-label="Close notifications"
               >
                 <X className="w-5 h-5" />
@@ -166,15 +176,15 @@ export const NotificationsDrawer: React.FC<NotificationsDrawerProps> = ({
         </div>
 
         {/* 5 Categories Navigation */}
-        <div className="flex items-center gap-1.5 p-2 bg-[var(--bg-surface-alt)] border-b border-[var(--border-subtle)] overflow-x-auto no-scrollbar">
+        <div className="flex items-center gap-1.5 p-2 bg-[var(--bg-surface-alt)] border-b border-amber-400/20 overflow-x-auto no-scrollbar">
           {categories.map((cat) => (
             <button
               key={cat.key}
               onClick={() => setSelectedCategory(cat.key)}
               className={`min-h-[36px] px-3 py-1 rounded-xl text-xs font-semibold whitespace-nowrap transition-all flex items-center gap-1.5 ${
                 selectedCategory === cat.key
-                  ? 'bg-[var(--accent-primary)] text-[var(--accent-primary-contrast)] shadow-sm font-bold'
-                  : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface)]'
+                  ? 'bg-[var(--accent-primary)] text-[var(--accent-primary-contrast)] shadow-sm font-bold border border-amber-400/50'
+                  : 'ml-glass-chip text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
               }`}
             >
               <span>{cat.label}</span>
@@ -205,10 +215,10 @@ export const NotificationsDrawer: React.FC<NotificationsDrawerProps> = ({
             filteredNotifications.map((n) => (
               <div
                 key={n.id}
-                className={`p-3 rounded-2xl border transition-all flex items-start gap-3 relative group ${
+                className={`p-3 rounded-2xl ml-floating-tile transition-all flex items-start gap-3 relative group ${
                   n.isRead
-                    ? 'bg-[var(--bg-surface-alt)] border-[var(--border-subtle)] text-[var(--text-secondary)]'
-                    : 'bg-[var(--accent-primary-soft)] border-[var(--accent-primary-border)] text-[var(--text-primary)]'
+                    ? 'text-[var(--text-secondary)]'
+                    : 'border-amber-400/45 text-[var(--text-primary)]'
                 }`}
               >
                 <div className="w-9 h-9 rounded-xl overflow-hidden flex-shrink-0 border border-[var(--border-subtle)] relative">
@@ -243,7 +253,7 @@ export const NotificationsDrawer: React.FC<NotificationsDrawerProps> = ({
                 <button
                   onClick={(e) => handleDelete(n.id, e)}
                   title="Delete notification"
-                  className="absolute top-3 right-3 w-7 h-7 rounded-lg flex items-center justify-center text-[var(--text-muted)] hover:text-[var(--danger)] hover:bg-[var(--danger-soft)] transition-colors"
+                  className="absolute top-3 right-3 w-7 h-7 rounded-lg ml-glass-icon flex items-center justify-center text-[var(--text-muted)] hover:text-[var(--danger)] transition-colors"
                 >
                   <Trash2 className="w-3.5 h-3.5" />
                 </button>

@@ -28,3 +28,14 @@
 10. **Non-Atomic Like Count Inflation**: User updates `/social_posts/p1` `likesCount` + 50 without batching `/likes/{uid}` -> Rejected (`likesCount == existing().likesCount + 1` and `existsAfter(...)` fail).
 11. **Orphaned Comment Creation**: Create `/social_posts/nonexistent_post/comments/c1` -> Rejected by Master Gate `exists(/databases/$(database)/documents/social_posts/$(postId))`.
 12. **Comment on Someone Else's Private (`only_me`) Post**: User `u2` creates comment under `u1`'s `only_me` post -> Rejected (`get(...).data.audience == 'public' || ...authorUid == request.auth.uid`).
+
+## 3. Game Messenger Security Invariants (`/game_chats/{gameId}`)
+1. **Master Gate**: `/game_chats/{gameId}/presence/{userId}` and `/game_chats/{gameId}/messages/{messageId}` strictly require `exists(/databases/$(database)/documents/game_chats/$(gameId))`.
+2. **Active Player Message Gate**: Creating a message at `/game_chats/{gameId}/messages/{messageId}` requires active presence (`exists(/databases/$(database)/documents/game_chats/$(gameId)/presence/$(request.auth.uid))` and `get(.../presence/$(request.auth.uid)).data.active == true`) so only players actively inside that game can message.
+3. **Identity & Query Integrity**: `presence` writes require `uid == request.auth.uid` and `isOwner(userId)`; `messages` writes require `senderUid == request.auth.uid`; `allow list` enforces `resource.data.gameId == gameId` (and `resource.data.active == true` for presence).
+4. **Temporal & Schema Enforcement**: `lastSeenAt == request.time`, `createdAt == request.time`, `hasAll`/`hasOnly` exact key sets, and string bounds (`text.size() <= 500`, `gameTitle.size() <= 120`).
+5. **Adversarial Checks**:
+   - Sending message to `/game_chats/ext_bloxd_io/messages/m1` without active `presence/{uid}` doc -> `PERMISSION_DENIED`.
+   - Spoofing `presence/{otherUid}` or `senderUid` -> `PERMISSION_DENIED`.
+   - Injecting `role: "mod"` or `email` into `GameChatPresence` -> Rejected by `hasOnly(...)`.
+   - Forging `createdAt` in `GameChatMessage` -> Rejected by `incoming().createdAt == request.time`.

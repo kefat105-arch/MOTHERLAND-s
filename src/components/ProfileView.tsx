@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   Shield,
   Edit3,
@@ -13,6 +13,7 @@ import {
   Users,
   Activity,
   SlidersHorizontal,
+  MoreVertical,
   Loader2,
   Crown,
   LogOut,
@@ -29,13 +30,23 @@ import {
   Volume2,
   VolumeX,
   ChevronDown,
+  Link2,
+  Plus,
+  ExternalLink,
 } from 'lucide-react';
 import { api } from '../api';
+import { serverlessInteractionsEngine } from '../services/motherland/serverlessInteractionsEngine';
 import {
   COUNTRY_OPTIONS,
   normalizeCountryCode,
   setStoredUserCountry,
 } from '../services/countryCatalog';
+import { syncTranslationLangWithCountry } from '../services/translationService';
+import { TranslatableText } from './common/ExpandableTranslatableText';
+import {
+  SUPPORT_CHANGED_EVENT,
+  syncFollowedCreatorsIntoSupportState,
+} from '../services/supportState';
 import {
   isGlobalSoundMuted,
   setGlobalSoundMuted,
@@ -53,6 +64,7 @@ import type {
   UserPrivacySettings,
   NotificationPreferences,
   DeviceSessionInfo,
+  FollowedCreatorRecord,
 } from '../types';
 import { PostCard } from './PostCard';
 import { useBackHandler } from '../hooks/useBackNavigation';
@@ -67,7 +79,19 @@ interface ProfileViewProps {
   onOpenComments: (
     postId: string,
     youtubeVideoId?: string,
-    meta?: { source?: PlatformSource; externalUrl?: string }
+    meta?: {
+      source?: PlatformSource;
+      externalUrl?: string;
+      originalUrl?: string;
+      creatorId?: string;
+      creatorName?: string;
+      creatorUsername?: string;
+      creatorAvatar?: string;
+      mediaType?: 'image' | 'video' | 'none' | 'text';
+      videoUrl?: string;
+      thumbnailUrl?: string;
+      startTime?: number;
+    }
   ) => void;
   onReact: (postId: string, reaction: any) => void;
   onToggleSave: (postId: string) => void;
@@ -158,6 +182,30 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   }>({ friends: [], supporters: [], supporting: [] });
   const [loadingNetwork, setLoadingNetwork] = useState(false);
 
+  // Creator Support Dashboard state
+  const [supportedCreators, setSupportedCreators] = useState<FollowedCreatorRecord[]>([]);
+  const [loadingSupportedCreators, setLoadingSupportedCreators] = useState(false);
+  const [creatorLinkInput, setCreatorLinkInput] = useState('');
+  const [isAddingCreatorLink, setIsAddingCreatorLink] = useState(false);
+  const [removingCreatorId, setRemovingCreatorId] = useState<string | null>(null);
+  const [creatorDashNotice, setCreatorDashNotice] = useState('');
+  const [creatorDashError, setCreatorDashError] = useState('');
+  const [isDashboardExpanded, setIsDashboardExpanded] = useState(false);
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
+  const moreMenuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!moreMenuOpen) return;
+    const handleOutside = (e: MouseEvent) => {
+      if (moreMenuRef.current && !moreMenuRef.current.contains(e.target as Node)) {
+        setMoreMenuOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handleOutside);
+    return () => document.removeEventListener('mousedown', handleOutside);
+  }, [moreMenuOpen]);
+
+  useBackHandler('profile-more-menu', moreMenuOpen, () => setMoreMenuOpen(false), 65);
   useBackHandler('profile-edit-modal', isEditing, () => setIsEditing(false), 60);
 
   // Edit Profile Form State
@@ -199,29 +247,46 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     setEditVisibility(currentUser.privacy.profileVisibility);
   }, [currentUser?.id, currentUser?.country]);
 
-  // Load paginated own profile posts + live network counts
+  // Load ALL paginated own profile posts + videos sequentially so profile always shows full library
   useEffect(() => {
     if (!currentUser) return;
     let mounted = true;
     setIsLoadingProfilePosts(true);
-    api
-      .getUserPosts(currentUser.id, 1, 12)
-      .then((res) => {
-        if (!mounted) return;
-        setProfilePosts(res.posts || []);
-        setProfilePostsTotal(typeof res.total === 'number' ? res.total : (res.posts || []).length);
-        setProfilePostsPage(1);
-        setHasMoreProfilePosts(Boolean(res.hasMore));
-      })
-      .catch(() => {
+    (async () => {
+      try {
+        const allCollected: Post[] = [];
+        const seenIds = new Set<string>();
+        let pageNum = 1;
+        let hasMore = true;
+        let knownTotal = 0;
+
+        while (mounted && hasMore) {
+          const res = await api.getUserPosts(currentUser.id, pageNum, 30);
+          if (!mounted) break;
+          if (typeof res.total === 'number') knownTotal = res.total;
+          const batch = Array.isArray(res.posts) ? res.posts : [];
+          for (const p of batch) {
+            if (!seenIds.has(p.id)) {
+              seenIds.add(p.id);
+              allCollected.push(p);
+            }
+          }
+          setProfilePosts([...allCollected]);
+          setProfilePostsTotal(knownTotal || allCollected.length);
+          setProfilePostsPage(pageNum);
+          hasMore = Boolean(res.hasMore) && batch.length > 0;
+          setHasMoreProfilePosts(hasMore);
+          pageNum += 1;
+        }
+      } catch {
         if (!mounted) return;
         const own = userPosts.filter((p) => p.author.id === currentUser.id);
         setProfilePosts(own);
         setProfilePostsTotal(own.length);
-      })
-      .finally(() => {
+      } finally {
         if (mounted) setIsLoadingProfilePosts(false);
-      });
+      }
+    })();
     return () => {
       mounted = false;
     };
@@ -250,6 +315,34 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       mounted = false;
     };
   }, [currentUser?.id, activeTab, currentUser?.followersCount, currentUser?.followingCount, currentUser?.friendsCount]);
+
+  useEffect(() => {
+    if (!currentUser) {
+      setSupportedCreators([]);
+      return;
+    }
+    let mounted = true;
+    const refreshSupported = () => {
+      setLoadingSupportedCreators(true);
+      api
+        .getFollowedCreators()
+        .then((res) => {
+          if (!mounted) return;
+          setSupportedCreators(res.creators || []);
+        })
+        .catch(() => {})
+        .finally(() => {
+          if (mounted) setLoadingSupportedCreators(false);
+        });
+    };
+    refreshSupported();
+    const onSupportChanged = () => refreshSupported();
+    window.addEventListener(SUPPORT_CHANGED_EVENT, onSupportChanged);
+    return () => {
+      mounted = false;
+      window.removeEventListener(SUPPORT_CHANGED_EVENT, onSupportChanged);
+    };
+  }, [currentUser?.id]);
 
   useEffect(() => {
     if (!currentUser || activeTab !== 'saved') return;
@@ -346,6 +439,8 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     setIsSaving(true);
     setEditError('');
     try {
+      const countryChanged = normalizeCountryCode(editCountry) !== normalizeCountryCode(currentUser.country);
+      const syncedPrefs = countryChanged ? syncTranslationLangWithCountry(editCountry, true) : undefined;
       const res = await api.updateProfile({
         displayName: editDisplayName,
         bio: editBio,
@@ -356,13 +451,15 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
         avatar: editAvatar,
         coverImage: editCover,
         country: editCountry,
+        ...(syncedPrefs ? { translationPrefs: syncedPrefs } : {}),
         privacy: {
           ...currentUser.privacy,
           profileVisibility: editVisibility,
         },
       });
       if (res.success && res.user) {
-        setStoredUserCountry(res.user.country || editCountry);
+        const savedCode = setStoredUserCountry(res.user.country || editCountry);
+        if (countryChanged) syncTranslationLangWithCountry(savedCode, true);
         onProfileUpdated(res.user);
         setIsEditing(false);
       }
@@ -370,6 +467,100 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       setEditError(err?.message || 'Profile update failed.');
     } finally {
       setIsSaving(false);
+    }
+  };
+
+  const getCreatorSourceLabel = (source?: PlatformSource) => {
+    if (source === 'youtube') return 'YouTube';
+    if (source === 'tiktok') return 'TikTok';
+    if (source === 'instagram') return 'Instagram';
+    if (source === 'facebook') return 'Facebook';
+    if (source === 'bilibili') return 'Bilibili';
+    if (source === 'rednote') return 'RedNote';
+    if (source === 'douyin') return 'Douyin';
+    return 'MOTHERLAND';
+  };
+
+  const handleAddCreatorByLink = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = creatorLinkInput.trim();
+    if (!trimmed) {
+      setCreatorDashError('Please paste a creator profile or video link.');
+      return;
+    }
+    setCreatorDashError('');
+    setCreatorDashNotice('');
+    setIsAddingCreatorLink(true);
+    try {
+      const res = await api.followCreatorByLink(trimmed);
+      if (Array.isArray(res.creators)) {
+        setSupportedCreators(res.creators);
+        syncFollowedCreatorsIntoSupportState(res.creators, true);
+      }
+      setCreatorLinkInput('');
+      setIsDashboardExpanded(true);
+      const addedName = res.creator?.displayName || 'Creator';
+      setCreatorDashNotice(
+        res.alreadyFollowing
+          ? `${addedName} (${getCreatorSourceLabel(res.creator?.source)}) is already in your dashboard.`
+          : `Added ${addedName} (${getCreatorSourceLabel(res.creator?.source)})! New videos will appear cleanly in your feed.`
+      );
+      if (currentUser) {
+        api
+          .getUserNetwork(currentUser.id)
+          .then((net) =>
+            setNetworkLists({
+              friends: net.friends || [],
+              supporters: net.supporters || [],
+              supporting: net.supporting || [],
+            })
+          )
+          .catch(() => {});
+      }
+    } catch (err: any) {
+      setCreatorDashError(
+        err?.message || 'Could not detect a valid YouTube, Facebook, Instagram, TikTok, or Bilibili creator.'
+      );
+    } finally {
+      setIsAddingCreatorLink(false);
+    }
+  };
+
+  const handleRemoveSupportedCreator = async (creator: FollowedCreatorRecord) => {
+    const key = `${creator.source}:${creator.creatorId}`;
+    setRemovingCreatorId(key);
+    setCreatorDashError('');
+    setCreatorDashNotice('');
+    try {
+      const res = await api.toggleFollowCreator({
+        creatorId: creator.creatorId,
+        source: creator.source,
+        displayName: creator.displayName,
+        username: creator.username,
+        avatar: creator.avatar,
+        channelId: creator.channelId || creator.creatorId,
+      });
+      if (Array.isArray(res.creators)) {
+        setSupportedCreators(res.creators);
+        syncFollowedCreatorsIntoSupportState(res.creators, true);
+      }
+      setCreatorDashNotice(`Removed ${creator.displayName} from supported creators.`);
+      if (currentUser) {
+        api
+          .getUserNetwork(currentUser.id)
+          .then((net) =>
+            setNetworkLists({
+              friends: net.friends || [],
+              supporters: net.supporters || [],
+              supporting: net.supporting || [],
+            })
+          )
+          .catch(() => {});
+      }
+    } catch (err: any) {
+      setCreatorDashError(err?.message || 'Failed to remove creator.');
+    } finally {
+      setRemovingCreatorId(null);
     }
   };
 
@@ -387,22 +578,39 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     { key: 'settings', label: 'Settings', icon: SlidersHorizontal },
   ];
 
-  const myOwnShorts = userShorts.filter((s) => s.source === 'motherland' && s.creator.id === currentUser.id);
-  const myOwnLongVideos = userLongVideos.filter((v) => v.source === 'motherland' && v.channel.id === currentUser.id);
+  const localCreatedShorts = serverlessInteractionsEngine
+    .getLocalCreatedShorts()
+    .filter((s) => s.creator?.id === currentUser.id);
+  const localCreatedLongVideos = serverlessInteractionsEngine
+    .getLocalCreatedLongVideos()
+    .filter((v) => v.channel?.id === currentUser.id);
+
+  const myOwnShortsMap = new Map<string, ShortVideo>();
+  for (const s of [...localCreatedShorts, ...userShorts.filter((s) => s.source === 'motherland' && s.creator.id === currentUser.id)]) {
+    if (!myOwnShortsMap.has(s.id)) myOwnShortsMap.set(s.id, s);
+  }
+  const myOwnShorts = Array.from(myOwnShortsMap.values());
+
+  const myOwnLongVideosMap = new Map<string, LongVideo>();
+  for (const v of [...localCreatedLongVideos, ...userLongVideos.filter((v) => v.source === 'motherland' && v.channel.id === currentUser.id)]) {
+    if (!myOwnLongVideosMap.has(v.id)) myOwnLongVideosMap.set(v.id, v);
+  }
+  const myOwnLongVideos = Array.from(myOwnLongVideosMap.values());
+
   const myVideoPosts = profilePosts.filter((p) => p.mediaType === 'video' && p.mediaAspectRatio !== '9:16');
   const myShortPosts = profilePosts.filter((p) => p.mediaType === 'video' && p.mediaAspectRatio === '9:16');
   const displayPostsCount =
     typeof profilePostsTotal === 'number'
       ? profilePostsTotal
       : currentUser.postsCount ?? profilePosts.length;
-  const displayVideosCount =
-    typeof currentUser.videosCount === 'number'
-      ? currentUser.videosCount
-      : myOwnLongVideos.length + myVideoPosts.length;
-  const displaySmallVideosCount =
-    typeof currentUser.smallVideosCount === 'number'
-      ? currentUser.smallVideosCount
-      : myOwnShorts.length + myShortPosts.length;
+  const displayVideosCount = Math.max(
+    typeof currentUser.videosCount === 'number' ? currentUser.videosCount : 0,
+    myOwnLongVideos.length + myVideoPosts.length
+  );
+  const displaySmallVideosCount = Math.max(
+    typeof currentUser.smallVideosCount === 'number' ? currentUser.smallVideosCount : 0,
+    myOwnShorts.length + myShortPosts.length
+  );
 
   return (
     <div className="w-full max-w-4xl mx-auto pb-12">
@@ -464,23 +672,199 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
             </div>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 relative" ref={moreMenuRef}>
             <button
               type="button"
               onClick={() => setIsEditing(true)}
-              className="min-h-[44px] px-4 py-2 rounded-xl ml-glass hover:opacity-90 text-[var(--text-primary)] text-xs font-bold transition-colors flex items-center gap-1.5"
+              className="min-h-[44px] px-4 py-2 rounded-xl ml-glass-chip hover:opacity-90 text-[var(--text-primary)] text-xs font-bold transition-colors flex items-center gap-1.5"
             >
               <Edit3 className="w-3.5 h-3.5" />
               <span>Edit Profile</span>
             </button>
+            {currentUser.role === 'owner' && (
+              <button
+                type="button"
+                onClick={onOpenPlatformHub}
+                className="w-11 h-11 rounded-xl ml-glass-icon hover:opacity-90 text-[var(--text-secondary)] hover:text-[var(--text-primary)] flex items-center justify-center transition-colors"
+                title="Platform Settings"
+              >
+                <SlidersHorizontal className="w-4 h-4" />
+              </button>
+            )}
             <button
               type="button"
-              onClick={onOpenPlatformHub}
-              className="w-11 h-11 rounded-xl ml-glass hover:opacity-90 text-[var(--text-secondary)] hover:text-[var(--text-primary)] flex items-center justify-center transition-colors"
-              title="Platform Settings"
+              onClick={() => setMoreMenuOpen((prev) => !prev)}
+              data-testid="profile-more-menu-btn"
+              aria-label="More options"
+              aria-expanded={moreMenuOpen}
+              className="w-11 h-11 rounded-xl ml-glass-icon hover:opacity-90 text-[var(--text-secondary)] hover:text-[var(--text-primary)] flex items-center justify-center transition-colors cursor-pointer"
+              title="Add Friend or Support"
             >
-              <SlidersHorizontal className="w-4 h-4" />
+              <MoreVertical className="w-4 h-4" />
             </button>
+
+            {moreMenuOpen && (
+              <div
+                data-testid="creator-support-dashboard"
+                className="absolute right-0 top-[calc(100%+8px)] z-50 w-[min(92vw,390px)] ml-glass-strong rounded-2xl p-4 space-y-3 border border-amber-400/30 shadow-2xl"
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <h3 className="text-sm font-extrabold text-[var(--text-primary)] flex items-center gap-1.5">
+                      <Link2 className="w-4 h-4 text-[var(--accent-primary)] shrink-0" />
+                      <span>Add Friend or Support</span>
+                    </h3>
+                    <p className="text-[11px] text-[var(--text-secondary)] mt-0.5 leading-snug">
+                      Paste a MOTHERLAND, Facebook, YouTube, Instagram, TikTok, or Bilibili profile/video link.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setMoreMenuOpen(false)}
+                    className="w-8 h-8 rounded-lg ml-glass-icon text-[var(--text-secondary)] hover:text-[var(--text-primary)] flex items-center justify-center shrink-0 cursor-pointer"
+                    aria-label="Close menu"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+
+                <form onSubmit={handleAddCreatorByLink} className="flex flex-col gap-2">
+                  <input
+                    type="text"
+                    value={creatorLinkInput}
+                    onChange={(e) => {
+                      setCreatorLinkInput(e.target.value);
+                      if (creatorDashError) setCreatorDashError('');
+                    }}
+                    placeholder="Paste link or @username"
+                    data-testid="creator-support-link-input"
+                    className="w-full min-h-[42px] bg-[var(--bg-surface-alt)] border border-[var(--border-subtle)] rounded-xl px-3.5 py-2 text-xs text-[var(--text-primary)] placeholder-[var(--text-muted)] focus:outline-none focus:border-[var(--accent-primary)]"
+                  />
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="submit"
+                      disabled={isAddingCreatorLink}
+                      data-testid="creator-support-add-btn"
+                      className="flex-1 min-h-[40px] px-4 py-2 rounded-xl bg-[var(--accent-primary)] hover:bg-[var(--accent-primary-hover)] text-[var(--accent-primary-contrast)] text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+                    >
+                      {isAddingCreatorLink ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Plus className="w-3.5 h-3.5" />
+                      )}
+                      <span>Add Friend / Support</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setIsDashboardExpanded((prev) => !prev)}
+                      className="min-h-[40px] px-3 py-1 rounded-xl ml-glass-chip text-[11px] font-bold text-[var(--text-primary)] shrink-0 cursor-pointer"
+                    >
+                      {isDashboardExpanded
+                        ? `Hide (${supportedCreators.length})`
+                        : `Saved (${supportedCreators.length})`}
+                    </button>
+                  </div>
+                </form>
+
+                {creatorDashError && (
+                  <div className="p-2.5 rounded-xl bg-[var(--danger-soft)] border border-[var(--danger)]/35 text-[var(--danger)] text-[11px]">
+                    {creatorDashError}
+                  </div>
+                )}
+
+                {creatorDashNotice && (
+                  <div className="p-2.5 rounded-xl bg-[var(--accent-primary-soft)] border border-[var(--accent-primary-border)] text-[var(--accent-primary)] text-[11px] font-semibold">
+                    {creatorDashNotice}
+                  </div>
+                )}
+
+                {isDashboardExpanded && (
+                  <div className="pt-2 border-t border-[var(--border-subtle)] space-y-2">
+                    {loadingSupportedCreators && supportedCreators.length === 0 ? (
+                      <div className="py-4 flex justify-center text-[var(--accent-primary)]">
+                        <Loader2 className="w-5 h-5 animate-spin" />
+                      </div>
+                    ) : supportedCreators.length === 0 ? (
+                      <p className="text-[11px] text-[var(--text-secondary)] text-center py-2">
+                        No creators or friends added via link yet.
+                      </p>
+                    ) : (
+                      <div className="grid grid-cols-1 gap-2 max-h-56 overflow-y-auto pr-1">
+                        {supportedCreators.map((cr) => {
+                          const key = `${cr.source}:${cr.creatorId}`;
+                          const isRemoving = removingCreatorId === key;
+                          return (
+                            <div
+                              key={key}
+                              className="flex items-center gap-2 p-2 rounded-xl bg-[var(--bg-surface-alt)] border border-[var(--border-subtle)]"
+                            >
+                              {cr.avatar ? (
+                                <img
+                                  src={cr.avatar}
+                                  alt={cr.displayName}
+                                  referrerPolicy="no-referrer"
+                                  className="w-8 h-8 rounded-lg object-cover shrink-0 border border-[var(--border-subtle)]"
+                                />
+                              ) : (
+                                <div className="w-8 h-8 rounded-lg bg-[var(--bg-surface-solid)] border border-[var(--border-subtle)] flex items-center justify-center text-xs font-bold text-[var(--text-primary)] shrink-0">
+                                  {(cr.displayName || 'C').slice(0, 1).toUpperCase()}
+                                </div>
+                              )}
+                              <div className="min-w-0 flex-1">
+                                <div className="flex items-center gap-1.5">
+                                  <p className="text-xs font-bold text-[var(--text-primary)] truncate">
+                                    {cr.displayName}
+                                  </p>
+                                  <span className="px-1.5 py-0.5 rounded bg-[var(--bg-surface-solid)] border border-[var(--border-subtle)] text-[9px] font-bold text-[var(--text-secondary)] shrink-0">
+                                    {getCreatorSourceLabel(cr.source)}
+                                  </span>
+                                </div>
+                                {cr.username && (
+                                  <p className="text-[10px] text-[var(--text-secondary)] truncate">
+                                    @{cr.username.replace(/^@+/, '')}
+                                  </p>
+                                )}
+                              </div>
+                                <button
+                                type="button"
+                                onClick={() => {
+                                  setMoreMenuOpen(false);
+                                  onOpenCreator?.({
+                                    id: cr.channelId || cr.creatorId,
+                                    name: cr.displayName,
+                                    username: cr.username,
+                                    avatar: cr.avatar,
+                                    source: cr.source,
+                                    channelId: cr.channelId || cr.creatorId,
+                                  });
+                                }}
+                                title="Open Profile"
+                                className="w-8 h-8 rounded-lg ml-glass-icon flex items-center justify-center text-[var(--text-primary)] shrink-0 cursor-pointer"
+                              >
+                                <ExternalLink className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleRemoveSupportedCreator(cr)}
+                                disabled={isRemoving}
+                                title="Remove"
+                                className="w-8 h-8 rounded-lg ml-glass-icon flex items-center justify-center text-[var(--danger)] shrink-0 cursor-pointer disabled:opacity-50"
+                              >
+                                {isRemoving ? (
+                                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                ) : (
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                )}
+                              </button>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         </div>
       </div>
@@ -631,7 +1015,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                       type="button"
                       onClick={loadOlderProfilePosts}
                       disabled={isLoadingProfilePosts}
-                      className="min-h-[42px] px-5 py-2 rounded-xl ml-glass text-xs font-bold text-[var(--text-primary)] inline-flex items-center gap-2"
+                      className="min-h-[42px] px-5 py-2 rounded-xl ml-glass-chip text-xs font-bold text-[var(--text-primary)] inline-flex items-center gap-2"
                     >
                       {isLoadingProfilePosts && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
                       <span>Load Older Posts</span>
@@ -684,7 +1068,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
               .map((p) => (
                 <div
                   key={p.id}
-                  className="aspect-square rounded-2xl overflow-hidden bg-[var(--bg-surface-alt)] border border-[var(--border-subtle)]"
+                  className="aspect-square rounded-2xl overflow-hidden ml-floating-tile bg-[var(--bg-surface-alt)]"
                 >
                   <img
                     src={p.mediaUrl}
@@ -715,7 +1099,9 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                     </span>
                   </div>
                   <div className="p-3">
-                    <h4 className="font-bold text-xs text-[var(--text-primary)] line-clamp-1">{video.title}</h4>
+                    <h4 className="font-bold text-xs text-[var(--text-primary)] line-clamp-1">
+                      <TranslatableText text={video.title} showToggle={false} />
+                    </h4>
                     <span className="text-[10px] text-[var(--text-secondary)]">
                       {video.stats.views.toLocaleString()} views
                     </span>
@@ -730,7 +1116,9 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                     ) : null}
                   </div>
                   <div className="p-3">
-                    <h4 className="font-bold text-xs text-[var(--text-primary)] line-clamp-1">{vp.content || 'Video post'}</h4>
+                    <h4 className="font-bold text-xs text-[var(--text-primary)] line-clamp-1">
+                      <TranslatableText text={vp.content || 'Video post'} showToggle={false} />
+                    </h4>
                     <span className="text-[10px] text-[var(--text-secondary)]">
                       {new Date(vp.createdAt).toLocaleDateString()}
                     </span>
@@ -752,26 +1140,30 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
               {myOwnShorts.map((short) => (
                 <div
                   key={short.id}
-                  className="aspect-[9/16] rounded-2xl overflow-hidden bg-black border border-[var(--border-subtle)] relative"
+                  className="aspect-[9/16] rounded-2xl overflow-hidden bg-black ml-floating-tile relative"
                 >
                   {short.thumbnailUrl ? (
                     <img src={short.thumbnailUrl} alt={short.title} className="w-full h-full object-cover" />
                   ) : null}
                   <div className="absolute inset-0 bg-gradient-to-t from-black/85 via-transparent to-transparent flex items-end p-2.5">
-                    <span className="text-[11px] font-bold text-white line-clamp-2">{short.title}</span>
+                    <span className="text-[11px] font-bold text-white line-clamp-2">
+                      <TranslatableText text={short.title} showToggle={false} />
+                    </span>
                   </div>
                 </div>
               ))}
               {myShortPosts.map((sp) => (
                 <div
                   key={sp.id}
-                  className="aspect-[9/16] rounded-2xl overflow-hidden bg-black border border-[var(--border-subtle)] relative"
+                  className="aspect-[9/16] rounded-2xl overflow-hidden bg-black ml-floating-tile relative"
                 >
                   {sp.mediaUrl && (
                     <video src={sp.mediaUrl} poster={sp.thumbnailUrl || undefined} controls playsInline className="w-full h-full object-cover" />
                   )}
                   <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/85 via-transparent to-transparent p-2.5 pointer-events-none">
-                    <span className="text-[11px] font-bold text-white line-clamp-2">{sp.content || 'Small Video'}</span>
+                    <span className="text-[11px] font-bold text-white line-clamp-2">
+                      <TranslatableText text={sp.content || 'Small Video'} showToggle={false} />
+                    </span>
                   </div>
                 </div>
               ))}
@@ -811,16 +1203,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               {list.map((person) => {
                 const personSource: PlatformSource = person.followedSource || 'motherland';
-                const sourceLabel =
-                  personSource === 'youtube'
-                    ? 'YouTube'
-                    : personSource === 'tiktok'
-                      ? 'TikTok'
-                      : personSource === 'instagram'
-                        ? 'Instagram'
-                        : personSource === 'facebook'
-                          ? 'Facebook'
-                          : 'MOTHERLAND';
+                const sourceLabel = getCreatorSourceLabel(personSource);
                 return (
                   <button
                     key={`${personSource}:${person.id}`}
@@ -1182,7 +1565,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                     <button
                       type="button"
                       onClick={() => void previewMotherlandRingtone()}
-                      className="min-h-[44px] px-3.5 py-2 rounded-xl bg-[var(--bg-surface-alt)] border border-[var(--border-subtle)] hover:border-[var(--accent-primary-border)] text-xs font-semibold text-[var(--text-primary)] flex items-center gap-1.5 cursor-pointer"
+                      className="min-h-[44px] px-3.5 py-2 rounded-xl ml-glass-chip text-xs font-semibold text-[var(--text-primary)] flex items-center gap-1.5 cursor-pointer"
                     >
                       <Volume2 className="w-3.5 h-3.5 text-[var(--accent-primary)]" />
                       Preview Ringtone
@@ -1190,7 +1573,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                     <button
                       type="button"
                       onClick={() => void playNotificationChime(true)}
-                      className="min-h-[44px] px-3.5 py-2 rounded-xl bg-[var(--bg-surface-alt)] border border-[var(--border-subtle)] hover:border-[var(--accent-primary-border)] text-xs font-semibold text-[var(--text-primary)] flex items-center gap-1.5 cursor-pointer"
+                      className="min-h-[44px] px-3.5 py-2 rounded-xl ml-glass-chip text-xs font-semibold text-[var(--text-primary)] flex items-center gap-1.5 cursor-pointer"
                     >
                       <Bell className="w-3.5 h-3.5 text-[var(--accent-gold)]" />
                       Preview Notification
@@ -1198,10 +1581,10 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                     <button
                       type="button"
                       onClick={() => setGlobalSoundMuted(!soundMuted)}
-                      className={`min-h-[44px] px-3.5 py-2 rounded-xl border text-xs font-bold flex items-center gap-1.5 cursor-pointer ${
+                      className={`min-h-[44px] px-3.5 py-2 rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer ${
                         soundMuted
-                          ? 'bg-[var(--bg-surface-alt)] border-[var(--border-subtle)] text-[var(--text-muted)]'
-                          : 'bg-[var(--accent-primary-soft)] border-[var(--accent-primary-border)] text-[var(--accent-primary)]'
+                          ? 'ml-glass-chip text-[var(--text-muted)]'
+                          : 'bg-[var(--accent-primary-soft)] border border-[var(--accent-primary-border)] text-[var(--accent-primary)]'
                       }`}
                     >
                       {soundMuted ? <VolumeX className="w-3.5 h-3.5" /> : <Volume2 className="w-3.5 h-3.5" />}
@@ -1562,7 +1945,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
               <button
                 type="button"
                 onClick={() => setIsEditing(false)}
-                className="w-10 h-10 rounded-xl flex items-center justify-center text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                className="w-10 h-10 rounded-xl ml-glass-icon flex items-center justify-center text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
               >
                 <X className="w-5 h-5" />
               </button>

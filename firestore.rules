@@ -142,6 +142,91 @@ service cloud.firestore {
         && data.createdAt is timestamp;
     }
 
+    function isValidGameChatRoom(data) {
+      return data.keys().hasAll(['gameId', 'gameTitle', 'updatedAt'])
+        && data.keys().hasOnly(['gameId', 'gameTitle', 'updatedAt'])
+        && isValidId(data.gameId)
+        && data.gameTitle is string
+        && data.gameTitle.size() >= 1
+        && data.gameTitle.size() <= 120
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidGameChatPresence(data) {
+      return data.keys().hasAll(['uid', 'gameId', 'displayName', 'active', 'lastSeenAt'])
+        && data.keys().hasOnly(['uid', 'gameId', 'displayName', 'avatar', 'active', 'lastSeenAt'])
+        && isValidId(data.uid)
+        && data.uid == request.auth.uid
+        && isValidId(data.gameId)
+        && data.displayName is string
+        && data.displayName.size() >= 1
+        && data.displayName.size() <= 80
+        && isOptStr(data, 'avatar', 512)
+        && data.active is bool
+        && data.lastSeenAt is timestamp;
+    }
+
+    function isValidGameChatMessage(data) {
+      return data.keys().hasAll(['id', 'gameId', 'senderUid', 'senderName', 'text', 'createdAt'])
+        && data.keys().hasOnly(['id', 'gameId', 'senderUid', 'senderName', 'senderAvatar', 'text', 'createdAt'])
+        && isValidId(data.id)
+        && isValidId(data.gameId)
+        && isValidId(data.senderUid)
+        && data.senderUid == request.auth.uid
+        && data.senderName is string
+        && data.senderName.size() >= 1
+        && data.senderName.size() <= 80
+        && isOptStr(data, 'senderAvatar', 512)
+        && data.text is string
+        && data.text.size() >= 1
+        && data.text.size() <= 500
+        && data.createdAt is timestamp;
+    }
+
+    function isValidMovieItem(data) {
+      return data.keys().hasAll(['id', 'title', 'likesCount', 'commentsCount', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'title', 'likesCount', 'commentsCount', 'lastCommentId', 'createdAt', 'updatedAt'])
+        && isValidId(data.id)
+        && data.title is string
+        && data.title.size() >= 1
+        && data.title.size() <= 180
+        && data.likesCount is int
+        && data.likesCount >= 0
+        && data.likesCount <= 1000000
+        && data.commentsCount is int
+        && data.commentsCount >= 0
+        && data.commentsCount <= 1000000
+        && (!('lastCommentId' in data) || isValidId(data.lastCommentId))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidMovieLike(data) {
+      return data.keys().hasAll(['userId', 'movieId', 'createdAt'])
+        && data.keys().hasOnly(['userId', 'movieId', 'createdAt'])
+        && isValidId(data.userId)
+        && data.userId == request.auth.uid
+        && isValidId(data.movieId)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidMovieComment(data) {
+      return data.keys().hasAll(['id', 'movieId', 'authorUid', 'authorName', 'text', 'createdAt'])
+        && data.keys().hasOnly(['id', 'movieId', 'authorUid', 'authorName', 'authorAvatar', 'text', 'createdAt'])
+        && isValidId(data.id)
+        && isValidId(data.movieId)
+        && isValidId(data.authorUid)
+        && data.authorUid == request.auth.uid
+        && data.authorName is string
+        && data.authorName.size() >= 1
+        && data.authorName.size() <= 80
+        && isOptStr(data, 'authorAvatar', 512)
+        && data.text is string
+        && data.text.size() >= 1
+        && data.text.size() <= 1000
+        && data.createdAt is timestamp;
+    }
+
     // 1. Public Profiles (No PII)
     match /public_profiles/{userId} {
       allow get: if isSignedIn() && isValidId(userId);
@@ -323,6 +408,191 @@ service cloud.firestore {
 
         allow delete: if isVerifiedEmail()
           && isValidId(postId)
+          && isValidId(commentId)
+          && existing().authorUid == request.auth.uid;
+      }
+    }
+
+    // 4. Per-Game Live Messenger Rooms (Active Players Only)
+    match /game_chats/{gameId} {
+      allow get: if isSignedIn() && isValidId(gameId);
+
+      allow create: if isVerifiedEmail()
+        && isValidId(gameId)
+        && isValidGameChatRoom(incoming())
+        && incoming().gameId == gameId
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedEmail()
+        && isValidId(gameId)
+        && isValidGameChatRoom(incoming())
+        && incoming().gameId == existing().gameId
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['gameTitle', 'updatedAt']);
+
+      // 4a. Active Players Currently Playing This Exact Game
+      match /presence/{userId} {
+        allow get: if isSignedIn()
+          && isValidId(gameId)
+          && isValidId(userId)
+          && exists(/databases/$(database)/documents/game_chats/$(gameId));
+
+        allow list: if isSignedIn()
+          && resource.data.gameId == gameId
+          && resource.data.active == true;
+
+        allow create: if isVerifiedEmail()
+          && isValidId(gameId)
+          && isValidId(userId)
+          && isOwner(userId)
+          && isValidGameChatPresence(incoming())
+          && incoming().gameId == gameId
+          && incoming().lastSeenAt == request.time
+          && exists(/databases/$(database)/documents/game_chats/$(gameId));
+
+        allow update: if isVerifiedEmail()
+          && isValidId(gameId)
+          && isValidId(userId)
+          && isOwner(userId)
+          && isValidGameChatPresence(incoming())
+          && incoming().uid == existing().uid
+          && incoming().gameId == existing().gameId
+          && incoming().lastSeenAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'avatar', 'active', 'lastSeenAt']);
+
+        allow delete: if isVerifiedEmail()
+          && isValidId(gameId)
+          && isValidId(userId)
+          && isOwner(userId);
+      }
+
+      // 4b. Live Game Chat Messages (Strictly Restricted to Active Players of This Game)
+      match /messages/{messageId} {
+        allow get: if isSignedIn()
+          && isValidId(gameId)
+          && isValidId(messageId)
+          && exists(/databases/$(database)/documents/game_chats/$(gameId));
+
+        allow list: if isSignedIn()
+          && resource.data.gameId == gameId;
+
+        allow create: if isVerifiedEmail()
+          && isValidId(gameId)
+          && isValidId(messageId)
+          && isValidGameChatMessage(incoming())
+          && incoming().id == messageId
+          && incoming().gameId == gameId
+          && incoming().createdAt == request.time
+          && exists(/databases/$(database)/documents/game_chats/$(gameId))
+          && exists(/databases/$(database)/documents/game_chats/$(gameId)/presence/$(request.auth.uid))
+          && get(/databases/$(database)/documents/game_chats/$(gameId)/presence/$(request.auth.uid)).data.active == true;
+
+        allow delete: if isVerifiedEmail()
+          && isValidId(gameId)
+          && isValidId(messageId)
+          && existing().senderUid == request.auth.uid;
+      }
+    }
+
+    // 5. Movie House Persistent Likes & Comments
+    match /movie_items/{movieId} {
+      allow get: if isSignedIn() && isValidId(movieId);
+
+      allow create: if isVerifiedEmail()
+        && isValidId(movieId)
+        && isValidMovieItem(incoming())
+        && incoming().id == movieId
+        && incoming().likesCount == 0
+        && incoming().commentsCount == 0
+        && !('lastCommentId' in incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedEmail()
+        && isValidId(movieId)
+        && isValidMovieItem(incoming())
+        && incoming().id == existing().id
+        && incoming().title == existing().title
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action 1: Like movie atomically with /likes/{uid}
+          (
+            incoming().diff(existing()).affectedKeys().hasOnly(['likesCount', 'updatedAt'])
+            && incoming().likesCount == existing().likesCount + 1
+            && !exists(/databases/$(database)/documents/movie_items/$(movieId)/likes/$(request.auth.uid))
+            && existsAfter(/databases/$(database)/documents/movie_items/$(movieId)/likes/$(request.auth.uid))
+          )
+          ||
+          // Action 2: Unlike movie atomically deleting /likes/{uid}
+          (
+            incoming().diff(existing()).affectedKeys().hasOnly(['likesCount', 'updatedAt'])
+            && incoming().likesCount == existing().likesCount - 1
+            && exists(/databases/$(database)/documents/movie_items/$(movieId)/likes/$(request.auth.uid))
+            && !existsAfter(/databases/$(database)/documents/movie_items/$(movieId)/likes/$(request.auth.uid))
+          )
+          ||
+          // Action 3: Add movie comment atomically with /comments/{lastCommentId}
+          (
+            incoming().diff(existing()).affectedKeys().hasOnly(['commentsCount', 'lastCommentId', 'updatedAt'])
+            && incoming().commentsCount == existing().commentsCount + 1
+            && 'lastCommentId' in incoming()
+            && isValidId(incoming().lastCommentId)
+            && !exists(/databases/$(database)/documents/movie_items/$(movieId)/comments/$(incoming().lastCommentId))
+            && existsAfter(/databases/$(database)/documents/movie_items/$(movieId)/comments/$(incoming().lastCommentId))
+          )
+        );
+
+      // 5a. Movie Likes Subcollection (Master Gate + Atomicity)
+      match /likes/{userId} {
+        allow get: if isSignedIn()
+          && isValidId(movieId)
+          && isValidId(userId)
+          && exists(/databases/$(database)/documents/movie_items/$(movieId));
+
+        allow create: if isVerifiedEmail()
+          && isValidId(movieId)
+          && isValidId(userId)
+          && isOwner(userId)
+          && isValidMovieLike(incoming())
+          && incoming().movieId == movieId
+          && incoming().createdAt == request.time
+          && exists(/databases/$(database)/documents/movie_items/$(movieId))
+          && getAfter(/databases/$(database)/documents/movie_items/$(movieId)).data.likesCount
+             == get(/databases/$(database)/documents/movie_items/$(movieId)).data.likesCount + 1;
+
+        allow delete: if isVerifiedEmail()
+          && isValidId(movieId)
+          && isValidId(userId)
+          && isOwner(userId)
+          && exists(/databases/$(database)/documents/movie_items/$(movieId))
+          && getAfter(/databases/$(database)/documents/movie_items/$(movieId)).data.likesCount
+             == get(/databases/$(database)/documents/movie_items/$(movieId)).data.likesCount - 1;
+      }
+
+      // 5b. Movie Comments Subcollection (Master Gate + Atomicity + Scoped List)
+      match /comments/{commentId} {
+        allow get: if isSignedIn()
+          && isValidId(movieId)
+          && isValidId(commentId)
+          && exists(/databases/$(database)/documents/movie_items/$(movieId));
+
+        allow list: if isSignedIn()
+          && resource.data.movieId == movieId;
+
+        allow create: if isVerifiedEmail()
+          && isValidId(movieId)
+          && isValidId(commentId)
+          && isValidMovieComment(incoming())
+          && incoming().id == commentId
+          && incoming().movieId == movieId
+          && incoming().createdAt == request.time
+          && exists(/databases/$(database)/documents/movie_items/$(movieId))
+          && getAfter(/databases/$(database)/documents/movie_items/$(movieId)).data.commentsCount
+             == get(/databases/$(database)/documents/movie_items/$(movieId)).data.commentsCount + 1;
+
+        allow delete: if isVerifiedEmail()
+          && isValidId(movieId)
           && isValidId(commentId)
           && existing().authorUid == request.auth.uid;
       }

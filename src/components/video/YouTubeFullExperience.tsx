@@ -66,13 +66,11 @@ import {
   EyeOff,
   MoreVertical,
   Download,
-  WifiOff,
 } from 'lucide-react';
 import {
   saveUnifiedVideoOffline,
   removeOfflineVideo,
   useOfflineVaultState,
-  useOfflineConnectivity,
   useOfflineMediaSrc,
 } from '../../services/offlineVideoEngine';
 import { UnifiedVideo } from '../../types/video';
@@ -84,7 +82,7 @@ import {
   CollapsibleDescription,
   TranslatableText,
 } from '../common/ExpandableTranslatableText';
-import { VideoBrandOverlay } from '../common/VideoBrandOverlay';
+import { SupportButton } from '../common/SupportButton';
 import {
   buildYouTubeEmbedUrl,
   sendYTCommand,
@@ -236,7 +234,6 @@ export const YouTubeFullExperience: React.FC<YouTubeFullExperienceProps> = ({
   const [actionNotice, setActionNotice] = useState<string | null>(null);
   const [openCardMenuId, setOpenCardMenuId] = useState<string | null>(null);
   const offlineVault = useOfflineVaultState();
-  const { isOnline } = useOfflineConnectivity();
   const activeThumbSrc = useOfflineMediaSrc(activeVideo?.thumbnailUrl, false);
   const isYtSavedOffline = (v: UnifiedVideo) =>
     offlineVault.downloadedIds.has(v.id) || offlineVault.downloadedIds.has(v.videoId);
@@ -288,6 +285,9 @@ export const YouTubeFullExperience: React.FC<YouTubeFullExperienceProps> = ({
   const [ytIsPlaying, setYtIsPlaying] = useState(true);
   const [ytIsBuffering, setYtIsBuffering] = useState(true);
   const [ytCurrentTime, setYtCurrentTime] = useState(0);
+  const lastYtTimeUiAtRef = useRef(0);
+  const ytCurrentTimeRef = useRef(0);
+  ytCurrentTimeRef.current = ytCurrentTime;
   const [ytIsMuted, setYtIsMuted] = useState(false);
   const [watchMoreMenuOpen, setWatchMoreMenuOpen] = useState(false);
   const silenceOriginalRef = useRef(false);
@@ -384,35 +384,28 @@ export const YouTubeFullExperience: React.FC<YouTubeFullExperienceProps> = ({
     setYtCurrentTime(0);
     setWatchMoreMenuOpen(false);
     if (activeVideo.thumbnailUrl) warmVideoThumbnail(activeVideo.thumbnailUrl);
-    if (isOnline) {
-      prefetchVideoDubbing({
-        dubKey: activeVideo.videoId,
-        videoId: activeVideo.id,
-        youtubeId: activeVideo.videoId,
-        title: activeVideo.title,
-        description: activeVideo.description,
-        creatorName: activeVideo.creatorName,
-      });
-    }
+    prefetchVideoDubbing({
+      dubKey: activeVideo.videoId,
+      videoId: activeVideo.id,
+      youtubeId: activeVideo.videoId,
+      title: activeVideo.title,
+      description: activeVideo.description,
+      creatorName: activeVideo.creatorName,
+    });
     const nextUp = videos.filter((v) => v.videoId !== activeVideo.videoId);
     nextUp.slice(0, 4).forEach((v) => warmVideoThumbnail(v.thumbnailUrl));
-    if (isOnline) {
-      nextUp.slice(0, 2).forEach((v) => {
-        prefetchVideoDubbing({
-          dubKey: v.videoId,
-          videoId: v.id,
-          youtubeId: v.videoId,
-          title: v.title,
-          description: v.description,
-          creatorName: v.creatorName,
-        });
+    nextUp.slice(0, 2).forEach((v) => {
+      prefetchVideoDubbing({
+        dubKey: v.videoId,
+        videoId: v.id,
+        youtubeId: v.videoId,
+        title: v.title,
+        description: v.description,
+        creatorName: v.creatorName,
       });
-    }
+    });
 
-    if (!isOnline) {
-      setYtFrameReady(true);
-      setYtIsBuffering(false);
-    } else if (!ytBaseWatchSrc) {
+    if (!ytBaseWatchSrc) {
       ytWatchBoundIdRef.current = activeVideo.videoId;
       setYtBaseWatchSrc(
         buildYouTubeEmbedUrl(activeVideo.videoId, {
@@ -440,7 +433,7 @@ export const YouTubeFullExperience: React.FC<YouTubeFullExperienceProps> = ({
     const revealTimer = window.setTimeout(() => {
       setYtFrameReady(true);
       setYtIsBuffering(false);
-    }, 90);
+    }, 2400);
 
     setActionNotice(null);
     getYouTubeVideoComments(activeVideo.videoId, 15).then((cmts) => {
@@ -483,7 +476,13 @@ export const YouTubeFullExperience: React.FC<YouTubeFullExperienceProps> = ({
         setActiveVideo(remaining[0] || null);
         return;
       }
-      if (typeof parsed.currentTime === 'number') setYtCurrentTime(parsed.currentTime);
+      if (typeof parsed.currentTime === 'number') {
+        const now = performance.now();
+        if (now - lastYtTimeUiAtRef.current >= 250 || Math.abs(parsed.currentTime - ytCurrentTimeRef.current) >= 0.75) {
+          lastYtTimeUiAtRef.current = now;
+          setYtCurrentTime(parsed.currentTime);
+        }
+      }
       if (typeof parsed.muted === 'boolean' && !silenceOriginalRef.current) {
         setYtIsMuted(parsed.muted);
       }
@@ -534,7 +533,7 @@ export const YouTubeFullExperience: React.FC<YouTubeFullExperienceProps> = ({
     title: activeVideo?.title,
     description: activeVideo?.description,
     creatorName: activeVideo?.creatorName,
-    isPlaying: Boolean(activeVideo?.videoId && ytIsPlaying && isOnline),
+    isPlaying: Boolean(activeVideo?.videoId && ytIsPlaying),
     isMuted: ytIsMuted,
     currentTime: ytCurrentTime,
     onDuckVideoAudio: (silence, volumeLevel) => {
@@ -786,75 +785,85 @@ export const YouTubeFullExperience: React.FC<YouTubeFullExperienceProps> = ({
     setFeedError(null);
 
     try {
-      const nextPageNum = feedPage + 1;
-      let rawItems: any[] = [];
-      let nextToken: string | undefined;
+      let nextPageNum = feedPage + 1;
+      let tokenCursor = nextPageToken || '';
       let nextHasMore = true;
       let quotaMsg: string | null = null;
+      const accumulatedNew: UnifiedVideo[] = [];
 
-      if (feedMode === 'category') {
-        const res = await api.getYouTubeFeed({
-          type: 'long',
-          category: activeCategory,
-          page: nextPageNum,
-          pageToken: nextPageToken || '',
-          pageSize: 20,
-        });
-        rawItems = res.items || [];
-        nextToken = res.nextPageToken || undefined;
-        nextHasMore = res.hasMore !== false;
-        if (res.quotaExceeded || !nextHasMore) {
-          quotaMsg = res.exhaustedReason || null;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        let rawItems: any[] = [];
+        let resNextToken: string | undefined;
+
+        if (feedMode === 'category') {
+          const res = await api.getYouTubeFeed({
+            type: 'long',
+            category: activeCategory,
+            page: nextPageNum,
+            pageToken: tokenCursor,
+            pageSize: 20,
+          });
+          rawItems = res.items || [];
+          resNextToken = res.nextPageToken || undefined;
+          nextHasMore = res.hasMore !== false;
+          if (res.quotaExceeded || !nextHasMore) {
+            quotaMsg = res.exhaustedReason || null;
+          }
+        } else {
+          if (!tokenCursor && attempt > 0) {
+            nextHasMore = false;
+            break;
+          }
+          const res = await api.searchYouTube(activeQuery, tokenCursor, 20, '', {
+            continuous: true,
+          });
+          rawItems = res.items || [];
+          resNextToken = res.nextPageToken || undefined;
+          nextHasMore = Boolean(resNextToken) || rawItems.length >= 10;
+          if (res.quotaFallback || res.message) {
+            quotaMsg = res.message || null;
+          }
         }
-      } else {
-        if (!nextPageToken) {
-          setHasMore(false);
-          return;
+
+        const mapped = rawItems.map(mapApiItemToUnifiedVideo);
+        const playableIds = new Set(
+          filterPlayableVideos(
+            mapped.map((v) => ({
+              id: v.id,
+              source: 'youtube' as const,
+              youtubeId: v.videoId,
+              videoUrl: v.originalVideoUrl,
+              thumbnailUrl: v.thumbnailUrl,
+            }))
+          ).map((v) => v.id)
+        );
+        const filtered = filterUnsuppressed(
+          mapped
+            .filter((v) => playableIds.has(v.id))
+            .map((v) => ({ ...v, youtubeId: v.videoId }))
+        );
+        for (const v of filtered) {
+          if (v.videoId && !seenIdsRef.current.has(v.id) && !seenIdsRef.current.has(v.videoId)) {
+            seenIdsRef.current.add(v.id);
+            seenIdsRef.current.add(v.videoId);
+            accumulatedNew.push(v);
+          }
         }
-        const res = await api.searchYouTube(activeQuery, nextPageToken, 20, '', {
-          continuous: true,
-        });
-        rawItems = res.items || [];
-        nextToken = res.nextPageToken || undefined;
-        nextHasMore = Boolean(nextToken);
-        if (res.quotaFallback || res.message) {
-          quotaMsg = res.message || null;
+
+        tokenCursor = resNextToken || '';
+        if (accumulatedNew.length > 0 || (!nextHasMore && !tokenCursor)) {
+          break;
         }
+        nextPageNum += 1;
       }
 
-      const mapped = rawItems.map(mapApiItemToUnifiedVideo);
-      const playableIds = new Set(
-        filterPlayableVideos(
-          mapped.map((v) => ({
-            id: v.id,
-            source: 'youtube' as const,
-            youtubeId: v.videoId,
-            videoUrl: v.originalVideoUrl,
-            thumbnailUrl: v.thumbnailUrl,
-          }))
-        ).map((v) => v.id)
-      );
-      const filtered = filterUnsuppressed(
-        mapped
-          .filter((v) => playableIds.has(v.id))
-          .map((v) => ({ ...v, youtubeId: v.videoId }))
-      );
-      const newItems: UnifiedVideo[] = [];
-      for (const v of filtered) {
-        if (v.videoId && !seenIdsRef.current.has(v.id) && !seenIdsRef.current.has(v.videoId)) {
-          seenIdsRef.current.add(v.id);
-          seenIdsRef.current.add(v.videoId);
-          newItems.push(v);
-        }
-      }
-
-      if (newItems.length > 0) {
-        recordShownFeedIds('youtube', newItems.map((v) => v.videoId));
-        setVideos((prev) => [...prev, ...newItems]);
+      if (accumulatedNew.length > 0) {
+        recordShownFeedIds('youtube', accumulatedNew.map((v) => v.videoId));
+        setVideos((prev) => [...prev, ...accumulatedNew]);
       }
       setFeedPage(nextPageNum);
-      setNextPageToken(nextToken);
-      setHasMore(nextHasMore || Boolean(nextToken));
+      setNextPageToken(tokenCursor || undefined);
+      setHasMore(nextHasMore || Boolean(tokenCursor));
       if (quotaMsg) setExhaustedReason(quotaMsg);
     } catch (err: any) {
       if (err?.name !== 'AbortError') {
@@ -893,7 +902,7 @@ export const YouTubeFullExperience: React.FC<YouTubeFullExperienceProps> = ({
           void loadNextPage();
         }
       },
-      { threshold: 0.1, rootMargin: '500px' }
+      { threshold: 0.05, rootMargin: '2400px' }
     );
 
     observer.observe(sentinel);
@@ -1215,14 +1224,14 @@ export const YouTubeFullExperience: React.FC<YouTubeFullExperienceProps> = ({
       className="w-full max-w-7xl mx-auto px-0 sm:px-4 md:px-6 py-0 sm:py-3 pb-24 text-slate-100 min-h-[100dvh] flex flex-col selection:bg-red-600/30 selection:text-white"
     >
       {/* SECTION 2 & 9: TOP APP BAR (MOTHERLAND YouTube Brand, Large 44px Back Button, Search, Create, Account) */}
-      <header className="sticky top-0 z-40 bg-[#090d16]/95 backdrop-blur-md border-b border-white/10 px-2.5 sm:px-4 py-2 sm:py-2.5 flex items-center justify-between gap-2 shadow-xl">
+      <header className="sticky top-0 z-40 bg-[#090d16]/95 backdrop-blur-md border-b border-amber-400/25 px-2.5 sm:px-4 py-2 sm:py-2.5 flex items-center justify-between gap-2 shadow-xl">
         {/* Left: Back Button + Menu Drawer + MOTHERLAND YouTube Logo */}
         <div className="flex items-center gap-1.5 sm:gap-2.5 flex-shrink-0">
           {/* Enhanced 44px Accessible Back Button */}
           {onBackToMotherland && (
             <button
               onClick={handleBackAction}
-              className="min-w-[42px] min-h-[42px] p-2 rounded-xl bg-white/5 hover:bg-emerald-600/20 text-slate-300 hover:text-emerald-400 border border-white/10 flex items-center justify-center transition-all active:scale-95 cursor-pointer shadow-sm"
+              className="min-w-[42px] min-h-[42px] p-2 rounded-xl ml-glass-icon-dark text-slate-200 hover:text-emerald-400 flex items-center justify-center transition-all active:scale-95 cursor-pointer"
               title="Return to MOTHERLAND Feed"
               aria-label="Back to MOTHERLAND"
             >
@@ -1233,7 +1242,7 @@ export const YouTubeFullExperience: React.FC<YouTubeFullExperienceProps> = ({
           {/* Drawer Hamburger Toggle */}
           <button
             onClick={() => setDrawerOpen(!drawerOpen)}
-            className="p-2 rounded-xl hover:bg-white/10 text-slate-300 hover:text-white transition-colors"
+            className="w-10 h-10 rounded-xl ml-glass-icon-dark text-slate-200 hover:text-white flex items-center justify-center transition-all"
             title="Open YouTube Menu"
           >
             <Menu className="w-5 h-5" />
@@ -1264,23 +1273,52 @@ export const YouTubeFullExperience: React.FC<YouTubeFullExperienceProps> = ({
         {/* Center: Search Quick Bar */}
         <div className="flex flex-1 max-w-md mx-1 sm:mx-2">
           <form onSubmit={(e) => handleSearch(e)} className="w-full relative flex items-center">
-            <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 sm:left-3 pointer-events-none" />
+            <button
+              type="submit"
+              aria-label="Search YouTube"
+              className="absolute left-2.5 sm:left-3 text-slate-400 hover:text-white cursor-pointer"
+            >
+              <Search className="w-3.5 h-3.5" />
+            </button>
             <input
               type="text"
               value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
+              onChange={(e) => {
+                const v = e.target.value;
+                setSearchQuery(v);
+                if (!v.trim() && feedMode === 'search') {
+                  setFeedMode('category');
+                  setActiveQuery('');
+                  void loadCategoryOrSearchFeed({ mode: 'category', category: activeNav === 'trending' || activeNav === 'music' || activeNav === 'gaming' || activeNav === 'sports' ? activeNav : 'home', refresh: true });
+                }
+              }}
               placeholder="সার্চ করুন (গান, নাটক, ওয়াজ, কমেডি)..."
-              className="w-full pl-8 sm:pl-9 pr-7 sm:pr-8 py-1.5 rounded-xl bg-[#12192a] border border-white/10 text-white placeholder-slate-400 text-base sm:text-xs focus:outline-none focus:border-red-500 transition-colors"
+              className="w-full pl-8 sm:pl-9 pr-14 py-1.5 rounded-xl bg-[#12192a] border border-white/10 text-white placeholder-slate-400 text-base sm:text-xs focus:outline-none focus:border-red-500 transition-colors"
             />
             {searchQuery && (
               <button
                 type="button"
-                onClick={() => setSearchQuery('')}
-                className="absolute right-2 text-xs text-slate-400 hover:text-white"
+                onClick={() => {
+                  setSearchQuery('');
+                  if (feedMode === 'search') {
+                    setFeedMode('category');
+                    setActiveQuery('');
+                    void loadCategoryOrSearchFeed({ mode: 'category', category: activeNav === 'trending' || activeNav === 'music' || activeNav === 'gaming' || activeNav === 'sports' ? activeNav : 'home', refresh: true });
+                  }
+                }}
+                className="absolute right-8 text-xs text-slate-400 hover:text-white cursor-pointer"
+                aria-label="Clear search"
               >
-                <X className="w-3 h-3" />
+                <X className="w-3.5 h-3.5" />
               </button>
             )}
+            <button
+              type="submit"
+              className="absolute right-1.5 px-2 py-0.5 rounded-lg bg-red-600/85 hover:bg-red-500 text-white text-[10px] font-bold cursor-pointer"
+              aria-label="Go search"
+            >
+              Go
+            </button>
           </form>
         </div>
 
@@ -1301,7 +1339,7 @@ export const YouTubeFullExperience: React.FC<YouTubeFullExperienceProps> = ({
           {/* Notifications */}
           <button
             onClick={() => setActiveNav('notifications')}
-            className="relative p-2 rounded-xl bg-white/5 hover:bg-white/10 text-slate-300 hover:text-white transition-colors"
+            className="relative w-10 h-10 rounded-xl ml-glass-icon-dark text-slate-200 hover:text-white flex items-center justify-center transition-all"
             title="YouTube Notifications"
           >
             <Bell className="w-4 h-4" />
@@ -1314,7 +1352,7 @@ export const YouTubeFullExperience: React.FC<YouTubeFullExperienceProps> = ({
           {authUser ? (
             <button
               onClick={() => setAccountModalOpen(true)}
-              className="flex items-center gap-1.5 p-1 pr-2 rounded-xl bg-red-600/15 border border-red-500/30 hover:bg-red-600/25 transition-all"
+              className="flex items-center gap-1.5 p-1 pr-2 rounded-xl ml-glass-icon-dark transition-all"
               title="Your Connected Channel Profile"
             >
               <img
@@ -1384,10 +1422,10 @@ export const YouTubeFullExperience: React.FC<YouTubeFullExperienceProps> = ({
                         void loadCategoryOrSearchFeed({ mode: 'search', query: chip.q, refresh: true });
                       }
                     }}
-                    className={`flex-shrink-0 px-3.5 py-1.5 rounded-xl text-xs font-semibold transition-all border ${
+                    className={`flex-shrink-0 px-3.5 py-1.5 rounded-xl text-xs font-semibold transition-all ${
                       isSelected
-                        ? 'bg-red-600 text-white border-red-500 shadow-md shadow-red-950/60'
-                        : 'bg-[#111728] text-slate-300 hover:bg-[#1a233c] border-white/5'
+                        ? 'bg-red-600 text-white border border-amber-300/60 shadow-md shadow-red-950/60'
+                        : 'ml-glass-icon-dark text-slate-200 hover:text-white'
                     }`}
                   >
                     {chip.label}
@@ -1416,14 +1454,28 @@ export const YouTubeFullExperience: React.FC<YouTubeFullExperienceProps> = ({
                       setActiveVideo(null);
                       window.scrollTo({ top: 0, behavior: 'smooth' });
                     }}
-                    className="min-h-[38px] px-3 py-1.5 rounded-xl bg-white/5 hover:bg-white/15 border border-white/10 text-xs font-bold text-white flex items-center gap-1.5 transition-all"
+                    className="min-h-[38px] px-3 py-1.5 rounded-xl ml-glass-icon-dark text-xs font-bold text-white flex items-center gap-1.5 transition-all"
                   >
                     <ArrowLeft className="w-4 h-4 text-red-400" />
                     <span>Back to Browse</span>
                   </button>
-                  <span className="text-[11px] text-slate-400 truncate max-w-[55%]">
-                    {activeVideo.creatorName}
-                  </span>
+                  <div className="flex items-center gap-1.5 min-w-0 max-w-[65%]">
+                    <span className="text-[11px] text-slate-400 truncate">
+                      {activeVideo.creatorName}
+                    </span>
+                    <SupportButton
+                      creatorId={String(activeVideo.sourceMetadata?.channelId || activeVideo.creatorName)}
+                      source="youtube"
+                      displayName={activeVideo.creatorName}
+                      channelId={String(activeVideo.sourceMetadata?.channelId || '') || undefined}
+                      externalSupported={Boolean(subscribedChannels[activeVideo.creatorName])}
+                      onAfterToggle={(next) =>
+                        setSubscribedChannels((m) => ({ ...m, [activeVideo.creatorName]: next }))
+                      }
+                      size="xs"
+                      variant="youtube"
+                    />
+                  </div>
                 </div>
 
                 {/* 16:9 Persistent Reused Video Player with Thumbnail Backdrop (Zero Black Screen) */}
@@ -1438,26 +1490,7 @@ export const YouTubeFullExperience: React.FC<YouTubeFullExperienceProps> = ({
                       }`}
                     />
                   )}
-                  {!isOnline ? (
-                    <div className="relative z-[8] w-full h-full flex flex-col items-center justify-center bg-black/85 text-center p-4">
-                      {(activeThumbSrc || activeVideo.thumbnailUrl) && (
-                        <img
-                          src={activeThumbSrc || activeVideo.thumbnailUrl}
-                          alt={activeVideo.title}
-                          className="absolute inset-0 w-full h-full object-cover opacity-30"
-                        />
-                      )}
-                      <div className="relative z-10 max-w-xs space-y-1.5">
-                        <div className="w-10 h-10 mx-auto rounded-full bg-amber-500/20 border border-amber-400/40 text-amber-300 flex items-center justify-center">
-                          <WifiOff className="w-5 h-5" />
-                        </div>
-                        <p className="text-xs font-bold text-white line-clamp-2">{activeVideo.title}</p>
-                        <p className="text-[11px] text-slate-300">
-                          অফলাইন প্রিভিউ — YouTube প্লে করতে ইন্টারনেট সংযোগ চালু করুন (MOTHERLAND সেভ করা ভিডিও সরাসরি অফলাইনে চলবে)
-                        </p>
-                      </div>
-                    </div>
-                  ) : ytBaseWatchSrc ? (
+                  {ytBaseWatchSrc ? (
                     <iframe
                       ref={ytWatchIframeRef}
                       key="yt-experience-persistent-watch-iframe"
@@ -1491,12 +1524,6 @@ export const YouTubeFullExperience: React.FC<YouTubeFullExperienceProps> = ({
                       allowFullScreen
                     />
                   ) : null}
-                  <VideoBrandOverlay
-                    mode="paused"
-                    visible={isOnline && !ytIsPlaying && ytFrameReady}
-                    interactive={!ytIsPlaying}
-                    onResume={() => sendYTCommand(ytWatchIframeRef.current, 'playVideo')}
-                  />
 
                   <VideoDubbingSubtitleBar
                     text={watchActiveSubtitle}
@@ -1507,7 +1534,7 @@ export const YouTubeFullExperience: React.FC<YouTubeFullExperienceProps> = ({
                   {/* Interactive Fullscreen Overlay Button */}
                   <button
                     onClick={togglePlayerFullscreen}
-                    className="absolute top-3 right-3 z-20 px-3 py-1.5 rounded-xl bg-black/80 hover:bg-black text-white text-xs font-semibold backdrop-blur-md border border-white/20 shadow-xl flex items-center gap-1.5 transition-all active:scale-95 cursor-pointer"
+                    className="absolute top-3 right-3 z-20 px-3 py-1.5 rounded-xl ml-glass-icon-dark text-white text-xs font-semibold flex items-center gap-1.5 transition-all active:scale-95 cursor-pointer"
                     title={isFullscreen ? 'Exit Fullscreen' : 'Enter Fullscreen'}
                   >
                     {isFullscreen ? (
@@ -1546,41 +1573,18 @@ export const YouTubeFullExperience: React.FC<YouTubeFullExperienceProps> = ({
 
                     {/* Actions: Support, Fire Like, Boost, External */}
                     <div className="flex items-center gap-2 flex-wrap shrink-0">
-                      <button
-                        type="button"
-                        onClick={async () => {
-                          const channelId = String(activeVideo.sourceMetadata?.channelId || '');
-                          if (!channelId) {
-                            setActionNotice('Channel ID unavailable for this video.');
-                            return;
-                          }
-                          if (!api.getToken() && !authUser?.accessToken) {
-                            setActionNotice('Connect your Google account to subscribe.');
-                            return;
-                          }
-                          const prev = Boolean(subscribedChannels[activeVideo.creatorName]);
-                          setActionNotice(null);
-                          try {
-                            const res = await api.subscribeYouTubeChannel(
-                              channelId,
-                              prev ? 'unsubscribe' : 'subscribe'
-                            );
-                            setSubscribedChannels((m) => ({
-                              ...m,
-                              [activeVideo.creatorName]: res.subscribed,
-                            }));
-                          } catch (err: any) {
-                            setActionNotice(err?.message || 'Google YouTube OAuth required to subscribe.');
-                          }
-                        }}
-                        className={`px-3.5 py-1.5 rounded-xl text-xs font-bold transition-all shadow-md ${
-                          subscribedChannels[activeVideo.creatorName]
-                            ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
-                            : 'bg-red-600 hover:bg-red-500 text-white shadow-red-950/50'
-                        }`}
-                      >
-                        {subscribedChannels[activeVideo.creatorName] ? 'Supporting ✓' : 'Support'}
-                      </button>
+                      <SupportButton
+                        creatorId={String(activeVideo.sourceMetadata?.channelId || activeVideo.creatorName)}
+                        source="youtube"
+                        displayName={activeVideo.creatorName}
+                        channelId={String(activeVideo.sourceMetadata?.channelId || '') || undefined}
+                        externalSupported={Boolean(subscribedChannels[activeVideo.creatorName])}
+                        onAfterToggle={(next) =>
+                          setSubscribedChannels((m) => ({ ...m, [activeVideo.creatorName]: next }))
+                        }
+                        size="md"
+                        variant="youtube"
+                      />
 
                       <button
                         type="button"
@@ -1598,10 +1602,10 @@ export const YouTubeFullExperience: React.FC<YouTubeFullExperienceProps> = ({
                             setActionNotice(err?.message || 'Google YouTube OAuth required to like videos.');
                           }
                         }}
-                        className={`px-3 py-1.5 rounded-xl text-xs font-semibold flex items-center gap-1.5 border transition-all ${
+                        className={`px-3 py-1.5 rounded-xl text-xs font-semibold flex items-center gap-1.5 transition-all ${
                           likedVideos[activeVideo.videoId]
-                            ? 'bg-orange-500/20 text-amber-300 border-orange-500/50'
-                            : 'bg-white/5 hover:bg-white/10 text-slate-300 border-white/10'
+                            ? 'bg-orange-500/20 text-amber-300 border border-orange-500/50'
+                            : 'ml-glass-icon-dark text-slate-200'
                         }`}
                       >
                         <FireLikeIcon className="w-4 h-4" active={Boolean(likedVideos[activeVideo.videoId])} />
@@ -1629,7 +1633,7 @@ export const YouTubeFullExperience: React.FC<YouTubeFullExperienceProps> = ({
                           setCopiedNotice('MOTHERLAND link copied!');
                           setTimeout(() => setCopiedNotice(null), 2000);
                         }}
-                        className="px-3 py-1.5 rounded-xl bg-white/5 hover:bg-white/10 text-slate-300 text-xs font-semibold flex items-center gap-1.5 border border-white/10"
+                        className="px-3 py-1.5 rounded-xl ml-glass-icon-dark text-slate-200 text-xs font-semibold flex items-center gap-1.5"
                       >
                         <BoostIcon className="w-4 h-4" />
                         <span>{copiedNotice || 'Boost'}</span>
@@ -1644,10 +1648,10 @@ export const YouTubeFullExperience: React.FC<YouTubeFullExperienceProps> = ({
                             await saveUnifiedVideoOffline(activeVideo);
                           }
                         }}
-                        className={`px-3 py-1.5 rounded-xl text-xs font-semibold flex items-center gap-1.5 border transition-all ${
+                        className={`px-3 py-1.5 rounded-xl text-xs font-semibold flex items-center gap-1.5 transition-all ${
                           isYtSavedOffline(activeVideo)
-                            ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
-                            : 'bg-white/5 hover:bg-white/10 text-slate-300 border-white/10'
+                            ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
+                            : 'ml-glass-icon-dark text-slate-200'
                         }`}
                       >
                         {isYtSavedOffline(activeVideo) ? (
@@ -1662,7 +1666,7 @@ export const YouTubeFullExperience: React.FC<YouTubeFullExperienceProps> = ({
                         href={activeVideo.originalVideoUrl}
                         target="_blank"
                         rel="noopener noreferrer"
-                        className="p-1.5 rounded-xl bg-white/5 hover:bg-white/10 text-slate-400 hover:text-white border border-white/10"
+                        className="w-8 h-8 rounded-xl ml-glass-icon-dark text-slate-300 hover:text-white flex items-center justify-center"
                         title="Watch on official YouTube"
                       >
                         <ExternalLink className="w-4 h-4" />
@@ -1672,14 +1676,14 @@ export const YouTubeFullExperience: React.FC<YouTubeFullExperienceProps> = ({
                         <button
                           type="button"
                           onClick={() => setWatchMoreMenuOpen((o) => !o)}
-                          className="p-1.5 rounded-xl bg-white/5 hover:bg-white/10 text-slate-300 hover:text-white border border-white/10"
+                          className="w-8 h-8 rounded-xl ml-glass-icon-dark text-slate-200 hover:text-white flex items-center justify-center"
                           aria-label="More video options"
                           title="Language & options"
                         >
                           <MoreVertical className="w-4 h-4" />
                         </button>
                         {watchMoreMenuOpen && (
-                          <div className="absolute right-0 top-9 z-40 w-48 rounded-xl bg-[#161d31] border border-white/15 shadow-2xl py-1 text-xs text-slate-100">
+                          <div className="absolute right-0 top-9 z-40 w-48 rounded-xl ml-glass-elevated border border-amber-400/25 py-1 text-xs text-slate-100">
                             <VideoVoiceLanguageMenuItem
                               dubKey={activeVideo.videoId}
                               title={activeVideo.title}
@@ -1732,10 +1736,24 @@ export const YouTubeFullExperience: React.FC<YouTubeFullExperienceProps> = ({
                       </div>
                     )}
                     <div>
-                      <h4 className="font-bold text-xs text-white flex items-center gap-1">
-                        <span>{activeVideo.creatorName}</span>
-                        <CheckCircle2 className="w-3 h-3 text-red-500" />
-                      </h4>
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <h4 className="font-bold text-xs text-white flex items-center gap-1">
+                          <span>{activeVideo.creatorName}</span>
+                          <CheckCircle2 className="w-3 h-3 text-red-500" />
+                        </h4>
+                        <SupportButton
+                          creatorId={String(activeVideo.sourceMetadata?.channelId || activeVideo.creatorName)}
+                          source="youtube"
+                          displayName={activeVideo.creatorName}
+                          channelId={String(activeVideo.sourceMetadata?.channelId || '') || undefined}
+                          externalSupported={Boolean(subscribedChannels[activeVideo.creatorName])}
+                          onAfterToggle={(next) =>
+                            setSubscribedChannels((m) => ({ ...m, [activeVideo.creatorName]: next }))
+                          }
+                          size="xs"
+                          variant="youtube"
+                        />
+                      </div>
                       <p className="text-[10px] text-slate-400">YouTube Channel</p>
                     </div>
                   </div>
@@ -1847,7 +1865,7 @@ export const YouTubeFullExperience: React.FC<YouTubeFullExperienceProps> = ({
                     type="button"
                     onClick={handleRefreshFeed}
                     disabled={isRefreshing}
-                    className="px-2.5 py-1 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-[11px] font-bold text-slate-200 flex items-center gap-1.5 transition-all disabled:opacity-50"
+                    className="px-2.5 py-1 rounded-xl ml-glass-icon-dark text-[11px] font-bold text-slate-200 flex items-center gap-1.5 transition-all disabled:opacity-50"
                     title="Refresh Feed"
                   >
                     <RefreshCw className={`w-3 h-3 text-red-400 ${isRefreshing ? 'animate-spin' : ''}`} />
@@ -1883,10 +1901,10 @@ export const YouTubeFullExperience: React.FC<YouTubeFullExperienceProps> = ({
                           setActiveVideo(vid);
                           window.scrollTo({ top: 0, behavior: 'smooth' });
                         }}
-                        className={`rounded-2xl border overflow-hidden transition-all duration-200 cursor-pointer flex flex-col justify-between group ${
+                        className={`rounded-2xl overflow-hidden ml-floating-tile transition-all duration-200 cursor-pointer flex flex-col justify-between group ${
                           isCurrent
-                            ? 'bg-red-500/10 border-red-500/50 shadow-lg shadow-red-950/40 ring-1 ring-red-500/30'
-                            : 'bg-[#0f1422] border-white/5 hover:border-white/20'
+                            ? 'bg-red-500/15 ring-2 ring-red-500/60'
+                            : 'bg-[#121828]/95 hover:brightness-110'
                         }`}
                       >
                         <div className="relative aspect-video bg-black overflow-hidden">
@@ -1919,7 +1937,21 @@ export const YouTubeFullExperience: React.FC<YouTubeFullExperienceProps> = ({
                             >
                               <TranslatableText text={vid.title} showToggle={false} />
                             </h4>
-                            <p className="text-[11px] text-slate-400 mt-1 truncate">{vid.creatorName}</p>
+                            <div className="flex items-center gap-1.5 mt-1 min-w-0">
+                              <p className="text-[11px] text-slate-400 truncate max-w-[135px]">{vid.creatorName}</p>
+                              <SupportButton
+                                creatorId={String(vid.sourceMetadata?.channelId || vid.creatorName)}
+                                source="youtube"
+                                displayName={vid.creatorName}
+                                channelId={String(vid.sourceMetadata?.channelId || '') || undefined}
+                                externalSupported={Boolean(subscribedChannels[vid.creatorName])}
+                                onAfterToggle={(next) =>
+                                  setSubscribedChannels((m) => ({ ...m, [vid.creatorName]: next }))
+                                }
+                                size="xs"
+                                variant="youtube"
+                              />
+                            </div>
                           </div>
 
                           <div className="mt-2.5 pt-2 border-t border-white/5 flex items-center justify-between text-[11px] text-slate-500 relative">
@@ -1931,7 +1963,7 @@ export const YouTubeFullExperience: React.FC<YouTubeFullExperienceProps> = ({
                               <button
                                 type="button"
                                 onClick={() => setOpenCardMenuId((p) => (p === vid.id ? null : vid.id))}
-                                className="w-7 h-7 rounded-lg hover:bg-white/10 text-slate-300 hover:text-white flex items-center justify-center"
+                                className="w-7 h-7 rounded-lg ml-glass-icon-dark text-slate-200 hover:text-white flex items-center justify-center"
                                 aria-label="Video options"
                               >
                                 <MoreVertical className="w-4 h-4" />
@@ -1941,7 +1973,7 @@ export const YouTubeFullExperience: React.FC<YouTubeFullExperienceProps> = ({
                             {openCardMenuId === vid.id && (
                               <div
                                 onClick={(e) => e.stopPropagation()}
-                                className="absolute right-0 bottom-8 z-30 w-48 rounded-xl bg-[#161d31] border border-white/15 shadow-2xl py-1 text-xs text-slate-200"
+                                className="absolute right-0 bottom-8 z-30 w-48 rounded-xl ml-glass-elevated border border-amber-400/25 py-1 text-xs text-slate-200"
                               >
                                 <VideoVoiceLanguageMenuItem
                                   dubKey={vid.videoId}
@@ -2019,25 +2051,6 @@ export const YouTubeFullExperience: React.FC<YouTubeFullExperienceProps> = ({
                   </div>
                 )}
 
-                {isFetchingMore ? (
-                  <div className="flex items-center gap-2 px-5 py-2.5 rounded-full bg-[#141b2c] border border-red-500/30 text-white text-xs font-semibold shadow-lg">
-                    <Loader2 className="w-4 h-4 text-red-500 animate-spin" />
-                    <span>Loading additional YouTube videos...</span>
-                  </div>
-                ) : hasMore ? (
-                  <button
-                    type="button"
-                    onClick={loadNextPage}
-                    className="px-6 py-2.5 rounded-full bg-[#141b2c] hover:bg-[#1a233c] border border-white/10 text-slate-300 hover:text-white text-xs font-semibold transition-all shadow-md active:scale-95 flex items-center gap-2 cursor-pointer"
-                  >
-                    <Sparkles className="w-3.5 h-3.5 text-red-400" />
-                    <span>Fetch Next Page ({videos.length} loaded)</span>
-                  </button>
-                ) : (
-                  <p className="text-xs text-slate-500 font-mono text-center">
-                    {exhaustedReason || `All available discovery videos loaded (${videos.length} total)`}
-                  </p>
-                )}
               </div>
             </div>
           </div>
@@ -2276,7 +2289,7 @@ export const YouTubeFullExperience: React.FC<YouTubeFullExperienceProps> = ({
               ) : (
                 <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5">
                   {channelVideos.map((vid) => (
-                    <div key={vid.youtubeId} className="p-3 rounded-2xl bg-[#0f1422] border border-white/10 space-y-2.5">
+                    <div key={vid.youtubeId} className="p-3 rounded-2xl ml-floating-tile bg-[#0f1422]/95 space-y-2.5">
                       <div className="relative aspect-video rounded-xl bg-black overflow-hidden">
                         {vid.thumbnailUrl ? (
                           <img src={vid.thumbnailUrl} alt={vid.title} className="w-full h-full object-cover" />
@@ -2310,7 +2323,7 @@ export const YouTubeFullExperience: React.FC<YouTubeFullExperienceProps> = ({
                             setEditDescription(vid.description || '');
                             setEditPrivacy(vid.privacyStatus || 'public');
                           }}
-                          className="flex-1 py-1.5 px-2 rounded-lg bg-white/5 hover:bg-white/10 text-slate-200 text-[11px] font-semibold flex items-center justify-center gap-1"
+                          className="flex-1 py-1.5 px-2 rounded-lg ml-glass-icon-dark text-slate-200 text-[11px] font-semibold flex items-center justify-center gap-1"
                         >
                           <Pencil className="w-3 h-3 text-emerald-400" />
                           <span>Edit</span>
@@ -2319,7 +2332,7 @@ export const YouTubeFullExperience: React.FC<YouTubeFullExperienceProps> = ({
                         <button
                           type="button"
                           onClick={() => setDeletingVideo(vid)}
-                          className="flex-1 py-1.5 px-2 rounded-lg bg-red-600/15 hover:bg-red-600/25 text-red-400 text-[11px] font-semibold flex items-center justify-center gap-1"
+                          className="flex-1 py-1.5 px-2 rounded-lg ml-glass-icon-dark text-red-400 text-[11px] font-semibold flex items-center justify-center gap-1"
                         >
                           <Trash2 className="w-3 h-3" />
                           <span>Delete</span>
@@ -2329,7 +2342,7 @@ export const YouTubeFullExperience: React.FC<YouTubeFullExperienceProps> = ({
                           href={`https://www.youtube.com/watch?v=${vid.youtubeId}`}
                           target="_blank"
                           rel="noopener noreferrer"
-                          className="py-1.5 px-2.5 rounded-lg bg-white/5 hover:bg-white/10 text-slate-300 text-[11px] font-semibold flex items-center gap-1"
+                          className="py-1.5 px-2.5 rounded-lg ml-glass-icon-dark text-slate-200 text-[11px] font-semibold flex items-center gap-1"
                           title="Open on YouTube"
                         >
                           <ExternalLink className="w-3 h-3" />
@@ -2517,33 +2530,37 @@ export const YouTubeFullExperience: React.FC<YouTubeFullExperienceProps> = ({
       </div>
 
       {/* SECTION 4: MOBILE BOTTOM NAVIGATION BAR (Home, Shorts, CREATE (+), Subscriptions, Studio) */}
-      <nav className="fixed bottom-0 left-0 right-0 z-40 bg-[#090d16]/98 backdrop-blur-lg border-t border-white/10 px-3 py-2 flex items-center justify-around sm:hidden">
+      <nav className="fixed bottom-0 left-0 right-0 z-40 bg-[#090d16]/96 backdrop-blur-md border-t border-amber-400/25 px-3 py-1.5 flex items-center justify-around sm:hidden">
         {/* Home */}
         <button
           onClick={() => handleSelectYouTubeNav('home')}
-          className={`flex flex-col items-center gap-1 text-[10px] font-semibold transition-all ${
-            activeNav === 'home' ? 'text-red-400' : 'text-slate-400'
+          className={`flex flex-col items-center gap-0.5 text-[10px] font-semibold transition-all ${
+            activeNav === 'home' ? 'text-red-400' : 'text-slate-300'
           }`}
         >
-          <Youtube className="w-5 h-5" />
+          <span className="w-8 h-8 rounded-xl ml-glass-icon-dark flex items-center justify-center">
+            <Youtube className="w-4 h-4" />
+          </span>
           <span>Home</span>
         </button>
 
         {/* Shorts */}
         <button
           onClick={() => handleSelectYouTubeNav('shorts')}
-          className={`flex flex-col items-center gap-1 text-[10px] font-semibold transition-all ${
-            activeNav === 'shorts' ? 'text-red-400' : 'text-slate-400'
+          className={`flex flex-col items-center gap-0.5 text-[10px] font-semibold transition-all ${
+            activeNav === 'shorts' ? 'text-red-400' : 'text-slate-300'
           }`}
         >
-          <Flame className="w-5 h-5" />
+          <span className="w-8 h-8 rounded-xl ml-glass-icon-dark flex items-center justify-center">
+            <Flame className="w-4 h-4" />
+          </span>
           <span>Shorts</span>
         </button>
 
         {/* SECTION 4 REQUIREMENT: PROMINENT CENTER CREATE (+) BUTTON */}
         <button
           onClick={() => setCreateModalOpen(true)}
-          className="relative -top-2 w-12 h-12 rounded-full bg-gradient-to-tr from-red-600 to-rose-500 text-white flex items-center justify-center shadow-lg shadow-red-950/70 border-2 border-[#090d16] active:scale-95 transition-transform"
+          className="relative -top-2 w-12 h-12 rounded-full bg-gradient-to-tr from-red-600 to-rose-500 text-white flex items-center justify-center shadow-lg shadow-red-950/70 border-2 border-amber-300/60 active:scale-95 transition-transform"
           title="Create Video or Short"
           aria-label="Create Video or Short"
         >
@@ -2553,22 +2570,26 @@ export const YouTubeFullExperience: React.FC<YouTubeFullExperienceProps> = ({
         {/* Subscriptions */}
         <button
           onClick={() => handleSelectYouTubeNav('subscriptions')}
-          className={`flex flex-col items-center gap-1 text-[10px] font-semibold transition-all ${
-            activeNav === 'subscriptions' ? 'text-red-400' : 'text-slate-400'
+          className={`flex flex-col items-center gap-0.5 text-[10px] font-semibold transition-all ${
+            activeNav === 'subscriptions' ? 'text-red-400' : 'text-slate-300'
           }`}
         >
-          <Bell className="w-5 h-5" />
+          <span className="w-8 h-8 rounded-xl ml-glass-icon-dark flex items-center justify-center">
+            <Bell className="w-4 h-4" />
+          </span>
           <span>Subs</span>
         </button>
 
         {/* Studio / You */}
         <button
           onClick={() => handleSelectYouTubeNav('studio')}
-          className={`flex flex-col items-center gap-1 text-[10px] font-semibold transition-all ${
-            activeNav === 'studio' ? 'text-red-400' : 'text-slate-400'
+          className={`flex flex-col items-center gap-0.5 text-[10px] font-semibold transition-all ${
+            activeNav === 'studio' ? 'text-red-400' : 'text-slate-300'
           }`}
         >
-          <Upload className="w-5 h-5" />
+          <span className="w-8 h-8 rounded-xl ml-glass-icon-dark flex items-center justify-center">
+            <Upload className="w-4 h-4" />
+          </span>
           <span>Studio</span>
         </button>
       </nav>
@@ -2576,7 +2597,7 @@ export const YouTubeFullExperience: React.FC<YouTubeFullExperienceProps> = ({
       {/* NAVIGATION DRAWER (All 12+ Sections) */}
       {drawerOpen && (
         <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex animate-in fade-in duration-150">
-          <div className="w-72 max-w-[80vw] h-full bg-[#0c1220] border-r border-white/10 p-4 overflow-y-auto space-y-4 shadow-2xl flex flex-col justify-between">
+          <div className="w-72 max-w-[80vw] h-full ml-glass-elevated border-r border-amber-400/25 p-4 overflow-y-auto space-y-4 shadow-2xl flex flex-col justify-between bg-[#0c1220]/95">
             <div className="space-y-4">
               <div className="flex items-center justify-between pb-3 border-b border-white/10">
                 <div className="flex items-center gap-2">
@@ -2587,7 +2608,7 @@ export const YouTubeFullExperience: React.FC<YouTubeFullExperienceProps> = ({
                 </div>
                 <button
                   onClick={() => setDrawerOpen(false)}
-                  className="p-1 rounded-lg hover:bg-white/10 text-slate-400 hover:text-white"
+                  className="w-8 h-8 rounded-lg ml-glass-icon-dark text-slate-300 hover:text-white flex items-center justify-center"
                 >
                   <X className="w-4 h-4" />
                 </button>
@@ -2666,14 +2687,14 @@ export const YouTubeFullExperience: React.FC<YouTubeFullExperienceProps> = ({
         <div className="fixed inset-0 z-[75] bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
           <form
             onSubmit={handleSaveEditVideo}
-            className="w-full max-w-md bg-[#0c1220] border border-white/15 rounded-3xl p-5 space-y-4 shadow-2xl"
+            className="w-full max-w-md ml-glass-elevated border border-amber-400/25 rounded-3xl p-5 space-y-4 shadow-2xl bg-[#0c1220]/95"
           >
             <div className="flex items-center justify-between">
               <h4 className="font-bold text-sm text-white">Edit YouTube Video</h4>
               <button
                 type="button"
                 onClick={() => setEditingVideo(null)}
-                className="p-1.5 rounded-lg bg-white/5 text-slate-400 hover:text-white"
+                className="w-8 h-8 rounded-lg ml-glass-icon-dark text-slate-300 hover:text-white flex items-center justify-center"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -2741,9 +2762,9 @@ export const YouTubeFullExperience: React.FC<YouTubeFullExperienceProps> = ({
       {/* IN-APP DELETE CONFIRMATION MODAL */}
       {deletingVideo && (
         <div className="fixed inset-0 z-[75] bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="w-full max-w-sm bg-[#0c1220] border border-red-500/30 rounded-3xl p-5 space-y-4 shadow-2xl">
+          <div className="w-full max-w-sm ml-glass-elevated border border-amber-400/25 rounded-3xl p-5 space-y-4 shadow-2xl bg-[#0c1220]/95">
             <div className="flex items-start gap-3">
-              <div className="w-10 h-10 rounded-xl bg-red-600/20 text-red-400 flex items-center justify-center flex-shrink-0">
+              <div className="w-10 h-10 rounded-xl ml-glass-icon-dark text-red-400 flex items-center justify-center flex-shrink-0">
                 <Trash2 className="w-5 h-5" />
               </div>
               <div>

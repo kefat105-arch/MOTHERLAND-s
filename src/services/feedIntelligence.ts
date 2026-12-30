@@ -11,8 +11,6 @@ import {
   GLOBAL_VIDEO_CATEGORIES,
   CATEGORY_BY_ID,
   classifyVideoContent,
-  distributeMixedCategoryFeed,
-  type MixedFeedCandidate,
 } from '../shared/videoCategories';
 import type {
   RecommendationLearningStage,
@@ -20,12 +18,22 @@ import type {
   UserRecommendationProfile,
 } from '../types';
 import { getSessionSeed, normalizeSuppressId } from './watchSuppression';
-import { getStoredUserCountry, normalizeCountryCode } from './countryCatalog';
+import {
+  computeCountryAndHubScore,
+  distributeFeedByCountryRule,
+  getCountryDiasporaQueries,
+  getCountryFeedProfile,
+  getCountryFeedQuotaProfile,
+  getCountryPriorityOrder,
+  getStoredUserCountry,
+  normalizeCountryCode,
+  type CountryQuotaCandidate,
+} from './countryCatalog';
 
 const FEED_INTEL_STORAGE_PREFIX = 'motherland_feed_intel_v1';
 
-// Primary South Asia + Global Top Video Creator & Viewer Countries (Bangladesh, India, Pakistan prominent)
-export const PRIORITY_SOUTH_ASIA_REGIONS = ['BD', 'IN', 'PK', 'NP'] as const;
+// Exact Country Hub Priority: Selected Country first -> India -> Bangladesh -> Pakistan -> Nepal
+export const PRIORITY_SOUTH_ASIA_REGIONS = ['IN', 'BD', 'PK', 'NP'] as const;
 export const TOP_GLOBAL_CREATOR_REGIONS = [
   'US',
   'GB',
@@ -469,74 +477,82 @@ export function getPreferredRegionOrder(
   const hiScore = profile.languageScores?.hi || 0;
   const enScore = profile.languageScores?.en || 0;
   const activeCountry = normalizeCountryCode(preferredCountry || getStoredUserCountry());
+  const quota = getCountryFeedQuotaProfile(activeCountry);
 
   if (category === 'bangla') {
     return Array.from(new Set([activeCountry, 'BD', 'IN', 'NP', 'PK', 'GB', 'US', 'AE', 'SG', 'MY']));
   }
 
-  const coreAndSelected = Array.from(new Set([activeCountry, ...PRIORITY_SOUTH_ASIA_REGIONS]));
-  const remainingHub = coreAndSelected.slice(1);
-  const southAsia = [coreAndSelected[0], ...seededShuffleList(remainingHub, `${seedStr}_sa`)];
+  const coreWaterfall = Array.from(new Set([...getCountryPriorityOrder(activeCountry), 'NP']));
   const topGlobal = seededShuffleList([...TOP_GLOBAL_CREATOR_REGIONS], `${seedStr}_gl`);
 
-  // If viewer strongly leans English (> 2x Bangla+Hindi), mix US/GB ahead slightly more often while keeping activeCountry first
+  // For English nations or strongly English-skewed viewers, keep activeCountry first and weave topGlobal ahead of secondary hubs
   const southAsiaAffinity = bnScore + hiScore + 14;
-  if (enScore > southAsiaAffinity * 1.35) {
+  if (quota.isEnglishNation || enScore > southAsiaAffinity * 2.5) {
     const mixed: string[] = [activeCountry];
-    const maxLen = Math.max(southAsia.length, topGlobal.length);
+    const maxLen = Math.max(coreWaterfall.length, topGlobal.length);
     for (let i = 0; i < maxLen; i++) {
       if (i < topGlobal.length && !mixed.includes(topGlobal[i])) mixed.push(topGlobal[i]);
-      if (i < southAsia.length && !mixed.includes(southAsia[i])) mixed.push(southAsia[i]);
+      if (i < coreWaterfall.length && !mixed.includes(coreWaterfall[i])) mixed.push(coreWaterfall[i]);
     }
     return mixed;
   }
 
-  // Default: Selected Country + Bangladesh + India + Pakistan + Nepal prioritized with Top Global nations
-  const result: string[] = [];
-  let si = 0;
-  let gi = 0;
-  while (si < southAsia.length || gi < topGlobal.length) {
-    if (si < southAsia.length) result.push(southAsia[si++]);
-    if (si < southAsia.length) result.push(southAsia[si++]);
-    if (gi < topGlobal.length && !result.includes(topGlobal[gi])) result.push(topGlobal[gi]);
-    gi++;
+  // Exact deterministic hub order: Selected Country -> India -> Bangladesh -> Pakistan -> Nepal -> Top Global
+  const result: string[] = [...coreWaterfall];
+  for (const gl of topGlobal) {
+    if (!result.includes(gl)) result.push(gl);
   }
-  return Array.from(new Set(result));
+  return result;
+}
+
+let directDiscoveryRotation = 0;
+
+export function bumpDirectDiscoveryRotation(): number {
+  directDiscoveryRotation += 1;
+  return directDiscoveryRotation;
 }
 
 /**
  * Generates personalized + globally complete discovery queries across all 45+ world categories,
- * prioritized toward Bangla/Bangladesh/Kolkata/India/Nepal & user interests.
+ * prioritized toward viewer interests & country quotas with continuous new-category rotation.
  */
 export function getPersonalizedDirectQueries(options: {
   category?: string;
   isShorts?: boolean;
   seed?: string;
+  country?: string;
+  refreshGen?: number;
 }): string[] {
   const category = String(options.category || 'all').toLowerCase();
   const isShorts = Boolean(options.isShorts);
-  const seed = options.seed || getSessionSeed();
+  const rotation = typeof options.refreshGen === 'number' ? options.refreshGen : directDiscoveryRotation;
+  const seed = `${options.seed || getSessionSeed()}_r${rotation}`;
+  const activeCountry = normalizeCountryCode(options.country || getStoredUserCountry());
+  const countryProfile = getCountryFeedProfile(activeCountry);
+  const quota = getCountryFeedQuotaProfile(activeCountry);
   const profile = getLocalFeedIntelProfile();
   const stage = profile.learningStage;
   const reducedSet = new Set(profile.reducedCategories || []);
 
-  // Score all 45+ world categories for this user + session rotation
+  // Score all 44+ world categories for this user + refresh rotation
   const rankedCats = GLOBAL_VIDEO_CATEGORIES.map((cat) => {
     const rawPref = profile.categoryScores?.[cat.id] || 0;
-    const jitter = ((hashSeed(`${seed}_${cat.id}`) % 1000) / 1000) * 16;
+    const jitter = ((hashSeed(`${seed}_${cat.id}`) % 1000) / 1000) * 18;
+    const unseenSpark = rawPref === 0 && !reducedSet.has(cat.id) ? 5 : 0;
     const mult =
       stage === 'initial_discovery'
         ? 0.45
         : stage === 'early_learning'
-        ? 0.85
-        : 1.15;
-    let p = jitter + rawPref * mult;
+        ? 0.9
+        : 1.2;
+    let p = jitter + unseenSpark + rawPref * mult;
     if (reducedSet.has(cat.id)) p -= 35;
     return { cat, p };
   }).sort((a, b) => b.p - a.p);
 
-  const topPersonal = rankedCats.slice(0, 5);
-  const worldExplore = seededShuffleList(rankedCats.slice(5), `${seed}_world_exp`);
+  const topPersonal = rankedCats.slice(0, 6);
+  const worldExplore = seededShuffleList(rankedCats.slice(6), `${seed}_world_exp`);
 
   // Interleave top personalized categories + fresh global categories (TikTok + YouTube style)
   const mixedCats: typeof rankedCats = [];
@@ -561,12 +577,47 @@ export function getPersonalizedDirectQueries(options: {
     }
   };
 
-  // 1. User's explicit recent searches first (1-2 slots)
+  // 1. User's explicit recent searches + learned top keywords
   for (const sq of (profile.searchInterests || []).slice(0, 2)) {
     pushQ(sq);
   }
+  const topLikedTopics = Object.entries(profile.keywordScores || {})
+    .filter(([, s]) => s >= 4)
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 2)
+    .map(([kw]) => kw);
+  for (const kw of topLikedTopics) {
+    pushQ(kw);
+  }
 
-  // 2. Specific category mode vs Mixed global+regional mode
+  // 2. Selected country discovery queries scaled by tier quota, followed by India -> Bangladesh -> Pakistan -> Nepal
+  const waterfallCountries = getCountryPriorityOrder(activeCountry);
+  const countryQueries = seededShuffleList(
+    isShorts ? countryProfile.shortsQueries : countryProfile.queries,
+    `${seed}_cty_${activeCountry}`
+  );
+  const primaryQueryCount = quota.ownShare >= 0.90 ? Math.max(6, countryQueries.length) : quota.ownShare >= 0.70 ? 4 : 3;
+  for (const cq of countryQueries.slice(0, primaryQueryCount)) {
+    pushQ(cq);
+  }
+  const diasporaQueries = getCountryDiasporaQueries(activeCountry, isShorts);
+  if (diasporaQueries.length > 0) {
+    pushQ(diasporaQueries[rotation % diasporaQueries.length]);
+    if (diasporaQueries.length > 1) {
+      pushQ(diasporaQueries[(rotation + 1) % diasporaQueries.length]);
+    }
+  }
+  for (const hubCode of waterfallCountries.slice(1)) {
+    const hubProf = getCountryFeedProfile(hubCode);
+    const hubList = isShorts ? hubProf.shortsQueries : hubProf.queries;
+    if (hubList[rotation % Math.max(1, hubList.length)]) {
+      pushQ(hubList[rotation % hubList.length]);
+    } else if (hubList[0]) {
+      pushQ(hubList[0]);
+    }
+  }
+
+  // 3. Specific category mode vs Mixed global+regional mode
   if (category !== 'all' && category !== 'trending' && category !== 'shorts') {
     const matchedCat = GLOBAL_VIDEO_CATEGORIES.find(
       (c) =>
@@ -576,24 +627,24 @@ export function getPersonalizedDirectQueries(options: {
     );
     if (matchedCat) {
       for (const dq of seededShuffleList(matchedCat.discoveryQueries, `${seed}_cat_${category}`)) {
-        pushQ(dq);
+        pushQ(quota.englishDeprioritized ? `${countryProfile.name} ${dq}` : dq);
       }
     }
   }
 
-  // 3. Interleave Regional Bangla/Kolkata/India/Nepal queries with all 45 global categories
+  // 4. Interleave country & regional waterfall queries with rotating fresh categories
   const regQueries = seededShuffleList(
-    isShorts ? REGIONAL_SHORTS_QUERIES : REGIONAL_BANGLA_HINDI_QUERIES,
-    `${seed}_regq`
+    [...countryQueries, ...(isShorts ? REGIONAL_SHORTS_QUERIES : REGIONAL_BANGLA_HINDI_QUERIES)],
+    `${seed}_regq_${activeCountry}`
   );
   let ri = 0;
   for (let i = 0; i < mixedCats.length; i++) {
     const cat = mixedCats[i].cat;
     if (cat.discoveryQueries.length > 0) {
-      const idx = hashSeed(`${seed}_${cat.id}_dq`) % cat.discoveryQueries.length;
-      pushQ(cat.discoveryQueries[idx]);
+      const idx = (hashSeed(`${seed}_${cat.id}_dq`) + rotation) % cat.discoveryQueries.length;
+      const baseCatQ = cat.discoveryQueries[idx];
+      pushQ(quota.englishDeprioritized && i < 12 ? `${countryProfile.name} ${baseCatQ}` : baseCatQ);
     }
-    // Every 2nd slot inject a Bangla/Kolkata/India/Nepal regional query if user doesn't reject them
     if (i % 2 === 0 && ri < regQueries.length) {
       pushQ(regQueries[ri++]);
     }
@@ -626,16 +677,20 @@ export function scoreAndRankDirectFeed<
   candidates: T[],
   options: {
     limit?: number;
+    page?: number;
     excludeIds?: Set<string>;
     seed?: string;
     exploreRatio?: number;
+    country?: string;
   } = {}
 ): T[] {
   if (!Array.isArray(candidates) || candidates.length === 0) return [];
   const profile = getLocalFeedIntelProfile();
   const limit = options.limit ?? candidates.length;
+  const page = Math.max(1, options.page ?? 1);
   const excludeIds = options.excludeIds || new Set<string>();
   const seed = options.seed || getSessionSeed();
+  const activeCountry = normalizeCountryCode(options.country || getStoredUserCountry());
 
   const hiddenCreators = new Set(profile.hiddenCreators || []);
   const notInterested = new Set(profile.notInterestedIds || []);
@@ -645,12 +700,8 @@ export function scoreAndRankDirectFeed<
   const stage = profile.learningStage;
   const now = Date.now();
 
-  const bnScore = profile.languageScores?.bn || 0;
-  const hiScore = profile.languageScores?.hi || 0;
-  const enScore = profile.languageScores?.en || 0;
-  const totalLangSignals = Math.abs(bnScore) + Math.abs(hiScore) + Math.abs(enScore);
-
-  const mixedInputs: MixedFeedCandidate<T>[] = [];
+  const quotaCandidates: CountryQuotaCandidate<T>[] = [];
+  const seenBatchCats = new Set<string>();
 
   for (const item of candidates) {
     const rawId = normalizeSuppressId(item.youtubeId || item.id || '');
@@ -672,32 +723,41 @@ export function scoreAndRankDirectFeed<
     const creatorAffinity = profile.creatorScores?.[creatorId] || 0;
     const stageMult =
       stage === 'initial_discovery'
-        ? 0.5
+        ? 0.55
         : stage === 'early_learning'
-        ? 0.9
-        : 1.25;
+        ? 0.95
+        : 1.3;
 
     let score = 0;
 
     // 1. User Interest Affinity (TikTok/YouTube)
-    score += Math.max(-25, Math.min(38, catAffinity * 0.7 * stageMult));
-    score += Math.max(-12, Math.min(18, subAffinity * 0.55 * stageMult));
-    score += Math.max(-20, Math.min(28, creatorAffinity * 0.75 * stageMult));
+    score += Math.max(-25, Math.min(42, catAffinity * 0.75 * stageMult));
+    score += Math.max(-14, Math.min(20, subAffinity * 0.6 * stageMult));
+    score += Math.max(-20, Math.min(30, creatorAffinity * 0.78 * stageMult));
     if (isFollowedCreatorForFeed(creatorId, item.channel?.title)) {
       score += 48;
     }
 
-    // 2. Language & Regional Priority (Bangla + India/Kolkata/Hindi + Nepal baseline, shifting dynamically if user prefers English)
-    const learnedLang = profile.languageScores?.[cls.language] || 0;
-    if (totalLangSignals < 8) {
-      if (cls.language === 'bn') score += 16;
-      else if (cls.language === 'hi') score += 10;
-      else if (cls.language === 'en') score += 2;
-      else score += 4;
-    } else {
-      const baseRegional = cls.language === 'bn' ? 10 : cls.language === 'hi' ? 6 : 0;
-      score += baseRegional + Math.max(-8, Math.min(18, learnedLang * 0.85));
+    // Novel category discovery boost: give 1st unseen non-reduced category a fresh spot
+    if (catAffinity === 0 && !reducedCategories.has(cls.categoryId) && !seenBatchCats.has(cls.categoryId)) {
+      seenBatchCats.add(cls.categoryId);
+      score += 9;
     }
+
+    // 2. Selected Country (95%/90%/75%/50%) -> India -> Bangladesh -> Pakistan -> Nepal -> Non-English -> English
+    const lowerAll = `${item.title || ''} ${item.description || ''} ${item.channel?.title || ''} ${(item.tags || []).join(' ')}`.toLowerCase();
+    const itemCountryCode = (item as any).countryCode as string | undefined;
+    score += computeCountryAndHubScore({
+      selectedCountry: activeCountry,
+      itemCountryCode,
+      language: cls.language,
+      text: lowerAll,
+      source: 'youtube',
+      scale: 'standard',
+    });
+
+    const learnedLang = profile.languageScores?.[cls.language] || 0;
+    score += Math.max(-6, Math.min(14, learnedLang * 0.6));
 
     // 3. Keyword & Search Interest Affinity
     const lowerText = `${item.title || ''} ${item.description || ''} ${(item.tags || []).join(' ')}`.toLowerCase();
@@ -750,24 +810,23 @@ export function scoreAndRankDirectFeed<
       categoryLabel: cls.categoryLabel,
     };
 
-    mixedInputs.push({
+    quotaCandidates.push({
       item: enrichedItem,
       id: rawId,
       creatorId,
       categoryId: cls.categoryId,
       score,
-      isExplore: catAffinity <= 0 && !excludeIds.has(rawId),
+      countryCode: itemCountryCode,
+      language: cls.language,
+      text: lowerAll,
+      source: 'youtube',
     });
   }
 
-  const exploreRatio =
-    options.exploreRatio ??
-    (stage === 'initial_discovery' ? 0.42 : stage === 'early_learning' ? 0.34 : 0.26);
-
-  return distributeMixedCategoryFeed(mixedInputs, {
+  return distributeFeedByCountryRule(quotaCandidates, {
+    selectedCountry: activeCountry,
     limit,
+    page,
     minCreatorGap: 2,
-    exploreRatio,
-    seed,
   });
 }

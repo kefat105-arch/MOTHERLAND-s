@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Mic, Square, Trash2, Send, Play, Pause, RotateCcw } from 'lucide-react';
 import { api } from '../../api';
+import { ensureOneTimeMicrophone, releaseMicrophoneStream } from '../../utils/permissionManager';
 
 interface VoiceRecorderBarProps {
   conversationId?: string;
@@ -75,11 +76,15 @@ export const VoiceRecorderBar: React.FC<VoiceRecorderBarProps> = ({ conversation
         if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
           throw new Error('Microphone recording is not supported in this browser.');
         }
-        const stream = await navigator.mediaDevices.getUserMedia({
-          audio: { echoCancellation: true, noiseSuppression: true },
+        const stream = await ensureOneTimeMicrophone({
+          explicit: true,
+          constraints: { echoCancellation: true, noiseSuppression: true },
         });
+        if (!stream) {
+          throw new Error('Microphone permission unavailable.');
+        }
         if (!mounted) {
-          stream.getTracks().forEach((t) => t.stop());
+          releaseMicrophoneStream(stream);
           return;
         }
         streamRef.current = stream;

@@ -1465,7 +1465,7 @@ export const WaveWorkspace: React.FC<WaveWorkspaceProps> = ({
         } w-full md:w-[360px] lg:w-[390px] border-r border-[var(--ml-border)] flex-col h-full shrink-0 bg-[var(--ml-surface)] overflow-x-hidden`}
       >
         {/* Top Messenger Brand Bar */}
-        <div className="px-4 py-3 border-b border-[var(--ml-border)] flex items-center justify-between gap-2">
+        <div className="px-4 py-3 border-b border-amber-400/25 flex items-center justify-between gap-2">
           <WaveLogo size={32} showWordmark />
           <div className="flex items-center gap-1.5">
             <button
@@ -1476,7 +1476,7 @@ export const WaveWorkspace: React.FC<WaveWorkspaceProps> = ({
               }}
               title="Find Friends & Requests"
               aria-label="Find Friends"
-              className="w-10 h-10 rounded-xl bg-[var(--ml-surface-soft)] hover:border-[var(--ml-accent-teal)] border border-[var(--ml-border)] flex items-center justify-center text-[var(--ml-text-primary)] transition cursor-pointer relative"
+              className="w-10 h-10 rounded-xl ml-glass-icon flex items-center justify-center text-[var(--ml-text-primary)] transition cursor-pointer relative"
             >
               <UserPlus className="w-4 h-4" />
               {pendingFriendRequests.length > 0 && (
@@ -1490,7 +1490,7 @@ export const WaveWorkspace: React.FC<WaveWorkspaceProps> = ({
               onClick={() => setShowCreateGroup(true)}
               title="New Group Chat"
               aria-label="Create new group"
-              className="w-10 h-10 rounded-xl bg-[var(--ml-surface-soft)] hover:border-[var(--ml-accent-teal)] border border-[var(--ml-border)] flex items-center justify-center text-[var(--ml-text-primary)] transition cursor-pointer"
+              className="w-10 h-10 rounded-xl ml-glass-icon flex items-center justify-center text-[var(--ml-text-primary)] transition cursor-pointer"
             >
               <Users className="w-4 h-4" />
             </button>
@@ -1499,7 +1499,7 @@ export const WaveWorkspace: React.FC<WaveWorkspaceProps> = ({
               onClick={onClose}
               title="Close MOTHERLAND Messenger"
               aria-label="Close MOTHERLAND Messenger"
-              className="w-10 h-10 rounded-xl bg-[var(--ml-surface-soft)] hover:bg-red-500/15 hover:text-red-400 border border-[var(--ml-border)] flex items-center justify-center text-[var(--ml-text-secondary)] transition cursor-pointer"
+              className="w-10 h-10 rounded-xl ml-glass-icon hover:bg-red-500/15 hover:text-red-400 flex items-center justify-center text-[var(--ml-text-secondary)] transition cursor-pointer"
             >
               <X className="w-4 h-4" />
             </button>
@@ -1526,9 +1526,9 @@ export const WaveWorkspace: React.FC<WaveWorkspaceProps> = ({
                 type="button"
                 onClick={() => setSearchQuery('')}
                 aria-label="Clear search"
-                className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[var(--ml-text-muted)] hover:text-[var(--ml-text-primary)] cursor-pointer"
+                className="w-7 h-7 rounded-lg ml-glass-icon absolute right-2 top-1/2 -translate-y-1/2 text-[var(--ml-text-muted)] hover:text-[var(--ml-text-primary)] flex items-center justify-center cursor-pointer"
               >
-                <X className="w-4 h-4" />
+                <X className="w-3.5 h-3.5" />
               </button>
             )}
           </div>
@@ -1569,7 +1569,7 @@ export const WaveWorkspace: React.FC<WaveWorkspaceProps> = ({
                 className={`py-2 rounded-lg text-[11px] sm:text-xs font-semibold transition whitespace-nowrap cursor-pointer flex items-center justify-center gap-1 ${
                   mainTab === t.id
                     ? 'bg-[var(--ml-accent-teal)] text-white shadow-sm'
-                    : 'text-[var(--ml-text-secondary)] hover:text-[var(--ml-text-primary)]'
+                    : 'ml-glass-chip border-transparent text-[var(--ml-text-secondary)] hover:text-[var(--ml-text-primary)]'
                 }`}
               >
                 <span>{t.label}</span>
@@ -1610,7 +1610,7 @@ export const WaveWorkspace: React.FC<WaveWorkspaceProps> = ({
                   className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold transition whitespace-nowrap cursor-pointer ${
                     subFilter === f.id
                       ? 'bg-[var(--ml-accent-gold)]/20 text-[var(--ml-accent-gold)] border border-[var(--ml-accent-gold)]/40'
-                      : 'text-[var(--ml-text-muted)] hover:bg-[var(--ml-surface-soft)]'
+                      : 'ml-glass-chip text-[var(--ml-text-muted)]'
                   }`}
                 >
                   {f.label}
@@ -1636,7 +1636,7 @@ export const WaveWorkspace: React.FC<WaveWorkspaceProps> = ({
                   className={`px-2.5 py-1.5 rounded-lg text-[11px] font-semibold transition whitespace-nowrap cursor-pointer ${
                     friendsSubTab === st.id
                       ? 'bg-[var(--ml-accent-gold)]/20 text-[var(--ml-accent-gold)] border border-[var(--ml-accent-gold)]/40'
-                      : 'text-[var(--ml-text-muted)] hover:bg-[var(--ml-surface-soft)]'
+                      : 'ml-glass-chip text-[var(--ml-text-muted)]'
                   }`}
                 >
                   {st.label}
@@ -1825,7 +1825,7 @@ export const WaveWorkspace: React.FC<WaveWorkspaceProps> = ({
                             onClick={() => void handleDirectCallUser(friend.id, 'audio')}
                             title="Audio Call"
                             aria-label={`Audio call ${friend.displayName}`}
-                            className="w-8 h-8 rounded-xl bg-[var(--ml-surface-soft)] hover:bg-[var(--ml-accent-teal)] text-[var(--ml-accent-teal)] hover:text-white border border-[var(--ml-border)] flex items-center justify-center transition cursor-pointer"
+                            className="w-8 h-8 rounded-xl ml-glass-icon hover:bg-[var(--ml-accent-teal)] text-[var(--ml-accent-teal)] hover:text-white flex items-center justify-center transition cursor-pointer"
                           >
                             <Phone className="w-3.5 h-3.5" />
                           </button>
@@ -1834,7 +1834,7 @@ export const WaveWorkspace: React.FC<WaveWorkspaceProps> = ({
                             onClick={() => void handleDirectCallUser(friend.id, 'video')}
                             title="Video Call"
                             aria-label={`Video call ${friend.displayName}`}
-                            className="w-8 h-8 rounded-xl bg-[var(--ml-surface-soft)] hover:bg-[var(--ml-accent-teal)] text-[var(--ml-accent-teal)] hover:text-white border border-[var(--ml-border)] flex items-center justify-center transition cursor-pointer"
+                            className="w-8 h-8 rounded-xl ml-glass-icon hover:bg-[var(--ml-accent-teal)] text-[var(--ml-accent-teal)] hover:text-white flex items-center justify-center transition cursor-pointer"
                           >
                             <Video className="w-3.5 h-3.5" />
                           </button>
@@ -1856,7 +1856,7 @@ export const WaveWorkspace: React.FC<WaveWorkspaceProps> = ({
                         }
                         title="Remove Friend"
                         aria-label={`Remove ${friend.displayName}`}
-                        className="w-8 h-8 rounded-xl bg-[var(--ml-surface-soft)] hover:bg-red-500/15 text-[var(--ml-text-muted)] hover:text-red-400 border border-[var(--ml-border)] flex items-center justify-center transition cursor-pointer"
+                        className="w-8 h-8 rounded-xl ml-glass-icon hover:bg-red-500/15 text-[var(--ml-text-muted)] hover:text-red-400 flex items-center justify-center transition cursor-pointer"
                       >
                         <UserX className="w-3.5 h-3.5" />
                       </button>
@@ -1873,7 +1873,7 @@ export const WaveWorkspace: React.FC<WaveWorkspaceProps> = ({
                 pendingFriendRequests.map((req) => (
                   <div
                     key={req.id}
-                    className="flex items-center justify-between gap-2.5 px-2.5 py-2.5 rounded-2xl bg-[var(--ml-surface-soft)]/55 border border-[var(--ml-border)]"
+                    className="flex items-center justify-between gap-2.5 px-2.5 py-2.5 rounded-2xl ml-floating-tile"
                   >
                     <button
                       type="button"
@@ -1907,7 +1907,7 @@ export const WaveWorkspace: React.FC<WaveWorkspaceProps> = ({
                         onClick={() => void handleRespondFriendRequest(req.id, 'reject')}
                         title="Decline"
                         aria-label="Decline friend request"
-                        className="w-8 h-8 rounded-xl bg-[var(--ml-surface)] border border-[var(--ml-border)] text-[var(--ml-text-secondary)] hover:text-red-400 flex items-center justify-center cursor-pointer"
+                        className="w-8 h-8 rounded-xl ml-glass-icon text-[var(--ml-text-secondary)] hover:text-red-400 flex items-center justify-center cursor-pointer"
                       >
                         <X className="w-3.5 h-3.5" />
                       </button>
@@ -1994,7 +1994,7 @@ export const WaveWorkspace: React.FC<WaveWorkspaceProps> = ({
                     <button
                       type="button"
                       onClick={() => void handleRespondFriendRequest(req.id, 'cancel')}
-                      className="min-h-[34px] px-2.5 rounded-xl bg-[var(--ml-surface-soft)] hover:bg-red-500/15 border border-[var(--ml-border)] text-[11px] font-bold text-[var(--ml-text-secondary)] hover:text-red-400 flex items-center gap-1 cursor-pointer shrink-0"
+                      className="min-h-[34px] px-2.5 rounded-xl ml-glass-chip hover:bg-red-500/15 text-[11px] font-bold text-[var(--ml-text-secondary)] hover:text-red-400 flex items-center gap-1 cursor-pointer shrink-0"
                     >
                       <X className="w-3.5 h-3.5" />
                       <span>Cancel</span>
@@ -2050,7 +2050,7 @@ export const WaveWorkspace: React.FC<WaveWorkspaceProps> = ({
                         onClick={() => onStartCall(matchingConv, rec.callType)}
                         title={`Call again (${rec.callType})`}
                         aria-label={`Redial ${peerTitle}`}
-                        className="w-9 h-9 rounded-xl bg-[var(--ml-accent-teal)]/15 text-[var(--ml-accent-teal)] hover:bg-[var(--ml-accent-teal)] hover:text-white flex items-center justify-center transition shrink-0 cursor-pointer"
+                        className="w-9 h-9 rounded-xl ml-glass-icon text-[var(--ml-accent-teal)] hover:bg-[var(--ml-accent-teal)] hover:text-white flex items-center justify-center transition shrink-0 cursor-pointer"
                       >
                         {rec.callType === 'video' ? <Video className="w-4 h-4" /> : <Phone className="w-4 h-4" />}
                       </button>
@@ -2086,7 +2086,7 @@ export const WaveWorkspace: React.FC<WaveWorkspaceProps> = ({
                     onClick={() => void loadMetaMessengerBridge()}
                     disabled={metaLoading}
                     aria-label="Refresh Facebook Messenger"
-                    className="w-8 h-8 rounded-lg bg-[var(--ml-surface)] border border-[var(--ml-border)] flex items-center justify-center text-[var(--ml-text-secondary)] hover:text-[var(--ml-text-primary)] cursor-pointer"
+                    className="w-8 h-8 rounded-lg ml-glass-icon flex items-center justify-center text-[var(--ml-text-secondary)] hover:text-[var(--ml-text-primary)] cursor-pointer"
                   >
                     <RefreshCw className={`w-3.5 h-3.5 ${metaLoading ? 'animate-spin' : ''}`} />
                   </button>
@@ -2209,7 +2209,7 @@ export const WaveWorkspace: React.FC<WaveWorkspaceProps> = ({
                     .map((mu) => (
                       <div
                         key={mu.userId}
-                        className="flex items-center justify-between gap-2 px-2.5 py-2 rounded-2xl bg-[var(--ml-surface)]/60 border border-[var(--ml-border)]"
+                        className="flex items-center justify-between gap-2 px-2.5 py-2 rounded-2xl ml-floating-tile"
                       >
                         <div className="flex items-center gap-2 min-w-0">
                           {mu.avatar ? (
@@ -2307,7 +2307,7 @@ export const WaveWorkspace: React.FC<WaveWorkspaceProps> = ({
                             type="button"
                             onClick={() => void handleRemoveFbFriend(ff.id)}
                             aria-label="Remove Facebook friend"
-                            className="p-1.5 rounded-lg text-[var(--ml-text-muted)] hover:text-red-400 cursor-pointer"
+                            className="w-7 h-7 rounded-lg ml-glass-icon text-[var(--ml-text-muted)] hover:text-red-400 flex items-center justify-center cursor-pointer"
                           >
                             <Trash2 className="w-3.5 h-3.5" />
                           </button>
@@ -2374,7 +2374,7 @@ export const WaveWorkspace: React.FC<WaveWorkspaceProps> = ({
                 </button>
 
                 {(showMetaPagePanel || metaStatus?.connected) && (
-                  <div className="p-2.5 rounded-2xl bg-[var(--ml-surface)] border border-[var(--ml-border)] space-y-2">
+                  <div className="p-2.5 rounded-2xl ml-floating-tile space-y-2">
                     {metaStatus?.connected ? (
                       <>
                         <button
@@ -2553,7 +2553,7 @@ export const WaveWorkspace: React.FC<WaveWorkspaceProps> = ({
       >
         {viewingPerson && !mobileShowThread ? (
           <div className="flex-1 overflow-y-auto p-6 flex items-center justify-center">
-            <div className="w-full max-w-md rounded-3xl bg-[var(--ml-surface)] border border-[var(--ml-border)] overflow-hidden shadow-xl">
+            <div className="w-full max-w-md rounded-3xl ml-glass-elevated border border-amber-400/25 overflow-hidden shadow-xl">
               <div className="h-28 bg-[var(--ml-surface-soft)] relative">
                 {viewingPerson.coverImage ? (
                   <img src={viewingPerson.coverImage} alt={viewingPerson.displayName} className="w-full h-full object-cover" />
@@ -2564,7 +2564,7 @@ export const WaveWorkspace: React.FC<WaveWorkspaceProps> = ({
                   type="button"
                   onClick={() => setViewingPerson(null)}
                   aria-label="Close profile preview"
-                  className="absolute top-3 right-3 w-9 h-9 rounded-full bg-black/50 text-white flex items-center justify-center cursor-pointer"
+                  className="absolute top-3 right-3 w-9 h-9 rounded-full ml-glass-icon-dark text-white flex items-center justify-center cursor-pointer"
                 >
                   <X className="w-4 h-4" />
                 </button>
@@ -2645,7 +2645,7 @@ export const WaveWorkspace: React.FC<WaveWorkspaceProps> = ({
                           })
                         }
                         title="Remove friend"
-                        className="p-2 rounded-xl bg-[var(--ml-surface-soft)] border border-[var(--ml-border)] text-[var(--ml-text-secondary)] hover:text-red-400 cursor-pointer"
+                        className="p-2 rounded-xl ml-glass-icon text-[var(--ml-text-secondary)] hover:text-red-400 cursor-pointer"
                       >
                         <UserX className="w-3.5 h-3.5" />
                       </button>
@@ -2660,7 +2660,7 @@ export const WaveWorkspace: React.FC<WaveWorkspaceProps> = ({
                         })
                       }
                       title="Block user"
-                      className="p-2 rounded-xl bg-[var(--ml-surface-soft)] border border-[var(--ml-border)] text-[var(--ml-text-secondary)] hover:text-red-400 cursor-pointer"
+                      className="p-2 rounded-xl ml-glass-icon text-[var(--ml-text-secondary)] hover:text-red-400 cursor-pointer"
                     >
                       <Ban className="w-3.5 h-3.5" />
                     </button>
@@ -2671,13 +2671,13 @@ export const WaveWorkspace: React.FC<WaveWorkspaceProps> = ({
           </div>
         ) : mainTab === 'fb_messenger' && selectedFbFriend ? (
           <div className="flex-1 flex flex-col h-full">
-            <header className="px-3 sm:px-4 py-2.5 border-b border-[var(--ml-border)] bg-[var(--ml-surface)]/95 backdrop-blur-md flex items-center justify-between gap-2 shrink-0">
+            <header className="px-3 sm:px-4 py-2.5 border-b border-amber-400/25 bg-[var(--ml-surface)]/95 backdrop-blur-md flex items-center justify-between gap-2 shrink-0">
               <div className="flex items-center gap-2.5 min-w-0">
                 <button
                   type="button"
                   onClick={() => setMobileShowThread(false)}
                   aria-label="Back to Facebook friends"
-                  className="md:hidden w-9 h-9 rounded-xl hover:bg-[var(--ml-surface-soft)] flex items-center justify-center cursor-pointer"
+                  className="md:hidden w-9 h-9 rounded-xl ml-glass-icon flex items-center justify-center cursor-pointer"
                 >
                   <ArrowLeft className="w-5 h-5" />
                 </button>
@@ -2748,13 +2748,13 @@ export const WaveWorkspace: React.FC<WaveWorkspaceProps> = ({
             const activeMetaConv = metaConvs.find((c) => c.id === activeMetaConvId);
             return (
               <>
-                <header className="px-3 sm:px-4 py-2.5 border-b border-[var(--ml-border)] bg-[var(--ml-surface)]/95 backdrop-blur-md flex items-center justify-between gap-2 shrink-0">
+                <header className="px-3 sm:px-4 py-2.5 border-b border-amber-400/25 bg-[var(--ml-surface)]/95 backdrop-blur-md flex items-center justify-between gap-2 shrink-0">
                   <div className="flex items-center gap-2.5 min-w-0">
                     <button
                       type="button"
                       onClick={() => setMobileShowThread(false)}
                       aria-label="Back to Facebook conversations"
-                      className="md:hidden w-9 h-9 rounded-xl hover:bg-[var(--ml-surface-soft)] flex items-center justify-center cursor-pointer"
+                      className="md:hidden w-9 h-9 rounded-xl ml-glass-icon flex items-center justify-center cursor-pointer"
                     >
                       <ArrowLeft className="w-5 h-5" />
                     </button>
@@ -2773,7 +2773,7 @@ export const WaveWorkspace: React.FC<WaveWorkspaceProps> = ({
                   <button
                     type="button"
                     onClick={() => void openMetaThread(activeMetaConvId)}
-                    className="w-9 h-9 rounded-xl bg-[var(--ml-surface-soft)] border border-[var(--ml-border)] flex items-center justify-center text-[var(--ml-text-secondary)] hover:text-[var(--ml-text-primary)] cursor-pointer"
+                    className="w-9 h-9 rounded-xl ml-glass-icon flex items-center justify-center text-[var(--ml-text-secondary)] hover:text-[var(--ml-text-primary)] cursor-pointer"
                     title="Sync messages"
                   >
                     <RefreshCw className="w-4 h-4" />
@@ -2866,7 +2866,7 @@ export const WaveWorkspace: React.FC<WaveWorkspaceProps> = ({
         ) : (
           <>
             {/* Thread Header */}
-            <header className="px-3 sm:px-4 py-2.5 border-b border-[var(--ml-border)] bg-[var(--ml-surface)]/95 backdrop-blur-md flex items-center justify-between gap-2 shrink-0">
+            <header className="px-3 sm:px-4 py-2.5 border-b border-amber-400/25 bg-[var(--ml-surface)]/95 backdrop-blur-md flex items-center justify-between gap-2 shrink-0">
               <div className="flex items-center gap-2.5 min-w-0">
                 <button
                   type="button"
@@ -2875,7 +2875,7 @@ export const WaveWorkspace: React.FC<WaveWorkspaceProps> = ({
                     setShowInfoDrawer(false);
                   }}
                   aria-label="Back to Messenger list"
-                  className="md:hidden w-10 h-10 rounded-xl flex items-center justify-center hover:bg-[var(--ml-surface-soft)] cursor-pointer shrink-0"
+                  className="md:hidden w-10 h-10 rounded-xl ml-glass-icon flex items-center justify-center cursor-pointer shrink-0"
                 >
                   <ArrowLeft className="w-5 h-5" />
                 </button>
@@ -2929,7 +2929,7 @@ export const WaveWorkspace: React.FC<WaveWorkspaceProps> = ({
                       onClick={() => onStartCall(activeConversation, 'audio')}
                       title="Start Audio Call"
                       aria-label="Start Audio Call"
-                      className="w-10 h-10 rounded-xl hover:bg-[var(--ml-surface-soft)] text-[var(--ml-accent-teal)] flex items-center justify-center transition cursor-pointer"
+                      className="w-10 h-10 rounded-xl ml-glass-icon text-[var(--ml-accent-teal)] flex items-center justify-center transition cursor-pointer"
                     >
                       <Phone className="w-4 h-4" />
                     </button>
@@ -2938,7 +2938,7 @@ export const WaveWorkspace: React.FC<WaveWorkspaceProps> = ({
                       onClick={() => onStartCall(activeConversation, 'video')}
                       title="Start Video Call"
                       aria-label="Start Video Call"
-                      className="w-10 h-10 rounded-xl hover:bg-[var(--ml-surface-soft)] text-[var(--ml-accent-teal)] flex items-center justify-center transition cursor-pointer"
+                      className="w-10 h-10 rounded-xl ml-glass-icon text-[var(--ml-accent-teal)] flex items-center justify-center transition cursor-pointer"
                     >
                       <Video className="w-4 h-4" />
                     </button>
@@ -2951,8 +2951,8 @@ export const WaveWorkspace: React.FC<WaveWorkspaceProps> = ({
                   aria-label="Search inside chat"
                   className={`w-10 h-10 rounded-xl flex items-center justify-center transition cursor-pointer ${
                     showInChatSearch
-                      ? 'bg-[var(--ml-accent-teal)]/15 text-[var(--ml-accent-teal)]'
-                      : 'hover:bg-[var(--ml-surface-soft)] text-[var(--ml-text-secondary)]'
+                      ? 'ml-glass-icon border-amber-400/50 text-[var(--ml-accent-teal)]'
+                      : 'ml-glass-icon text-[var(--ml-text-secondary)]'
                   }`}
                 >
                   <Search className="w-4 h-4" />
@@ -2964,8 +2964,8 @@ export const WaveWorkspace: React.FC<WaveWorkspaceProps> = ({
                   aria-label="Conversation info"
                   className={`w-10 h-10 rounded-xl flex items-center justify-center transition cursor-pointer ${
                     showInfoDrawer
-                      ? 'bg-[var(--ml-accent-teal)]/15 text-[var(--ml-accent-teal)]'
-                      : 'hover:bg-[var(--ml-surface-soft)] text-[var(--ml-text-secondary)]'
+                      ? 'ml-glass-icon border-amber-400/50 text-[var(--ml-accent-teal)]'
+                      : 'ml-glass-icon text-[var(--ml-text-secondary)]'
                   }`}
                 >
                   <Info className="w-4 h-4" />
@@ -3303,7 +3303,7 @@ export const WaveWorkspace: React.FC<WaveWorkspaceProps> = ({
                             onClick={() => setReplyingTo(msg)}
                             title="Reply"
                             aria-label="Reply to message"
-                            className="w-7 h-7 rounded-lg hover:bg-[var(--ml-surface)] flex items-center justify-center text-[var(--ml-text-muted)] hover:text-[var(--ml-accent-teal)] cursor-pointer"
+                            className="w-7 h-7 rounded-lg ml-glass-icon flex items-center justify-center text-[var(--ml-text-muted)] hover:text-[var(--ml-accent-teal)] cursor-pointer"
                           >
                             <Reply className="w-3.5 h-3.5" />
                           </button>
@@ -3312,14 +3312,14 @@ export const WaveWorkspace: React.FC<WaveWorkspaceProps> = ({
                             onClick={() => setOpenMenuMsgId(openMenuMsgId === msg.id ? null : msg.id)}
                             title="More actions"
                             aria-label="Message actions"
-                            className="w-7 h-7 rounded-lg hover:bg-[var(--ml-surface)] flex items-center justify-center text-[var(--ml-text-muted)] hover:text-[var(--ml-text-primary)] cursor-pointer"
+                            className="w-7 h-7 rounded-lg ml-glass-icon flex items-center justify-center text-[var(--ml-text-muted)] hover:text-[var(--ml-text-primary)] cursor-pointer"
                           >
                             <MoreHorizontal className="w-3.5 h-3.5" />
                           </button>
 
                           {openMenuMsgId === msg.id && (
                             <div
-                              className={`absolute bottom-8 z-40 w-48 rounded-2xl bg-[var(--ml-surface)] border border-[var(--ml-border)] shadow-xl p-1.5 space-y-1 ${
+                              className={`absolute bottom-8 z-40 w-48 rounded-2xl ml-glass-elevated border border-amber-400/25 shadow-xl p-1.5 space-y-1 ${
                                 isOwn ? 'right-0' : 'left-0'
                               }`}
                             >
@@ -3507,7 +3507,7 @@ export const WaveWorkspace: React.FC<WaveWorkspaceProps> = ({
                       }
                     }}
                     aria-label="Cancel reply or edit"
-                    className="w-7 h-7 rounded-lg hover:bg-[var(--ml-surface)] flex items-center justify-center cursor-pointer"
+                    className="w-7 h-7 rounded-lg ml-glass-icon flex items-center justify-center cursor-pointer"
                   >
                     <X className="w-3.5 h-3.5" />
                   </button>
@@ -3590,7 +3590,7 @@ export const WaveWorkspace: React.FC<WaveWorkspaceProps> = ({
                     disabled={showPendingAcceptBanner}
                     title="Attach photos, videos, audio, or documents"
                     aria-label="Attach files"
-                    className="w-10 h-10 rounded-xl bg-[var(--ml-surface-soft)] border border-[var(--ml-border)] hover:border-[var(--ml-accent-teal)] text-[var(--ml-text-primary)] flex items-center justify-center shrink-0 disabled:opacity-50 cursor-pointer"
+                    className="w-10 h-10 rounded-xl ml-glass-icon text-[var(--ml-text-primary)] flex items-center justify-center shrink-0 disabled:opacity-50 cursor-pointer"
                   >
                     <Paperclip className="w-4 h-4" />
                   </button>
@@ -3667,7 +3667,7 @@ export const WaveWorkspace: React.FC<WaveWorkspaceProps> = ({
           onClick={() => setViewingPerson(null)}
         >
           <div
-            className="w-full max-w-md rounded-t-3xl sm:rounded-3xl bg-[var(--ml-surface)] border border-[var(--ml-border)] overflow-hidden shadow-2xl"
+            className="w-full max-w-md rounded-t-3xl sm:rounded-3xl ml-glass-elevated border border-amber-400/25 overflow-hidden shadow-2xl"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="h-24 bg-[var(--ml-surface-soft)] relative">
@@ -3680,7 +3680,7 @@ export const WaveWorkspace: React.FC<WaveWorkspaceProps> = ({
                 type="button"
                 onClick={() => setViewingPerson(null)}
                 aria-label="Close profile preview"
-                className="absolute top-3 right-3 w-9 h-9 rounded-full bg-black/55 text-white flex items-center justify-center"
+                className="absolute top-3 right-3 w-9 h-9 rounded-full ml-glass-icon-dark text-white flex items-center justify-center"
               >
                 <X className="w-4 h-4" />
               </button>

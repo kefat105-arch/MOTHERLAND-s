@@ -2,6 +2,8 @@
  * MOTHERLAND Super App - Core Data Types & Platform Definitions
  */
 
+import type { ContentLanguageCode } from './shared/videoCategories';
+
 export type PlatformSource =
   | 'motherland'
   | 'youtube'
@@ -180,7 +182,8 @@ export interface Post {
   categoryId?: string;
   categoryLabel?: string;
   subcategory?: string;
-  language?: 'bn' | 'hi' | 'en' | 'global';
+  language?: ContentLanguageCode;
+  countryCode?: string;
   audience: 'public' | 'friends' | 'only_me';
   createdAt: string;
   isEdited?: boolean;
@@ -252,6 +255,7 @@ export interface ShortVideo {
     isLiked?: boolean;
     isSaved?: boolean;
   };
+  countryCode?: string;
   createdAt: string;
 }
 
@@ -279,6 +283,7 @@ export interface LongVideo {
     comments: number;
   };
   publishedAt: string;
+  countryCode?: string;
   tags?: string[];
   commentsDisabled?: boolean;
   userInteractions?: {
@@ -527,7 +532,17 @@ export interface NotificationItem {
     | 'message_request'
     | 'group_invite'
     | 'wave_message';
-  category?: 'motherland' | 'youtube' | 'google' | 'facebook' | 'instagram' | 'wave';
+  category?:
+    | 'motherland'
+    | 'youtube'
+    | 'google'
+    | 'facebook'
+    | 'instagram'
+    | 'wave'
+    | 'tiktok'
+    | 'bilibili'
+    | 'rednote'
+    | 'douyin';
   sender: {
     id: string;
     displayName: string;
@@ -537,7 +552,7 @@ export interface NotificationItem {
   title: string;
   body: string;
   targetId?: string; // postId, conversationId, userId, callId
-  targetType?: 'post' | 'profile' | 'chat' | 'call' | 'group';
+  targetType?: 'post' | 'profile' | 'chat' | 'call' | 'group' | 'comment';
   isRead: boolean;
   createdAt: string;
 }
@@ -558,6 +573,7 @@ export interface RegisterPayload {
   avatar?: string;
   coverImage?: string;
   country?: string;
+  phoneOtpVerified?: boolean;
 }
 
 export interface LoginPayload {
@@ -955,7 +971,7 @@ export interface RecommendationSignalPayload {
   subcategory?: string;
   title?: string;
   tags?: string[];
-  language?: 'bn' | 'hi' | 'en' | 'global';
+  language?: ContentLanguageCode;
   watchSeconds?: number;
   durationSeconds?: number;
   searchQuery?: string;
@@ -985,6 +1001,7 @@ export interface FollowedCreatorRecord {
   username: string;
   avatar: string;
   channelId?: string;
+  channelUrl?: string;
   createdAt: string;
 }
 

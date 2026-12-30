@@ -11,6 +11,15 @@ import type {
   RecommendationSignalPayload,
   UserRecommendationProfile,
 } from '../types.ts';
+import {
+  computeCountryAndHubScore,
+  distributeFeedByCountryRule,
+  getCountryDiasporaQueries,
+  getCountryFeedProfile,
+  getCountryFeedQuotaProfile,
+  getCountryPriorityOrder,
+  normalizeCountryCode,
+} from '../services/countryCatalog.ts';
 
 export function computeLearningStage(totalSignals: number): RecommendationLearningStage {
   if (totalSignals < 5) return 'initial_discovery';
@@ -265,35 +274,40 @@ export function buildDiscoveryQueryPlan(options: {
   seed?: string;
   refreshGen?: number;
   isShorts?: boolean;
+  userCountry?: string;
 }): { queries: string[]; categoryOrder: string[] } {
-  const { mode, profile, interestKeywords = [], seed = '', refreshGen = 0, isShorts = false } = options;
+  const { mode, profile, interestKeywords = [], seed = '', refreshGen = 0, isShorts = false, userCountry } = options;
+  const activeCountry = normalizeCountryCode(userCountry || 'BD');
+  const countryProfile = getCountryFeedProfile(activeCountry);
   const reducedSet = new Set(profile?.reducedCategories || []);
   const stage = profile?.learningStage || 'initial_discovery';
 
-  // Weight each of the 30 categories
+  // Weight each global category (40+) by learned viewer preferences + novelty rotation across refreshes
   const weightedCats = GLOBAL_VIDEO_CATEGORIES.map((cat) => {
     const rawPref = profile?.categoryScores?.[cat.id] || 0;
     const isReduced = reducedSet.has(cat.id);
-    const jitter = ((hashString(`${seed}_${refreshGen}_${cat.id}`) % 1000) / 1000) * 14;
-    let priority = jitter;
+    const jitter = ((hashString(`${seed}_${refreshGen}_${cat.id}`) % 1000) / 1000) * 16;
+    // Slight exploration lift for unseen categories so new topics continually appear
+    const unseenBoost = rawPref === 0 && !isReduced ? 5.5 : 0;
+    let priority = jitter + unseenBoost;
     if (mode === 'for_you') {
       const prefWeight =
         stage === 'initial_discovery'
-          ? 0.4
+          ? 0.48
           : stage === 'early_learning'
-          ? 0.75
-          : 1.0;
+          ? 0.85
+          : 1.15;
       priority += rawPref * prefWeight;
     } else {
-      // 'all' feed stays globally mixed while gently noticing clear preferences
-      priority += Math.max(-10, Math.min(18, rawPref * 0.28));
+      // 'all' feed stays globally diverse while clearly surfacing viewer's favorite categories
+      priority += Math.max(-10, Math.min(22, rawPref * 0.36));
     }
     if (isReduced) priority -= 35;
     return { cat, priority };
   }).sort((a, b) => b.priority - a.priority);
 
-  // Interleave top personalized categories with broad global exploration across all 30 categories
-  const topCount = mode === 'for_you' ? 6 : 4;
+  // Interleave top personalized categories with broad rotating exploration across all global categories
+  const topCount = mode === 'for_you' ? 7 : 5;
   const topCats = weightedCats.slice(0, topCount);
   const exploreCats = weightedCats
     .slice(topCount)
@@ -315,26 +329,70 @@ export function buildDiscoveryQueryPlan(options: {
   const queries: string[] = [];
   const seenQ = new Set<string>();
 
-  // Inject search interests & watch-derived keywords cleanly without dominating all slots
+  // Inject learned top viewer keywords, search interests & Country Waterfall
+  const quota = getCountryFeedQuotaProfile(activeCountry);
+  const waterfallRegions = getCountryPriorityOrder(activeCountry);
+  const selectedQueries = isShorts ? countryProfile.shortsQueries : countryProfile.queries;
+  const ownQueryCap = quota.ownShare >= 0.90 ? selectedQueries.length : quota.ownShare >= 0.70 ? 4 : 3;
+  const secondaryCountryQueries = waterfallRegions
+    .slice(1)
+    .flatMap((code) => {
+      const p = getCountryFeedProfile(code);
+      return (isShorts ? p.shortsQueries : p.queries).slice(0, 1);
+    });
+  const topAffinityKeywords = Object.entries(profile?.keywordScores || {})
+    .filter(([, score]) => score >= 4)
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 3)
+    .map(([kw]) => `${kw} video`);
+
+  // Rotate country seeds on refreshGen so each refresh starts from fresh topics rather than repeating index 0
+  const rotatedOwnQueries =
+    selectedQueries.length > 0
+      ? selectedQueries.map((_, idx) => selectedQueries[(idx + refreshGen) % selectedQueries.length])
+      : [];
+
+  const diasporaList = getCountryDiasporaQueries(activeCountry, isShorts);
+  const rotatedDiaspora =
+    diasporaList.length > 0
+      ? [
+          diasporaList[refreshGen % diasporaList.length],
+          ...(diasporaList.length > 1 ? [diasporaList[(refreshGen + 1) % diasporaList.length]] : []),
+        ]
+      : [];
+
   const searchSeeds = [
     ...(profile?.searchInterests || []).slice(0, 2),
+    ...topAffinityKeywords.slice(0, 2),
+    ...rotatedOwnQueries.slice(0, ownQueryCap),
+    ...rotatedDiaspora,
+    ...secondaryCountryQueries,
     ...interestKeywords.slice(0, 2),
   ];
   for (const kw of searchSeeds) {
-    const q = isShorts ? `${kw} #shorts` : `${kw}`;
+    const q = isShorts && !kw.includes('#shorts') ? `${kw} #shorts` : `${kw}`;
     if (q && !seenQ.has(q.toLowerCase())) {
       seenQ.add(q.toLowerCase());
       queries.push(q);
     }
   }
 
-  // Rotate query index within each category based on refreshGen + seed so refreshes get fresh queries
+  const discoveryModifiers = ['', 'new trending', '4K highlights', 'hidden gems', 'latest stories'];
+
+  // Rotate query index within each category based on refreshGen + seed so refreshes discover fresh videos & categories
   for (let round = 0; round < 3; round++) {
     for (const { cat } of orderedCats) {
       if (cat.discoveryQueries.length === 0) continue;
       const qOffset = (hashString(`${seed}_${cat.id}`) + refreshGen + round) % cat.discoveryQueries.length;
       const baseQ = cat.discoveryQueries[qOffset];
-      const finalQ = isShorts && !baseQ.includes('#shorts') ? `${baseQ} #shorts` : baseQ;
+      const mod = round > 0 ? discoveryModifiers[(refreshGen + round + cat.id.length) % discoveryModifiers.length] : '';
+      const modQ = mod && !baseQ.toLowerCase().includes(mod.toLowerCase()) ? `${baseQ} ${mod}` : baseQ;
+      // For high-loyalty / 95%-90%-75% non-English markets, anchor category discovery queries toward activeCountry first
+      const countryAnchor =
+        quota.englishDeprioritized && round === 0 && !modQ.toLowerCase().includes(countryProfile.name.toLowerCase())
+          ? `${modQ} ${countryProfile.name}`
+          : modQ;
+      const finalQ = isShorts && !countryAnchor.includes('#shorts') ? `${countryAnchor} #shorts` : countryAnchor;
       if (!seenQ.has(finalQ.toLowerCase())) {
         seenQ.add(finalQ.toLowerCase());
         queries.push(finalQ);
@@ -359,7 +417,9 @@ export function scoreAndDistributeFeedPosts(
     seed?: string;
     refreshGen?: number;
     limit?: number;
+    page?: number;
     viewerId?: string;
+    userCountry?: string;
   }
 ): Post[] {
   const {
@@ -371,8 +431,12 @@ export function scoreAndDistributeFeedPosts(
     seed = '',
     refreshGen = 0,
     limit = candidates.length,
+    page = 1,
     viewerId,
+    userCountry,
   } = options;
+  const activeCountry = normalizeCountryCode(userCountry || 'BD');
+  const countryProfile = getCountryFeedProfile(activeCountry);
 
   const hiddenCreators = new Set(profile?.hiddenCreators || []);
   const notInterested = new Set(profile?.notInterestedIds || []);
@@ -383,6 +447,7 @@ export function scoreAndDistributeFeedPosts(
   const now = Date.now();
 
   const mixedInputs: MixedFeedCandidate<Post>[] = [];
+  const seenBatchCats = new Set<string>();
 
   for (const post of candidates) {
     const extId = String(post.externalId || post.id);
@@ -419,50 +484,56 @@ export function scoreAndDistributeFeedPosts(
     if (viewerId && creatorId === viewerId) score += 5;
     if (enrichedPost.source === 'motherland') score += 6;
 
-    // 2. Category & Subcategory affinity
+    // 2. Category, Subcategory & Creator affinity (deepening as viewer preference signals accumulate)
     const catAffinity = profile?.categoryScores?.[classification.categoryId] || 0;
     const subAffinity = profile?.subcategoryScores?.[`${classification.categoryId}::${classification.subcategory}`] || 0;
     const creatorAffinity = profile?.creatorScores?.[creatorId] || 0;
     const stageMult =
       mode === 'for_you'
         ? stage === 'initial_discovery'
-          ? 0.45
+          ? 0.5
           : stage === 'early_learning'
-          ? 0.85
-          : 1.2
-        : 0.4;
+          ? 0.9
+          : 1.25
+        : stage === 'continuous_adaptation'
+        ? 0.58
+        : 0.45;
 
-    score += Math.max(-25, Math.min(36, catAffinity * 0.65 * stageMult));
-    score += Math.max(-12, Math.min(18, subAffinity * 0.55 * stageMult));
-    score += Math.max(-20, Math.min(28, creatorAffinity * 0.7 * stageMult));
+    score += Math.max(-25, Math.min(40, catAffinity * 0.72 * stageMult));
+    score += Math.max(-14, Math.min(20, subAffinity * 0.62 * stageMult));
+    score += Math.max(-20, Math.min(30, creatorAffinity * 0.75 * stageMult));
 
-    // 3. Language preference (Bangla & Hindi/South Asia primary baseline + dynamic user adaptation)
-    const langAffinity = profile?.languageScores?.[classification.language] || 0;
-    const totalLangSignals = Object.values(profile?.languageScores || {}).reduce(
-      (sum, val) => sum + Math.max(0, Number(val) || 0),
-      0
-    );
-    if (totalLangSignals < 10) {
-      if (classification.language === 'bn') score += 15;
-      else if (classification.language === 'hi') score += 12;
-      else if (classification.language === 'en') score += 2;
-      else score += 1;
-    } else {
-      if (classification.language === 'bn') score += 6;
-      else if (classification.language === 'hi') score += 4;
+    // Fresh category discovery lift: first item in an unseen, non-reduced category gets a healthy discovery spark
+    const isFreshCatDiscovery = catAffinity === 0 && !reducedCategories.has(classification.categoryId) && !seenBatchCats.has(classification.categoryId);
+    if (isFreshCatDiscovery) {
+      seenBatchCats.add(classification.categoryId);
+      score += 9.5;
     }
-    score += Math.max(-6, Math.min(18, langAffinity * 0.75));
+
+    // 3. Selected Country (Rank 1) -> India (Rank 2) -> Bangladesh (Rank 3) -> Pakistan (Rank 4) -> English/Global (Rule preserved strictly)
+    const hayLower = `${enrichedPost.content || ''} ${(enrichedPost.hashtags || []).join(' ')} ${enrichedPost.author?.displayName || ''} ${enrichedPost.author?.username || ''}`.toLowerCase();
+    score += computeCountryAndHubScore({
+      selectedCountry: activeCountry,
+      itemCountryCode: enrichedPost.countryCode,
+      language: classification.language,
+      text: hayLower,
+      source: enrichedPost.source,
+      scale: 'standard',
+    });
+
+    const langAffinity = profile?.languageScores?.[classification.language] || 0;
+    score += Math.max(-6, Math.min(14, langAffinity * 0.6));
 
     // 4. Keyword / Search interest match
     const lowerText = `${enrichedPost.content || ''} ${(enrichedPost.hashtags || []).join(' ')}`.toLowerCase();
     for (const [kw, kwScore] of Object.entries(profile?.keywordScores || {})) {
       if (kw && lowerText.includes(kw.toLowerCase())) {
-        score += Math.max(-6, Math.min(10, kwScore * 0.5));
+        score += Math.max(-6, Math.min(12, kwScore * 0.55));
       }
     }
     for (const q of profile?.searchInterests || []) {
       if (q && lowerText.includes(q.toLowerCase())) {
-        score += 7;
+        score += 8;
       }
     }
 
@@ -513,19 +584,23 @@ export function scoreAndDistributeFeedPosts(
     });
   }
 
-  const exploreRatio =
-    mode === 'for_you'
-      ? stage === 'initial_discovery'
-        ? 0.45
-        : stage === 'early_learning'
-        ? 0.35
-        : 0.22
-      : 0.35;
-
-  return distributeMixedCategoryFeed(mixedInputs, {
-    limit,
-    minCreatorGap: 2,
-    exploreRatio,
-    seed: `${seed}_${refreshGen}`,
-  });
+  return distributeFeedByCountryRule(
+    mixedInputs.map((m) => ({
+      item: m.item,
+      id: m.id,
+      categoryId: m.categoryId,
+      creatorId: m.creatorId,
+      score: m.score,
+      countryCode: m.item.countryCode,
+      language: m.item.language,
+      text: `${m.item.content || ''} ${(m.item.hashtags || []).join(' ')} ${m.item.author?.displayName || ''} ${m.item.author?.username || ''}`,
+      source: m.item.source,
+    })),
+    {
+      selectedCountry: activeCountry,
+      limit,
+      page,
+      minCreatorGap: 2,
+    }
+  );
 }

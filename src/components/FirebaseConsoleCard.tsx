@@ -23,6 +23,7 @@ import {
   type FirestoreSocialPost,
 } from '../services/firebaseSocialService';
 import type { Post, UserProfile } from '../types';
+import { useHorizontalSwipeDismiss } from '../hooks/useBackNavigation';
 
 interface FirebaseConsoleCardProps {
   currentUser: UserProfile | null;
@@ -37,6 +38,7 @@ const FirestorePostItem: React.FC<{
   const [liked, setLiked] = useState(false);
   const [likeBusy, setLikeBusy] = useState(false);
   const [showComments, setShowComments] = useState(false);
+  const commentsSwipe = useHorizontalSwipeDismiss(() => setShowComments(false), showComments);
   const [comments, setComments] = useState<FirestorePostComment[]>([]);
   const [commentText, setCommentText] = useState('');
   const [commentBusy, setCommentBusy] = useState(false);
@@ -143,7 +145,11 @@ const FirestorePostItem: React.FC<{
       </div>
 
       {showComments && (
-        <div className="pt-2 border-t border-[var(--border-subtle)] space-y-2">
+        <div
+          {...commentsSwipe.handlers}
+          style={commentsSwipe.style}
+          className="pt-2 border-t border-[var(--border-subtle)] space-y-2"
+        >
           {comments.length === 0 ? (
             <p className="text-[11px] text-[var(--text-muted)]">এখনো কোনো কমেন্ট নেই</p>
           ) : (

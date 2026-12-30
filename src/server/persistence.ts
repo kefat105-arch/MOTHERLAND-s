@@ -61,21 +61,51 @@ export interface PersistencePaths {
   authSecretPath: string;
 }
 
+const warnedUnwritableDataDirs = new Set<string>();
+
+function isDirWritableOrCreatable(candidateDir: string): boolean {
+  try {
+    if (!fs.existsSync(candidateDir)) {
+      fs.mkdirSync(candidateDir, { recursive: true });
+    }
+    fs.accessSync(candidateDir, fs.constants.R_OK | fs.constants.W_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Resolves persistence paths with dev/production isolation support while
- * preserving existing data/motherland_db.json when custom env dirs aren't set.
+ * preserving existing data/motherland_db.json when custom env dirs aren't set
+ * or when a configured root path (e.g. /data) is not writable in sandboxed containers.
  */
 export function resolvePersistencePaths(): PersistencePaths {
   const isProd = process.env.NODE_ENV === 'production';
   const defaultRoot = path.resolve(process.cwd(), 'data');
 
-  let dataDir = defaultRoot;
+  let requestedDataDir: string | null = null;
   if (process.env.DATA_DIR && process.env.DATA_DIR.trim()) {
-    dataDir = path.resolve(process.env.DATA_DIR.trim());
+    requestedDataDir = path.resolve(process.env.DATA_DIR.trim());
   } else if (isProd && process.env.PROD_DATA_DIR && process.env.PROD_DATA_DIR.trim()) {
-    dataDir = path.resolve(process.env.PROD_DATA_DIR.trim());
+    requestedDataDir = path.resolve(process.env.PROD_DATA_DIR.trim());
   } else if (!isProd && process.env.DEV_DATA_DIR && process.env.DEV_DATA_DIR.trim()) {
-    dataDir = path.resolve(process.env.DEV_DATA_DIR.trim());
+    requestedDataDir = path.resolve(process.env.DEV_DATA_DIR.trim());
+  }
+
+  let dataDir = defaultRoot;
+  if (requestedDataDir) {
+    if (isDirWritableOrCreatable(requestedDataDir)) {
+      dataDir = requestedDataDir;
+    } else {
+      if (!warnedUnwritableDataDirs.has(requestedDataDir)) {
+        warnedUnwritableDataDirs.add(requestedDataDir);
+        console.warn(
+          `[MOTHERLAND PERSISTENCE] Configured DATA_DIR "${requestedDataDir}" is not writable; falling back to "${defaultRoot}".`
+        );
+      }
+      dataDir = defaultRoot;
+    }
   }
 
   const dbFileName = (
@@ -86,13 +116,19 @@ export function resolvePersistencePaths(): PersistencePaths {
 
   const domainsDir = path.join(dataDir, 'domains');
   const dbPath = path.join(dataDir, dbFileName);
-  const uploadsDir = process.env.UPLOADS_DIR
-    ? path.resolve(process.env.UPLOADS_DIR)
-    : path.join(dataDir, 'uploads');
-  const backupsDir = path.join(dataDir, 'backups');
-  const backupsDirResolved = process.env.BACKUPS_DIR
-    ? path.resolve(process.env.BACKUPS_DIR)
-    : backupsDir;
+
+  const requestedUploadsDir = process.env.UPLOADS_DIR ? path.resolve(process.env.UPLOADS_DIR) : null;
+  const uploadsDir =
+    requestedUploadsDir && isDirWritableOrCreatable(requestedUploadsDir)
+      ? requestedUploadsDir
+      : path.join(dataDir, 'uploads');
+
+  const requestedBackupsDir = process.env.BACKUPS_DIR ? path.resolve(process.env.BACKUPS_DIR) : null;
+  const backupsDirResolved =
+    requestedBackupsDir && isDirWritableOrCreatable(requestedBackupsDir)
+      ? requestedBackupsDir
+      : path.join(dataDir, 'backups');
+
   const authSecretPath = path.join(dataDir, '.auth_secret');
 
   return {

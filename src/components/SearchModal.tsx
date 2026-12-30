@@ -39,6 +39,7 @@ import {
   filterPlayableVideos,
   matchesBrokenVideoDetail,
 } from '../services/brokenVideoGuard';
+import { SupportButton } from './common/SupportButton';
 
 interface CachedSearchCreator {
   id: string;
@@ -545,10 +546,10 @@ export const SearchModal: React.FC<SearchModalProps> = ({
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-2xl h-[92vh] sm:h-[84vh] sm:rounded-3xl ml-glass-elevated border border-[var(--border-subtle)] shadow-2xl flex flex-col overflow-hidden"
+        className="w-full max-w-2xl h-[92vh] sm:h-[84vh] sm:rounded-3xl ml-glass-elevated border border-amber-400/25 shadow-2xl flex flex-col overflow-hidden"
       >
         {/* Header: Search Bar + Horizontal Filter Strip (Right-to-Left / Left-to-Right Scrollable) */}
-        <div className="p-3 sm:p-4 border-b border-[var(--border-subtle)] space-y-2.5">
+        <div className="p-3 sm:p-4 border-b border-amber-400/25 space-y-2.5">
           <form
             onSubmit={(e) => {
               e.preventDefault();
@@ -590,9 +591,9 @@ export const SearchModal: React.FC<SearchModalProps> = ({
                     setQuery('');
                     setPlatformFilter('all');
                   }}
-                  className="text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                  className="w-7 h-7 rounded-lg ml-glass-icon flex items-center justify-center text-[var(--text-muted)] hover:text-[var(--text-primary)]"
                 >
-                  <X className="w-4 h-4" />
+                  <X className="w-3.5 h-3.5" />
                 </button>
               )}
               <button
@@ -605,7 +606,7 @@ export const SearchModal: React.FC<SearchModalProps> = ({
             <button
               type="button"
               onClick={onClose}
-              className="min-h-[44px] px-3 rounded-xl text-xs font-bold text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface-alt)]"
+              className="min-h-[44px] px-3 rounded-xl ml-glass-chip text-xs font-bold text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
             >
               Close
             </button>
@@ -628,8 +629,8 @@ export const SearchModal: React.FC<SearchModalProps> = ({
                 onClick={() => setActiveTab(t.id)}
                 className={`min-h-[34px] px-3 rounded-xl text-xs font-bold whitespace-nowrap transition-colors flex items-center gap-1.5 ${
                   activeTab === t.id
-                    ? 'bg-[var(--accent-primary)] text-[var(--accent-primary-contrast)]'
-                    : 'bg-[var(--bg-surface-alt)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                    ? 'bg-[var(--accent-primary)] text-[var(--accent-primary-contrast)] border border-amber-400/50'
+                    : 'ml-glass-chip text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
                 }`}
               >
                 <span>{t.label}</span>
@@ -656,8 +657,8 @@ export const SearchModal: React.FC<SearchModalProps> = ({
                 onClick={() => setPlatformFilter('all')}
                 className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold whitespace-nowrap border transition-colors ${
                   platformFilter === 'all'
-                    ? 'bg-[var(--text-primary)] text-[var(--bg-primary)] border-transparent'
-                    : 'bg-[var(--bg-surface-alt)] text-[var(--text-secondary)] border-[var(--border-subtle)] hover:text-[var(--text-primary)]'
+                    ? 'bg-[var(--text-primary)] text-[var(--bg-primary)] border-amber-400/40'
+                    : 'ml-glass-chip text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
                 }`}
               >
                 সব প্ল্যাটফর্ম
@@ -681,7 +682,7 @@ export const SearchModal: React.FC<SearchModalProps> = ({
                       className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold whitespace-nowrap border flex items-center gap-1 transition-colors ${
                         isActive
                           ? `${meta.chipBg} ${meta.chipText}`
-                          : 'bg-[var(--bg-surface-alt)] text-[var(--text-secondary)] border-[var(--border-subtle)] hover:text-[var(--text-primary)]'
+                          : 'ml-glass-chip text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
                       }`}
                     >
                       {renderPlatformIcon(src, 'w-3 h-3')}
@@ -771,11 +772,18 @@ export const SearchModal: React.FC<SearchModalProps> = ({
                       const meta = PLATFORM_META[src];
                       const followers = acc.subscriberCount || formatCompactCount(acc.followerCount);
                       return (
-                        <button
+                        <div
                           key={`${src}:${acc.id}`}
-                          type="button"
+                          role="button"
+                          tabIndex={0}
                           onClick={() => handleAccountClick(acc)}
-                          className="w-full p-2.5 rounded-2xl bg-[var(--bg-surface-alt)] border border-[var(--border-subtle)] hover:border-[var(--accent-primary)] flex items-center gap-3 text-left transition-colors"
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' || e.key === ' ') {
+                              e.preventDefault();
+                              handleAccountClick(acc);
+                            }
+                          }}
+                          className="w-full p-2.5 rounded-2xl ml-floating-tile hover:border-amber-400/50 flex items-center gap-3 text-left transition-colors cursor-pointer"
                         >
                           <div className="relative flex-shrink-0">
                             {acc.avatar ? (
@@ -806,6 +814,15 @@ export const SearchModal: React.FC<SearchModalProps> = ({
                               {acc.isVerified && (
                                 <CheckCircle2 className="w-3.5 h-3.5 text-sky-400 flex-shrink-0" />
                               )}
+                              <SupportButton
+                                creatorId={acc.id}
+                                source={src}
+                                displayName={acc.displayName}
+                                username={acc.username}
+                                avatar={acc.avatar}
+                                channelId={src === 'youtube' ? acc.channelId || acc.id : acc.channelId}
+                                size="xs"
+                              />
                               <span
                                 className={`text-[10px] font-bold px-1.5 py-0.5 rounded-md ${meta.badgeBg}`}
                               >
@@ -827,7 +844,7 @@ export const SearchModal: React.FC<SearchModalProps> = ({
                           </div>
 
                           <ChevronRight className="w-4 h-4 text-[var(--text-muted)] flex-shrink-0" />
-                        </button>
+                        </div>
                       );
                     })}
                   </div>
@@ -836,7 +853,7 @@ export const SearchModal: React.FC<SearchModalProps> = ({
                     <button
                       type="button"
                       onClick={() => setActiveTab('accounts')}
-                      className="w-full py-2 rounded-xl bg-[var(--bg-surface-alt)] hover:bg-[var(--bg-surface)] text-xs font-bold text-[var(--accent-primary)] transition-colors"
+                      className="w-full py-2 rounded-xl ml-glass-chip text-xs font-bold text-[var(--accent-primary)] transition-colors"
                     >
                       সবগুলো অ্যাকাউন্ট দেখুন ({filteredAccounts.length}টি)
                     </button>
@@ -875,14 +892,22 @@ export const SearchModal: React.FC<SearchModalProps> = ({
                       const meta = PLATFORM_META[src] || PLATFORM_META.motherland;
                       const viewsStr = formatCompactCount(v.stats?.views);
                       return (
-                        <button
+                        <div
                           key={`${src}:${v.id}`}
-                          type="button"
+                          role="button"
+                          tabIndex={0}
                           onClick={() => {
                             onClose();
                             onWatchVideo(v);
                           }}
-                          className="w-full p-2 rounded-2xl bg-[var(--bg-surface-alt)] border border-[var(--border-subtle)] hover:border-[var(--accent-primary)] flex items-center gap-3 text-left transition-colors"
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' || e.key === ' ') {
+                              e.preventDefault();
+                              onClose();
+                              onWatchVideo(v);
+                            }
+                          }}
+                          className="w-full p-2 rounded-2xl ml-floating-tile hover:border-amber-400/50 flex items-center gap-3 text-left transition-colors cursor-pointer"
                         >
                           <div className="relative w-32 aspect-video rounded-xl overflow-hidden bg-black flex-shrink-0">
                             {v.thumbnailUrl ? (
@@ -912,13 +937,21 @@ export const SearchModal: React.FC<SearchModalProps> = ({
                             <p className="text-xs font-bold text-[var(--text-primary)] line-clamp-2">
                               {v.title}
                             </p>
-                            <p className="text-[11px] text-[var(--text-secondary)] truncate mt-1 flex items-center gap-1.5">
+                            <div className="text-[11px] text-[var(--text-secondary)] mt-1 flex items-center gap-1.5 flex-wrap">
                               {renderPlatformIcon(src, 'w-3 h-3')}
-                              <span className="truncate">{v.channel?.title || meta.label}</span>
+                              <span className="truncate max-w-[140px]">{v.channel?.title || meta.label}</span>
+                              <SupportButton
+                                creatorId={v.channel?.id || `${src}_${v.id}`}
+                                source={src}
+                                displayName={v.channel?.title || meta.label}
+                                avatar={v.channel?.avatar}
+                                channelId={src === 'youtube' ? v.channel?.id : undefined}
+                                size="xs"
+                              />
                               {viewsStr && <span className="text-[var(--text-muted)]">· {viewsStr} views</span>}
-                            </p>
+                            </div>
                           </div>
-                        </button>
+                        </div>
                       );
                     })}
                   </div>
@@ -937,14 +970,22 @@ export const SearchModal: React.FC<SearchModalProps> = ({
                       const src = (s.source || 'motherland') as PlatformSource;
                       const meta = PLATFORM_META[src] || PLATFORM_META.motherland;
                       return (
-                        <button
+                        <div
                           key={`${src}:${s.id}`}
-                          type="button"
+                          role="button"
+                          tabIndex={0}
                           onClick={() => {
                             onClose();
                             onOpenShortsPlayer(filteredShorts, idx);
                           }}
-                          className="rounded-2xl overflow-hidden bg-black border border-[var(--border-subtle)] aspect-[9/16] relative text-left group"
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' || e.key === ' ') {
+                              e.preventDefault();
+                              onClose();
+                              onOpenShortsPlayer(filteredShorts, idx);
+                            }
+                          }}
+                          className="rounded-2xl overflow-hidden bg-black ml-floating-tile aspect-[9/16] relative text-left group cursor-pointer"
                         >
                           {s.thumbnailUrl ? (
                             <img
@@ -962,9 +1003,21 @@ export const SearchModal: React.FC<SearchModalProps> = ({
                           </span>
                           <div className="absolute bottom-2 left-2 right-2">
                             <p className="text-[11px] font-bold text-white line-clamp-2">{s.title}</p>
-                            <p className="text-[10px] text-white/75 truncate">{s.creator.name}</p>
+                            <div className="flex items-center gap-1.5 mt-0.5 flex-wrap">
+                              <p className="text-[10px] text-white/80 truncate max-w-[92px]">{s.creator.name}</p>
+                              <SupportButton
+                                creatorId={s.creator.id}
+                                source={src}
+                                displayName={s.creator.name}
+                                username={s.creator.username}
+                                avatar={s.creator.avatar}
+                                channelId={src === 'youtube' ? s.creator.id : undefined}
+                                size="xs"
+                                variant="overlay"
+                              />
+                            </div>
                           </div>
-                        </button>
+                        </div>
                       );
                     })}
                   </div>
@@ -984,14 +1037,24 @@ export const SearchModal: React.FC<SearchModalProps> = ({
                       return (
                         <div
                           key={`${src}:${p.id}`}
-                          className="p-3 rounded-2xl bg-[var(--bg-surface-alt)] border border-[var(--border-subtle)] text-xs"
+                          className="p-3 rounded-2xl ml-floating-tile text-xs"
                         >
                           <div className="flex items-center justify-between gap-2">
-                            <p className="font-bold text-[var(--text-primary)] truncate">
-                              {p.author.displayName}
-                            </p>
+                            <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
+                              <p className="font-bold text-[var(--text-primary)] truncate">
+                                {p.author.displayName}
+                              </p>
+                              <SupportButton
+                                creatorId={p.author.id}
+                                source={src}
+                                displayName={p.author.displayName}
+                                username={p.author.username}
+                                avatar={p.author.avatar}
+                                size="xs"
+                              />
+                            </div>
                             <span
-                              className={`text-[9px] font-bold px-1.5 py-0.5 rounded ${meta.badgeBg}`}
+                              className={`text-[9px] font-bold px-1.5 py-0.5 rounded shrink-0 ${meta.badgeBg}`}
                             >
                               {meta.shortLabel}
                             </span>

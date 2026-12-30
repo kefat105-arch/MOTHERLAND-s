@@ -101,18 +101,20 @@ export const CreateGroupModal: React.FC<CreateGroupModalProps> = ({
       <form
         onSubmit={handleSubmit}
         onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-md rounded-2xl bg-[var(--ml-surface)] border border-[var(--ml-border)] shadow-2xl overflow-hidden flex flex-col max-h-[86vh]"
+        className="w-full max-w-md rounded-2xl ml-glass-elevated border border-amber-400/25 shadow-2xl overflow-hidden flex flex-col max-h-[86vh]"
       >
-        <div className="px-4 py-3.5 border-b border-[var(--ml-border)] flex items-center justify-between">
+        <div className="px-4 py-3.5 border-b border-amber-400/25 flex items-center justify-between">
           <div className="flex items-center gap-2">
-            <Users className="w-4 h-4 text-[var(--ml-accent-teal)]" />
+            <span className="w-7 h-7 rounded-lg ml-glass-icon flex items-center justify-center text-[var(--ml-accent-teal)]">
+              <Users className="w-4 h-4" />
+            </span>
             <h3 className="font-display font-bold text-base text-[var(--ml-text-primary)]">New Wave Group</h3>
           </div>
           <button
             type="button"
             onClick={onClose}
             aria-label="Close group modal"
-            className="w-9 h-9 rounded-xl flex items-center justify-center text-[var(--ml-text-secondary)] hover:bg-[var(--ml-surface-soft)] cursor-pointer"
+            className="w-9 h-9 rounded-xl ml-glass-icon flex items-center justify-center text-[var(--ml-text-secondary)] cursor-pointer"
           >
             <X className="w-4 h-4" />
           </button>
@@ -171,7 +173,7 @@ export const CreateGroupModal: React.FC<CreateGroupModalProps> = ({
                 type="button"
                 onClick={() => toggleMember(user.id)}
                 className={`w-full flex items-center justify-between gap-3 px-3 py-2.5 rounded-xl transition text-left cursor-pointer ${
-                  checked ? 'bg-[var(--ml-accent-teal)]/12 border border-[var(--ml-accent-teal)]/35' : 'hover:bg-[var(--ml-surface-soft)]'
+                  checked ? 'bg-[var(--ml-accent-teal)]/12 border border-[var(--ml-accent-teal)]/35' : 'ml-floating-tile'
                 }`}
               >
                 <div className="flex items-center gap-3 min-w-0">

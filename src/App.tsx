@@ -14,13 +14,13 @@ import {
   ChevronRight,
   Bookmark,
   ArrowLeft,
+  ArrowRight,
   LogIn,
   Users,
   UserPlus,
   UserCheck,
   X,
   AlertCircle,
-  WifiOff,
   PlusCircle,
   Music2,
   Camera,
@@ -30,7 +30,6 @@ import {
 } from 'lucide-react';
 import {
   useOfflineConnectivity,
-  useOfflineVaultState,
   useMotherlandServerReady,
   isAppOnline,
   isMotherlandServerAvailable,
@@ -77,6 +76,7 @@ import { MotherlandLogo } from './components/layout/MotherlandLogo';
 import { YouTubeFullExperience } from './components/video/YouTubeFullExperience';
 import { CallOverlay } from './components/wave/CallOverlay';
 import { PullToRefresh } from './components/common/PullToRefresh';
+import { SectionErrorBoundary } from './components/common/SectionErrorBoundary';
 import { SearchModal } from './components/SearchModal';
 import { WatchHistoryModal } from './components/WatchHistoryModal';
 import { CreatorProfileModal, CreatorProfileTarget } from './components/CreatorProfileModal';
@@ -86,9 +86,18 @@ import { GamesHubView } from './components/games/GamesHubView';
 import { BmGamesIcon } from './components/games/BmGamesIcon';
 import { BooksAppView } from './components/books/BooksAppView';
 import { MoviesAppView } from './components/movies/MoviesAppView';
+import { MotherlandAILogo } from './components/ai/MotherlandAILogo';
+import { MotherlandAIWorkspace } from './components/ai/MotherlandAIWorkspace';
+import type { PlatformAppId } from './components/platforms/PlatformBrandIcons';
+import { MotherlandNativeAppView } from './components/platforms/MotherlandNativeAppView';
+import { BilibiliAppView } from './components/platforms/BilibiliAppView';
+import { TikTokAppView } from './components/platforms/TikTokAppView';
+import { InstagramAppView } from './components/platforms/InstagramAppView';
+import { FacebookAppView } from './components/platforms/FacebookAppView';
 import { useWebRTC } from './hooks/useWebRTC';
 import {
   useBackHandler,
+  useHorizontalSectionPager,
   subscribeEdgeSwipeProgress,
 } from './hooks/useBackNavigation';
 import { useRealtime, RealtimeEvent } from './hooks/useRealtime';
@@ -113,6 +122,7 @@ import { setTranslationPrefs } from './services/translationService';
 import { TranslatableText } from './components/common/ExpandableTranslatableText';
 import { playNotificationChime, playMessageChime } from './utils/motherlandSoundEngine';
 import { parseMotherlandDeepLink } from './utils/videoShareLinks';
+import { interleaveStrictFivePlatforms } from './services/platformOrder';
 import { isInlineVideoActive, getActiveInlineVideoIds } from './utils/youtubePlayerBridge';
 import { pauseAllFeedAutoplay, setAutoplaySuspended } from './utils/feedAutoplayCoordinator';
 import { HomeShortsCarousel } from './components/HomeShortsCarousel';
@@ -124,9 +134,28 @@ import {
   filterPlayableVideos,
   matchesBrokenVideoDetail,
 } from './services/brokenVideoGuard';
+import {
+  hydrateSupportState,
+  SUPPORT_CHANGED_EVENT,
+  syncFollowedCreatorsIntoSupportState,
+} from './services/supportState';
+import { subscribeUserCountryChange } from './services/countryCatalog';
+import { SupportButton } from './components/common/SupportButton';
+import {
+  setActiveFocusSection,
+  type AppFocusSection,
+} from './utils/sectionFocusCoordinator';
+import {
+  applyDisplayPaletteToDocument,
+  loadDisplayColorPrefs,
+  resolveDisplayPaletteAtTime,
+  saveDisplayColorPrefs,
+  subscribeDisplayColorPrefs,
+  type DisplayColorPreferences,
+} from './services/theme/unifiedColorSystem';
 
 const LEGACY_FEED_CACHE_KEY = 'motherland_instant_cache_v1';
-const BOOT_SNAPSHOT_KEY = 'motherland_boot_snapshot_v2';
+const BOOT_SNAPSHOT_KEY = 'motherland_boot_snapshot_v3';
 const LAST_USER_HINT_KEY = 'motherland_last_user_hint';
 const HOME_PAGE_SIZE = 18;
 
@@ -163,33 +192,10 @@ function readBootSnapshot(): BootSnapshotData | null {
     if (parsed.userId && cachedUser?.id && parsed.userId !== cachedUser.id) {
       return null;
     }
-    // Keep MOTHERLAND social items hidden until background sync confirms MOTHERLAND backend readiness
-    if (isAppOnline() && !isMotherlandServerAvailable()) {
-      return {
-        ...parsed,
-        posts: Array.isArray(parsed.posts)
-          ? filterPlayableVideos(parsed.posts.filter((p) => p?.source && p.source !== 'motherland'))
-          : [],
-        stories: Array.isArray(parsed.stories)
-          ? filterPlayableVideos(parsed.stories.filter((s) => (s as any)?.source && (s as any).source !== 'motherland'))
-          : [],
-        shorts: Array.isArray(parsed.shorts)
-          ? filterPlayableVideos(parsed.shorts.filter((s) => s?.source && s.source !== 'motherland'))
-          : [],
-        longVideos: Array.isArray(parsed.longVideos)
-          ? filterPlayableVideos(parsed.longVideos.filter((v) => v?.source && v.source !== 'motherland'))
-          : [],
-        liveStreams: Array.isArray(parsed.liveStreams)
-          ? filterPlayableVideos(parsed.liveStreams.filter((v) => v?.source !== 'motherland'))
-          : [],
-        socialCreators: Array.isArray(parsed.socialCreators)
-          ? parsed.socialCreators.filter((c) => c?.source && c.source !== 'motherland')
-          : [],
-      };
-    }
+    const bootPosts = Array.isArray(parsed.posts) ? filterPlayableVideos(parsed.posts) : [];
     return {
       ...parsed,
-      posts: Array.isArray(parsed.posts) ? filterPlayableVideos(parsed.posts) : [],
+      posts: bootPosts,
       stories: Array.isArray(parsed.stories) ? filterPlayableVideos(parsed.stories) : [],
       shorts: Array.isArray(parsed.shorts) ? filterPlayableVideos(parsed.shorts) : [],
       longVideos: Array.isArray(parsed.longVideos) ? filterPlayableVideos(parsed.longVideos) : [],
@@ -359,29 +365,59 @@ export default function App() {
   const { syncPostToCloud, signOutFirebase } = useFirebase();
   // Navigation & Theme
   const [activeNav, setActiveNav] = useState<NavTab>('home');
+  const prevNavBeforeAIRef = useRef<NavTab>('home');
+  const isAIOpen = activeNav === 'ai';
   const [feedFilter, setFeedFilter] = useState<'all' | 'for_you' | 'motherland' | 'saved'>('all');
+  const [displayColorPrefs, setDisplayColorPrefs] = useState<DisplayColorPreferences>(() =>
+    loadDisplayColorPrefs()
+  );
   const [theme, setTheme] = useState<'dark' | 'light'>(() => {
-    try {
-      return localStorage.getItem('motherland_theme') === 'light' ? 'light' : 'dark';
-    } catch {
-      return 'dark';
-    }
+    const initial = resolveDisplayPaletteAtTime(loadDisplayColorPrefs(), Date.now());
+    return initial.tokens.isDark ? 'dark' : 'light';
   });
 
   useEffect(() => {
-    document.documentElement.classList.toggle('dark', theme === 'dark');
-    const metaTheme = document.querySelector('meta[name="theme-color"]');
-    if (metaTheme) {
-      metaTheme.setAttribute('content', theme === 'dark' ? '#13161C' : '#F2F4F8');
-    }
-    try {
-      localStorage.setItem('motherland_theme', theme);
-    } catch {
-      // Ignore storage error
-    }
-  }, [theme]);
+    return subscribeDisplayColorPrefs((prefs) => {
+      setDisplayColorPrefs(prefs);
+    });
+  }, []);
 
-  const toggleTheme = () => setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'));
+  useEffect(() => {
+    const applyTick = () => {
+      const resolved = resolveDisplayPaletteAtTime(displayColorPrefs, Date.now());
+      applyDisplayPaletteToDocument(resolved, displayColorPrefs);
+      const nextTheme: 'dark' | 'light' = resolved.tokens.isDark ? 'dark' : 'light';
+      setTheme((prev) => (prev === nextTheme ? prev : nextTheme));
+    };
+
+    applyTick();
+    if (displayColorPrefs.mode !== 'auto') return;
+
+    const timer = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      applyTick();
+    }, 2500);
+
+    const onVisibilityChange = () => {
+      if (!document.hidden) applyTick();
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
+  }, [displayColorPrefs]);
+
+  const toggleTheme = () => {
+    const nextIsDark = theme !== 'dark';
+    const nextThemeId = nextIsDark ? 'smoked-obsidian' : 'crystal-frost';
+    const saved = saveDisplayColorPrefs({
+      mode: 'manual',
+      manualThemeId: nextThemeId,
+    });
+    setDisplayColorPrefs(saved);
+  };
 
   const initialSnapRef = useRef<BootSnapshotData | null>(null);
   if (initialSnapRef.current === null) {
@@ -392,9 +428,8 @@ export default function App() {
   // Core Data (user session & Home feed restored instantaneously on Frame 0, feeds refreshed silently in background)
   const [currentUser, setCurrentUser] = useState<UserProfile | null>(() => api.getCachedUser());
   const [authToken, setAuthToken] = useState<string>(() => api.getToken() || '');
-  const { isOnline, isOfflineModeActive } = useOfflineConnectivity();
+  const { isOnline } = useOfflineConnectivity();
   const isMotherlandReady = useMotherlandServerReady();
-  const offlineVault = useOfflineVaultState();
   const wasOfflineRef = useRef<boolean>(!isOnline);
   const [posts, setPosts] = useState<Post[]>(() =>
     Array.isArray(bootSnap.posts) ? bootSnap.posts : []
@@ -574,7 +609,17 @@ export default function App() {
     youtubeVideoId?: string;
     source?: PlatformSource;
     externalUrl?: string;
+    originalUrl?: string;
     title?: string;
+    creatorId?: string;
+    creatorName?: string;
+    creatorUsername?: string;
+    creatorAvatar?: string;
+    mediaType?: 'image' | 'video' | 'none' | 'text';
+    videoUrl?: string;
+    thumbnailUrl?: string;
+    startTime?: number;
+    hasLiveTopStage?: boolean;
   }>({ isOpen: false });
 
   // Edge swipe back indicator
@@ -646,6 +691,24 @@ export default function App() {
     } catch (err) {
       console.error('Refresh notifications error:', err);
     }
+  }, []);
+
+  useEffect(() => {
+    const onLocalNotifAdded = (evt: Event) => {
+      const incoming = (evt as CustomEvent<NotificationItem>).detail;
+      if (!incoming?.id) return;
+      const alreadySeen = seenNotifIdsRef.current.has(incoming.id);
+      seenNotifIdsRef.current.add(incoming.id);
+      setNotifications((prev) => {
+        if (prev.some((n) => n.id === incoming.id)) return prev;
+        return [incoming, ...prev];
+      });
+      if (!alreadySeen && activeCallPhaseRef.current !== 'connected') {
+        void playNotificationChime();
+      }
+    };
+    window.addEventListener('ml:notification-added', onLocalNotifAdded);
+    return () => window.removeEventListener('ml:notification-added', onLocalNotifAdded);
   }, []);
 
   // Live WebSocket subscription
@@ -868,8 +931,22 @@ export default function App() {
         })
         .catch(() => {});
 
+      const hasAllFiveFeedPlatforms = (items: Array<{ source?: string }>) => {
+        const srcs = new Set(items.map((x) => x?.source).filter(Boolean));
+        return (
+          srcs.has('youtube') &&
+          srcs.has('bilibili') &&
+          srcs.has('tiktok') &&
+          srcs.has('instagram') &&
+          srcs.has('facebook')
+        );
+      };
+
       if (feedFilterRef.current === 'motherland' || feedFilterRef.current === 'saved') {
         void loadPosts(feedFilterRef.current, true, { preserveExisting: true, silent: true });
+      } else if (postsRef.current.length > 0 && !hasAllFiveFeedPlatforms(postsRef.current)) {
+        // Initial boot happened before backend woke up (e.g. YouTube + TikTok fallback only): upgrade cleanly to all 5 platforms + MOTHERLAND
+        void loadPosts(feedFilterRef.current, true, { preserveExisting: false, silent: true });
       } else if (!isBootstrappingRef.current && postsRef.current.length > 0) {
         // Gently merge fresh MOTHERLAND posts into active Home feed without aborting standalone content
         void api
@@ -891,25 +968,18 @@ export default function App() {
           })
           .catch(() => {});
       }
-    };
-    window.addEventListener(SERVER_AWAKE_EVENT, onServerAwake);
 
-    const keepWarmPing = () => {
-      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
-      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
-      fetch('/api/health', { cache: 'no-store' })
-        .then((r) => {
-          if (!r.ok && r.status >= 500) startSilentServerWakeup();
-        })
-        .catch(() => startSilentServerWakeup());
-    };
-    const keepWarmTimer = window.setInterval(keepWarmPing, 2.5 * 60 * 1000);
-    const onVisibilityWake = () => {
-      if (document.visibilityState === 'visible') {
-        keepWarmPing();
+      if (
+        (activeNavRef.current === 'home' || activeNavRef.current === 'shorts') &&
+        (shortsRef.current.length === 0 || !hasAllFiveFeedPlatforms(shortsRef.current))
+      ) {
+        void refreshHomeShorts({ preserveExisting: true });
+      }
+      if (longVideosRef.current.length === 0 || !hasAllFiveFeedPlatforms(longVideosRef.current)) {
+        setVideoRefreshSignal((s) => s + 1);
       }
     };
-    document.addEventListener('visibilitychange', onVisibilityWake);
+    window.addEventListener(SERVER_AWAKE_EVENT, onServerAwake);
 
     const onPopState = () => {
       void resolveAndOpenDeepLink();
@@ -917,8 +987,6 @@ export default function App() {
     window.addEventListener('popstate', onPopState);
     return () => {
       window.removeEventListener(SERVER_AWAKE_EVENT, onServerAwake);
-      window.clearInterval(keepWarmTimer);
-      document.removeEventListener('visibilitychange', onVisibilityWake);
       window.removeEventListener('popstate', onPopState);
     };
   }, [resolveAndOpenDeepLink]);
@@ -926,6 +994,7 @@ export default function App() {
   useEffect(() => {
     setWatchSuppressionUserId(currentUser?.id || null);
     setFeedIntelUserId(currentUser?.id || null);
+    void hydrateSupportState(Boolean(currentUser?.id));
   }, [currentUser?.id]);
 
   // Persist lightweight Frame-0 SWR boot snapshot so reopening later starts instantaneously like Facebook
@@ -946,6 +1015,24 @@ export default function App() {
     return () => window.clearTimeout(timer);
   }, [currentUser?.id, posts, stories, shorts, longVideos, liveStreams, socialCreators]);
 
+  // Coordinate network/decoder focus strictly onto whichever section the user is viewing
+  useEffect(() => {
+    let section: AppFocusSection = 'other';
+    if (shortsPlayerState.isOpen) {
+      section = 'shorts';
+    } else if (
+      activeNav === 'home' ||
+      activeNav === 'shorts' ||
+      activeNav === 'books' ||
+      activeNav === 'movies' ||
+      activeNav === 'video' ||
+      activeNav === 'menu'
+    ) {
+      section = activeNav;
+    }
+    setActiveFocusSection(section);
+  }, [activeNav, shortsPlayerState.isOpen]);
+
   // Pause all Home feed inline videos & muted Shorts previews whenever navigating away or opening full-screen/overlay modals
   useEffect(() => {
     const anyOverlayBlocking =
@@ -961,7 +1048,9 @@ export default function App() {
       Boolean(creatorTarget) ||
       isServerModalOpen ||
       createModalState.isOpen ||
-      videoPublishState.isOpen;
+      videoPublishState.isOpen ||
+      commentsDrawerState.isOpen ||
+      activeNav === 'ai';
     setAutoplaySuspended(activeNav !== 'home' || anyOverlayBlocking);
   }, [
     activeNav,
@@ -979,6 +1068,7 @@ export default function App() {
     isServerModalOpen,
     createModalState.isOpen,
     videoPublishState.isOpen,
+    commentsDrawerState.isOpen,
   ]);
 
   // Live permanent watched suppression + broken-video quarantine pruning across all feeds & caches
@@ -1117,6 +1207,9 @@ export default function App() {
         if (c.displayName) map[`${c.source}:${c.displayName}`] = true;
       }
       setFollowedSocialCreators(map);
+      if (Array.isArray(res.creators)) {
+        syncFollowedCreatorsIntoSupportState(res.creators, true);
+      }
     } catch {
       // ignore transient errors
     }
@@ -1469,27 +1562,34 @@ export default function App() {
         return stData;
       });
 
-      const longPromise = api.getLongVideos(false, longController.signal).then((lData) => {
-        if (longSeq === longVideosReqSeqRef.current && !longController.signal.aborted) {
-          const crossVideoExclude = getSectionExcludeIdsSet('video', false);
-          const nextLongVideos = filterPlayableVideos(filterUnsuppressed(lData.videos || [])).filter(
-            (v) =>
-              isLongDurationSeconds(v.duration, v.isLive) &&
-              !isIdInExclusionSet(crossVideoExclude, v.id, v.youtubeId)
-          );
-          if (nextLongVideos.length > 0 || !preserveExisting || longVideosRef.current.length === 0) {
-            setLongVideos(nextLongVideos);
+      const runLongLoad = () =>
+        api.getLongVideos(false, longController.signal).then((lData) => {
+          if (longSeq === longVideosReqSeqRef.current && !longController.signal.aborted) {
+            const crossVideoExclude = getSectionExcludeIdsSet('video', false);
+            const nextLongVideos = filterPlayableVideos(filterUnsuppressed(lData.videos || [])).filter(
+              (v) =>
+                isLongDurationSeconds(v.duration, v.isLive) &&
+                !isIdInExclusionSet(crossVideoExclude, v.id, v.youtubeId)
+            );
+            if (nextLongVideos.length > 0 || !preserveExisting || longVideosRef.current.length === 0) {
+              setLongVideos(nextLongVideos);
+            }
           }
-        }
-        return lData;
-      });
+          return lData;
+        });
 
-      const livePromise = api.getYouTubeLive('', '').then((lvData) => {
-        if (Array.isArray(lvData?.items) && lvData.items.length > 0) {
-          setLiveStreams(filterPlayableVideos(lvData.items));
-        }
-        return lvData;
-      });
+      const runLiveLoad = () =>
+        api.getYouTubeLive('', '').then((lvData) => {
+          if (Array.isArray(lvData?.items) && lvData.items.length > 0) {
+            setLiveStreams(filterPlayableVideos(lvData.items));
+          }
+          return lvData;
+        });
+
+      const isVideoFocusAtBoot = activeNavRef.current === 'video';
+      const longPromise = isVideoFocusAtBoot ? runLongLoad() : Promise.resolve(null);
+      const livePromise =
+        isVideoFocusAtBoot || liveStreams.length === 0 ? runLiveLoad() : Promise.resolve(null);
 
       const [
         userSettled,
@@ -1527,6 +1627,14 @@ export default function App() {
           : Promise.resolve({ totalUnread: 0 }),
         postsPromise,
       ]);
+
+      if (!isVideoFocusAtBoot && !longController.signal.aborted && longVideosRef.current.length === 0) {
+        window.setTimeout(() => {
+          if (!longController.signal.aborted && activeNavRef.current === 'video') {
+            void runLongLoad().catch(() => {});
+          }
+        }, 1800);
+      }
 
       const userData =
         userSettled.status === 'fulfilled'
@@ -1678,6 +1786,9 @@ export default function App() {
             errorMsg: apiErr,
           }
         );
+        if ((type === 'all' || type === 'for_you') && currentUserRef.current && api.getToken()) {
+          void deliverSupportedCreatorDropsOnce(type);
+        }
       }
     } catch (err: any) {
       if (err?.name === 'AbortError' || reqSeq !== homePostsReqSeqRef.current) return;
@@ -1691,6 +1802,88 @@ export default function App() {
       if (reqSeq === homePostsReqSeqRef.current) {
         setIsLoadingHomePosts(false);
       }
+    }
+  };
+
+  const creatorDropsLastCheckedRef = useRef<number>(0);
+
+  const deliverSupportedCreatorDropsOnce = async (targetFilter: 'all' | 'for_you') => {
+    const activeUser = currentUserRef.current;
+    if (!activeUser?.id || !api.getToken() || !isMotherlandServerAvailable()) return;
+    if (Date.now() - creatorDropsLastCheckedRef.current < 45000) return;
+    creatorDropsLastCheckedRef.current = Date.now();
+
+    const storageKey = `motherland_creator_drops_seen_v1_${activeUser.id}`;
+    let seenIds: string[] = [];
+    try {
+      const raw = localStorage.getItem(storageKey);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) seenIds = parsed.map((x) => String(x)).filter(Boolean);
+      }
+    } catch {
+      seenIds = [];
+    }
+
+    try {
+      const res = await api.getFollowedCreatorsNewVideos(seenIds);
+      const candidates = filterPlayableVideos(filterUnsuppressed(res.posts || [], true));
+      if (candidates.length === 0) return;
+
+      const seenSet = new Set(seenIds);
+      const existingSet = new Set<string>();
+      postsRef.current.forEach((p) => {
+        existingSet.add(p.id);
+        if (p.externalId) existingSet.add(p.externalId);
+      });
+
+      const freshDrops: Post[] = [];
+      for (const item of candidates) {
+        const dropKey = item.externalId || item.id;
+        if (seenSet.has(item.id) || seenSet.has(dropKey) || existingSet.has(item.id) || existingSet.has(dropKey)) {
+          continue;
+        }
+        seenSet.add(item.id);
+        seenSet.add(dropKey);
+        existingSet.add(item.id);
+        existingSet.add(dropKey);
+        freshDrops.push(item);
+        if (freshDrops.length >= 2) break;
+      }
+      if (freshDrops.length === 0) return;
+
+      try {
+        localStorage.setItem(storageKey, JSON.stringify(Array.from(seenSet).slice(-160)));
+      } catch {
+        // ignore quota errors
+      }
+
+      if (feedFilterRef.current !== targetFilter) return;
+      setPosts((prev) => {
+        const prevKeys = new Set<string>();
+        prev.forEach((p) => {
+          prevKeys.add(p.id);
+          if (p.externalId) prevKeys.add(p.externalId);
+        });
+        const uniqueDrops = freshDrops.filter(
+          (d) => !prevKeys.has(d.id) && (!d.externalId || !prevKeys.has(d.externalId))
+        );
+        if (uniqueDrops.length === 0) return prev;
+        const nextList = [...prev];
+        if (uniqueDrops[0]) {
+          nextList.splice(Math.min(2, nextList.length), 0, uniqueDrops[0]);
+        }
+        if (uniqueDrops[1]) {
+          nextList.splice(Math.min(8, nextList.length), 0, uniqueDrops[1]);
+        }
+        homeFeedCacheRef.current[targetFilter] = {
+          ...homeFeedCacheRef.current[targetFilter],
+          posts: nextList,
+        };
+        return nextList;
+      });
+    } catch {
+      // silent background drop check
     }
   };
 
@@ -1776,15 +1969,82 @@ export default function App() {
             existingKeys.add(p.id);
             if (p.externalId) existingKeys.add(p.externalId);
           });
-          const uniqueIncoming: Post[] = [];
+          const uniqueBySource: Record<'youtube' | 'bilibili' | 'tiktok' | 'instagram' | 'facebook' | 'motherland', Post[]> = {
+            youtube: [],
+            bilibili: [],
+            tiktok: [],
+            instagram: [],
+            facebook: [],
+            motherland: [],
+          };
+          const fallbackBySource: Record<'youtube' | 'bilibili' | 'tiktok' | 'instagram' | 'facebook' | 'motherland', Post[]> = {
+            youtube: [],
+            bilibili: [],
+            tiktok: [],
+            instagram: [],
+            facebook: [],
+            motherland: [],
+          };
           for (const p of filtered) {
+            const srcKey: 'youtube' | 'bilibili' | 'tiktok' | 'instagram' | 'facebook' | 'motherland' =
+              p.source === 'youtube' || p.source === 'bilibili' || p.source === 'tiktok' || p.source === 'instagram' || p.source === 'facebook'
+                ? p.source
+                : 'motherland';
             const extKey = p.externalId || p.id;
             if (!existingKeys.has(p.id) && !existingKeys.has(extKey)) {
               existingKeys.add(p.id);
               existingKeys.add(extKey);
-              uniqueIncoming.push(p);
+              uniqueBySource[srcKey].push(p);
+            } else {
+              fallbackBySource[srcKey].push(p);
             }
           }
+
+          const hasFreshCore =
+            uniqueBySource.youtube.length +
+              uniqueBySource.bilibili.length +
+              uniqueBySource.tiktok.length +
+              uniqueBySource.instagram.length +
+              uniqueBySource.facebook.length >
+            0;
+          if (hasFreshCore) {
+            const coreKeys: Array<'youtube' | 'bilibili' | 'tiktok' | 'instagram' | 'facebook'> = [
+              'youtube',
+              'bilibili',
+              'tiktok',
+              'instagram',
+              'facebook',
+            ];
+            const freshCoreMax = Math.max(
+              ...coreKeys.map((k) => uniqueBySource[k].length),
+              1
+            );
+            const targetCycleDepth = Math.min(3, Math.max(2, freshCoreMax));
+            for (const k of coreKeys) {
+              if (uniqueBySource[k].length < targetCycleDepth && fallbackBySource[k].length > 0) {
+                for (let idx = 0; idx < fallbackBySource[k].length && uniqueBySource[k].length < targetCycleDepth; idx++) {
+                  const base = fallbackBySource[k][idx];
+                  const rotatedId = `${base.id}__c${targetPage}_${idx}`;
+                  if (!existingKeys.has(rotatedId)) {
+                    existingKeys.add(rotatedId);
+                    uniqueBySource[k].push({ ...base, id: rotatedId });
+                  }
+                }
+              }
+            }
+          }
+
+          const uniqueIncoming = interleaveStrictFivePlatforms<Post>({
+            youtube: uniqueBySource.youtube,
+            bilibili: uniqueBySource.bilibili,
+            tiktok: uniqueBySource.tiktok,
+            instagram: uniqueBySource.instagram,
+            facebook: uniqueBySource.facebook,
+            motherland: uniqueBySource.motherland,
+            limit: HOME_PAGE_SIZE,
+            getKey: (p) => p.id,
+            motherlandInterval: 5,
+          });
 
           if (uniqueIncoming.length > 0) {
             addedAny = true;
@@ -1794,13 +2054,10 @@ export default function App() {
               const seen = new Set<string>();
               prev.forEach((p) => {
                 seen.add(p.id);
-                if (p.externalId) seen.add(p.externalId);
               });
               const appendList = uniqueIncoming.filter((p) => {
-                const extKey = p.externalId || p.id;
-                if (seen.has(p.id) || seen.has(extKey)) return false;
+                if (seen.has(p.id)) return false;
                 seen.add(p.id);
-                seen.add(extKey);
                 return true;
               });
               const merged = [...prev, ...appendList];
@@ -1878,8 +2135,71 @@ export default function App() {
           appended = true;
           recordShownFeedIds('shorts', fetched.map((s) => s.youtubeId || s.id));
           setShorts((prev) => {
-            const existingIds = new Set(prev.map((s) => s.youtubeId || s.id));
-            const unique = fetched.filter((s) => !existingIds.has(s.youtubeId || s.id));
+            const existingIds = new Set(prev.map((s) => s.id));
+            const existingExt = new Set(prev.map((s) => s.youtubeId || s.id));
+            const uniqueBySource: Record<'youtube' | 'bilibili' | 'tiktok' | 'instagram' | 'facebook' | 'motherland', ShortVideo[]> = {
+              youtube: [],
+              bilibili: [],
+              tiktok: [],
+              instagram: [],
+              facebook: [],
+              motherland: [],
+            };
+            const fallbackBySource: Record<'youtube' | 'bilibili' | 'tiktok' | 'instagram' | 'facebook' | 'motherland', ShortVideo[]> = {
+              youtube: [],
+              bilibili: [],
+              tiktok: [],
+              instagram: [],
+              facebook: [],
+              motherland: [],
+            };
+            for (const s of fetched) {
+              const srcKey: 'youtube' | 'bilibili' | 'tiktok' | 'instagram' | 'facebook' | 'motherland' =
+                s.source === 'youtube' || s.source === 'bilibili' || s.source === 'tiktok' || s.source === 'instagram' || s.source === 'facebook'
+                  ? s.source
+                  : 'motherland';
+              const key = s.youtubeId || s.id;
+              if (!existingIds.has(s.id) && !existingExt.has(key)) {
+                existingIds.add(s.id);
+                existingExt.add(key);
+                uniqueBySource[srcKey].push(s);
+              } else {
+                fallbackBySource[srcKey].push(s);
+              }
+            }
+            const coreKeys: Array<'youtube' | 'bilibili' | 'tiktok' | 'instagram' | 'facebook'> = [
+              'youtube',
+              'bilibili',
+              'tiktok',
+              'instagram',
+              'facebook',
+            ];
+            const freshMax = Math.max(...coreKeys.map((k) => uniqueBySource[k].length), 0);
+            if (freshMax > 0) {
+              const targetDepth = Math.min(3, Math.max(2, freshMax));
+              for (const k of coreKeys) {
+                if (uniqueBySource[k].length < targetDepth && fallbackBySource[k].length > 0) {
+                  for (let idx = 0; idx < fallbackBySource[k].length && uniqueBySource[k].length < targetDepth; idx++) {
+                    const base = fallbackBySource[k][idx];
+                    const rotId = `${base.id}__c${targetPage}_${idx}`;
+                    if (!existingIds.has(rotId)) {
+                      existingIds.add(rotId);
+                      uniqueBySource[k].push({ ...base, id: rotId });
+                    }
+                  }
+                }
+              }
+            }
+            const unique = interleaveStrictFivePlatforms<ShortVideo>({
+              youtube: uniqueBySource.youtube,
+              bilibili: uniqueBySource.bilibili,
+              tiktok: uniqueBySource.tiktok,
+              instagram: uniqueBySource.instagram,
+              facebook: uniqueBySource.facebook,
+              motherland: uniqueBySource.motherland,
+              getKey: (s) => s.id,
+              motherlandInterval: 5,
+            });
             const merged = [...prev, ...unique];
             setShortsPlayerState((st) =>
               st.isOpen && !st.list.some((item) => item.isLive) ? { ...st, list: merged } : st
@@ -1948,6 +2268,38 @@ export default function App() {
   }, []);
   navigateToHomeRef.current = navigateToHome;
 
+  // Reset creator-drop cooldown whenever user adds/removes supported creators, and refresh immediately when Country changes
+  useEffect(() => {
+    const onSupportChanged = () => {
+      creatorDropsLastCheckedRef.current = 0;
+    };
+    window.addEventListener(SUPPORT_CHANGED_EVENT, onSupportChanged);
+    const unsubscribeCountry = subscribeUserCountryChange(() => {
+      rotateSessionSeed();
+      (['all', 'for_you'] as const).forEach((tab) => {
+        homeFeedCacheRef.current[tab] = {
+          posts: [],
+          page: 1,
+          hasMore: true,
+          ytCursor: '',
+          loadedOnce: false,
+        };
+      });
+      setVideoRefreshSignal((s) => s + 1);
+      lastAutoRefreshRef.current = Date.now();
+      if (feedFilterRef.current === 'all' || feedFilterRef.current === 'for_you') {
+        void loadPosts(feedFilterRef.current, true, { preserveExisting: false, silent: false });
+      }
+      void refreshHomeShorts({ preserveExisting: false });
+      void refreshHomeLive();
+      void refreshPeopleDiscovery(currentUserRef.current);
+    });
+    return () => {
+      window.removeEventListener(SUPPORT_CHANGED_EVENT, onSupportChanged);
+      unsubscribeCountry();
+    };
+  }, []);
+
   // Automatic Background Auto-Refresh (on app re-entry / focus + every 90s when not actively watching)
   useEffect(() => {
     const runSilentAutoRefresh = () => {
@@ -2008,21 +2360,10 @@ export default function App() {
     };
   }, [activeNav, shortsPlayerState.isOpen, activeWatchVideo, isWatchMinimized]);
 
-  // Automatically switch feeds to offline playable MP4s when data turns off, and restore online feeds on reconnect
+  // Track reconnect without wiping or interrupting already-loaded online video feeds
   useEffect(() => {
     if (!isOnline) {
       wasOfflineRef.current = true;
-      void Promise.all([
-        getOfflinePosts(),
-        getOfflineShorts(),
-        getOfflineLongVideos(),
-        getOfflineStories(),
-      ]).then(([offPosts, offShorts, offLong, offStories]) => {
-        if (offPosts.length > 0) setPosts(offPosts);
-        if (offShorts.length > 0) setShorts(offShorts);
-        if (offLong.length > 0) setLongVideos(offLong);
-        if (offStories.length > 0) setStories(offStories);
-      });
       return;
     }
     if (wasOfflineRef.current) {
@@ -2051,7 +2392,7 @@ export default function App() {
           void loadMorePosts(false);
         }
       },
-      { threshold: 0.01, rootMargin: '1800px' }
+      { threshold: 0.01, rootMargin: '3000px' }
     );
 
     observer.observe(sentinel);
@@ -2105,6 +2446,141 @@ export default function App() {
       window.scrollTo({ top: savedScrollRef.current, behavior: 'auto' });
     });
   };
+
+  const MAIN_SWIPE_TABS = ['home', 'shorts', 'books', 'movies', 'video', 'menu'] as const;
+  type MainSwipeTab = (typeof MAIN_SWIPE_TABS)[number];
+
+  const closeShortsForSectionSwitch = () => {
+    if (!shortsPlayerState.isOpen) return;
+    const closingList = shortsPlayerState.list || [];
+    const wasLiveSession = closingList.some((s) => Boolean(s.isLive));
+    if (closingList.length > 0) {
+      if (wasLiveSession) {
+        recordShownFeedIds('live', closingList.map((s) => s.youtubeId || s.id));
+        rotateSessionSeed();
+        void refreshHomeLive({ forceLoading: false });
+      } else {
+        markShortsConsumed(closingList.map((s) => s.youtubeId || s.id));
+        setShorts([]);
+        setShortsPage(1);
+        setShortsNextPageToken(null);
+        setShortsHasMore(true);
+        rotateSessionSeed();
+        void refreshHomeShorts({ forceLoading: false, preserveExisting: false });
+      }
+    }
+    setShortsPlayerState((prev) => ({ ...prev, isOpen: false }));
+    if (typeof window !== 'undefined' && /^\/shorts\//.test(window.location.pathname)) {
+      window.history.replaceState(null, '', '/');
+    }
+  };
+
+  const activateMainNavTab = (tab: NavTab, options?: { fromSwipe?: boolean }) => {
+    if (tab === 'shorts') {
+      const crossShortsExclude = getSectionExcludeIdsSet('shorts', false);
+      const latestUnsuppressed = filterPlayableVideos(filterUnsuppressed(shortsRef.current))
+        .filter(isEligibleShortVideo)
+        .filter((s) => !isIdInExclusionSet(crossShortsExclude, s.id, s.youtubeId));
+      if (!isOnline && latestUnsuppressed.length === 0) {
+        void getOfflineShorts().then((offList) => {
+          const chosen = offList.length > 0 ? offList : latestUnsuppressed;
+          openShortsPlayer(chosen, 0);
+        });
+        return;
+      }
+      openShortsPlayer(latestUnsuppressed, 0);
+      const reqSeq = ++shortsReqSeqRef.current;
+      shortsAbortRef.current?.abort();
+      const controller = new AbortController();
+      shortsAbortRef.current = controller;
+      setIsLoadingHomeShorts(true);
+      api
+        .getShorts(false, 1, 12, '', controller.signal)
+        .then((res) => {
+          if (controller.signal.aborted || reqSeq !== shortsReqSeqRef.current) return;
+          const nextExclude = getSectionExcludeIdsSet('shorts', false);
+          const fresh = filterPlayableVideos(filterUnsuppressed(res.shorts || []))
+            .filter(isEligibleShortVideo)
+            .filter((s) => !isIdInExclusionSet(nextExclude, s.id, s.youtubeId));
+          if (fresh.length > 0) {
+            setShorts(fresh);
+            setShortsPage(1);
+            setShortsNextPageToken(res.nextPageToken || null);
+            setShortsHasMore(res.hasMore !== false);
+            recordShownFeedIds('shorts', fresh.map((s) => s.youtubeId || s.id));
+            setShortsPlayerState((prev) =>
+              prev.isOpen && prev.list.length > 0
+                ? prev
+                : { isOpen: true, list: fresh, initialIndex: 0 }
+            );
+          }
+        })
+        .catch(() => {})
+        .finally(() => {
+          if (reqSeq === shortsReqSeqRef.current) {
+            setIsLoadingHomeShorts(false);
+          }
+        });
+      return;
+    }
+
+    if (shortsPlayerState.isOpen) {
+      closeShortsForSectionSwitch();
+    }
+
+    if (tab === 'video' && activeNav === 'video' && activeWatchVideo && !isWatchMinimized && !options?.fromSwipe) {
+      setIsWatchMinimized(true);
+      return;
+    }
+    if (tab === 'home') {
+      navigateToHome({
+        scrollMode: options?.fromSwipe
+          ? 'restore'
+          : activeNavRef.current === 'home'
+          ? 'top'
+          : 'restore',
+      });
+      return;
+    }
+    setActiveNav(tab);
+    if (tab === 'video') {
+      setVideoRefreshSignal((s) => s + 1);
+    } else if (tab === 'menu') {
+      refreshNotifications();
+      refreshUnreadMessages();
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    } else {
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+  };
+
+  useHorizontalSectionPager(
+    (dir) => {
+      const currentTab: MainSwipeTab | null = shortsPlayerState.isOpen
+        ? 'shorts'
+        : MAIN_SWIPE_TABS.includes(activeNav as MainSwipeTab)
+        ? (activeNav as MainSwipeTab)
+        : null;
+      if (!currentTab) return false;
+      const idx = MAIN_SWIPE_TABS.indexOf(currentTab);
+      const nextIdx = dir === 'next' ? idx + 1 : idx - 1;
+      return nextIdx >= 0 && nextIdx < MAIN_SWIPE_TABS.length;
+    },
+    (dir) => {
+      const currentTab: MainSwipeTab | null = shortsPlayerState.isOpen
+        ? 'shorts'
+        : MAIN_SWIPE_TABS.includes(activeNav as MainSwipeTab)
+        ? (activeNav as MainSwipeTab)
+        : null;
+      if (!currentTab) return false;
+      const idx = MAIN_SWIPE_TABS.indexOf(currentTab);
+      const nextIdx = dir === 'next' ? idx + 1 : idx - 1;
+      if (nextIdx < 0 || nextIdx >= MAIN_SWIPE_TABS.length) return false;
+      activateMainNavTab(MAIN_SWIPE_TABS[nextIdx], { fromSwipe: true });
+      return true;
+    },
+    true
+  );
 
   // Reactions & Post Actions
   const handleReact = async (postId: string, reaction: ReactionType) => {
@@ -2369,8 +2845,53 @@ export default function App() {
   const unreadNotificationsCount = currentUser ? notifications.filter((n) => !n.isRead).length : 0;
   const firstName = currentUser ? currentUser.displayName.split(' ')[0] || currentUser.username : 'Guest';
   const hasMiniPlayer = Boolean(
-    activeWatchVideo && (isWatchMinimized || activeNav !== 'video')
+    activeWatchVideo && activeNav !== 'ai' && (isWatchMinimized || activeNav !== 'video')
   );
+
+  const openAISection = () => {
+    if (activeNav !== 'ai') {
+      prevNavBeforeAIRef.current = activeNav;
+    }
+    pauseAllFeedAutoplay();
+    setAutoplaySuspended(true);
+    if (shortsPlayerState.isOpen) {
+      setShortsPlayerState((prev) => ({ ...prev, isOpen: false }));
+    }
+    if (activeWatchVideo && !isWatchMinimized) {
+      setIsWatchMinimized(true);
+    }
+    try {
+      document.querySelectorAll('video, audio').forEach((el) => {
+        const mediaEl = el as HTMLMediaElement;
+        if (typeof mediaEl.pause === 'function') mediaEl.pause();
+      });
+      document.querySelectorAll('iframe[src*="youtube.com"]').forEach((fr) => {
+        try {
+          (fr as HTMLIFrameElement).contentWindow?.postMessage(
+            '{"event":"command","func":"pauseVideo","args":""}',
+            '*'
+          );
+        } catch {
+          // ignore cross-origin postMessage failures
+        }
+      });
+      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+        window.speechSynthesis.cancel();
+      }
+      window.dispatchEvent(new CustomEvent('motherland-pause-all-media'));
+    } catch {
+      // ignore DOM pause errors
+    }
+    setActiveNav('ai');
+    window.scrollTo({ top: 0, behavior: 'auto' });
+  };
+
+  const closeAISection = () => {
+    const target = prevNavBeforeAIRef.current && prevNavBeforeAIRef.current !== 'ai'
+      ? prevNavBeforeAIRef.current
+      : 'home';
+    setActiveNav(target);
+  };
 
   // Render inline horizontal Small Video carousel inside Home feed (Facebook Reels muted swipe preview; tap opens with sound)
   const renderHomeShortsStrip = (offset = 0) => {
@@ -2484,7 +3005,7 @@ export default function App() {
           {peopleDiscovery.pendingRequests.map((req) => (
             <div
               key={`req-${req.id}`}
-              className="flex-shrink-0 w-[166px] rounded-2xl bg-[var(--bg-surface-alt)] border border-[var(--border-subtle)] overflow-hidden snap-start flex flex-col"
+              className="flex-shrink-0 w-[166px] rounded-2xl ml-glass ml-floating-tile overflow-hidden snap-start flex flex-col"
             >
               <button
                 type="button"
@@ -2513,9 +3034,19 @@ export default function App() {
               </button>
               <div className="p-2.5 flex-1 flex flex-col justify-between gap-2">
                 <div className="min-w-0">
-                  <p className="text-xs font-bold text-[var(--text-primary)] truncate">
-                    {req.sender.displayName}
-                  </p>
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <p className="text-xs font-bold text-[var(--text-primary)] truncate">
+                      {req.sender.displayName}
+                    </p>
+                    <SupportButton
+                      creatorId={req.sender.id}
+                      source="motherland"
+                      displayName={req.sender.displayName}
+                      username={req.sender.username}
+                      avatar={req.sender.avatar}
+                      size="xs"
+                    />
+                  </div>
                   <p className="text-[10px] text-[var(--accent-gold)] font-semibold truncate">
                     Sent friend request
                   </p>
@@ -2555,7 +3086,7 @@ export default function App() {
             return (
               <div
                 key={`sug-${person.id}`}
-                className="flex-shrink-0 w-[166px] rounded-2xl bg-[var(--bg-surface-alt)] border border-[var(--border-subtle)] overflow-hidden snap-start flex flex-col"
+                className="flex-shrink-0 w-[166px] rounded-2xl ml-glass ml-floating-tile overflow-hidden snap-start flex flex-col"
               >
                 <button
                   type="button"
@@ -2583,26 +3114,36 @@ export default function App() {
                   )}
                 </button>
                 <div className="p-2.5 flex-1 flex flex-col justify-between gap-2">
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setCreatorTarget({
-                        userId: person.id,
-                        displayName: person.displayName,
-                        username: person.username,
-                        avatar: person.avatar,
-                        source: 'motherland',
-                      })
-                    }
-                    className="min-w-0 text-left hover:opacity-85 cursor-pointer"
-                  >
-                    <p className="text-xs font-bold text-[var(--text-primary)] truncate hover:underline">
-                      {person.displayName}
-                    </p>
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setCreatorTarget({
+                            userId: person.id,
+                            displayName: person.displayName,
+                            username: person.username,
+                            avatar: person.avatar,
+                            source: 'motherland',
+                          })
+                        }
+                        className="text-xs font-bold text-[var(--text-primary)] truncate hover:underline text-left cursor-pointer"
+                      >
+                        {person.displayName}
+                      </button>
+                      <SupportButton
+                        creatorId={person.id}
+                        source="motherland"
+                        displayName={person.displayName}
+                        username={person.username}
+                        avatar={person.avatar}
+                        size="xs"
+                      />
+                    </div>
                     <p className="text-[10px] text-[var(--text-secondary)] truncate">
                       @{person.username}
                     </p>
-                  </button>
+                  </div>
                   <button
                     type="button"
                     disabled={isSent}
@@ -2647,7 +3188,7 @@ export default function App() {
             return (
               <div
                 key={`cr-${creator.source}-${creator.id}`}
-                className="flex-shrink-0 w-[166px] rounded-2xl bg-[var(--bg-surface-alt)] border border-[var(--border-subtle)] overflow-hidden snap-start flex flex-col"
+                className="flex-shrink-0 w-[166px] rounded-2xl ml-glass ml-floating-tile overflow-hidden snap-start flex flex-col"
               >
                 <button
                   type="button"
@@ -2699,73 +3240,57 @@ export default function App() {
                   </span>
                 </button>
                 <div className="p-2.5 flex-1 flex flex-col justify-between gap-2">
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setCreatorTarget({
-                        userId: creator.source === 'youtube' ? undefined : creator.id,
-                        channelId: creator.source === 'youtube' ? creator.id : undefined,
-                        displayName: creator.displayName,
-                        username: creator.username,
-                        avatar: creator.avatar,
-                        source: creator.source,
-                        subscriberCount: creator.followersCount
-                          ? `${creator.followersCount.toLocaleString()} followers`
-                          : undefined,
-                      })
-                    }
-                    className="min-w-0 text-left hover:opacity-85 cursor-pointer"
-                  >
-                    <p className="text-xs font-bold text-[var(--text-primary)] truncate hover:underline">
-                      {creator.displayName}
-                    </p>
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setCreatorTarget({
+                            userId: creator.source === 'youtube' ? undefined : creator.id,
+                            channelId: creator.source === 'youtube' ? creator.id : undefined,
+                            displayName: creator.displayName,
+                            username: creator.username,
+                            avatar: creator.avatar,
+                            source: creator.source,
+                            subscriberCount: creator.followersCount
+                              ? `${creator.followersCount.toLocaleString()} followers`
+                              : undefined,
+                          })
+                        }
+                        className="text-xs font-bold text-[var(--text-primary)] truncate hover:underline text-left cursor-pointer"
+                      >
+                        {creator.displayName}
+                      </button>
+                      <SupportButton
+                        creatorId={creator.id}
+                        source={creator.source}
+                        displayName={creator.displayName}
+                        username={creator.username}
+                        avatar={creator.avatar}
+                        channelId={creator.source === 'youtube' ? creator.id : undefined}
+                        externalSupported={isFollowingSocial}
+                        size="xs"
+                      />
+                    </div>
                     <p className="text-[10px] text-[var(--text-secondary)] truncate">
                       @{creator.username}
                     </p>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      if (!requireSignedIn()) return;
-                      try {
-                        const res = await api.toggleFollowCreator({
-                          creatorId: creator.id,
-                          source: creator.source,
-                          displayName: creator.displayName,
-                          username: creator.username,
-                          avatar: creator.avatar,
-                          channelId: creator.source === 'youtube' ? creator.id : undefined,
-                        });
-                        const nextMap: Record<string, boolean> = {};
-                        for (const c of res.creators || []) {
-                          if (c.username) nextMap[`${c.source}:${c.username}`] = true;
-                          if (c.creatorId) nextMap[`${c.source}:${c.creatorId}`] = true;
-                          if (c.displayName) nextMap[`${c.source}:${c.displayName}`] = true;
-                        }
-                        setFollowedSocialCreators(nextMap);
-                        void refreshCurrentUserCounts();
-                      } catch {
-                        // ignore transient error
-                      }
+                  </div>
+                  <SupportButton
+                    creatorId={creator.id}
+                    source={creator.source}
+                    displayName={creator.displayName}
+                    username={creator.username}
+                    avatar={creator.avatar}
+                    channelId={creator.source === 'youtube' ? creator.id : undefined}
+                    externalSupported={isFollowingSocial}
+                    onAfterToggle={() => {
+                      void syncFollowedCreatorsState();
+                      void refreshCurrentUserCounts();
                     }}
-                    className={`w-full min-h-[34px] rounded-xl text-[11px] font-bold flex items-center justify-center gap-1 ${
-                      isFollowingSocial
-                        ? 'ml-flame-box-active text-[var(--text-primary)]'
-                        : 'bg-[var(--accent-primary)] text-[var(--accent-primary-contrast)]'
-                    }`}
-                  >
-                    {isFollowingSocial ? (
-                      <>
-                        <UserCheck className="w-3.5 h-3.5" />
-                        <span>Following</span>
-                      </>
-                    ) : (
-                      <>
-                        <UserPlus className="w-3.5 h-3.5" />
-                        <span>Follow</span>
-                      </>
-                    )}
-                  </button>
+                    size="sm"
+                    className="w-full min-h-[34px] rounded-xl"
+                  />
                 </div>
               </div>
             );
@@ -2804,9 +3329,27 @@ export default function App() {
     );
   };
 
+  const isDedicatedPlatformView =
+    activeNav === 'youtube' ||
+    activeNav === 'ai' ||
+    activeNav === 'motherland_app' ||
+    activeNav === 'bilibili' ||
+    activeNav === 'tiktok' ||
+    activeNav === 'instagram' ||
+    activeNav === 'facebook';
+
+  const handleSelectPlatformFromRail = (platform: PlatformAppId) => {
+    setActiveNav(platform);
+    if (platform === 'youtube') {
+      setYtRefreshSignal((s) => s + 1);
+    } else {
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+  };
+
   return (
     <div className="min-h-screen w-full max-w-[100vw] overflow-x-clip ml-canvas-bg text-[var(--text-primary)] font-['Plus_Jakarta_Sans'] flex flex-col selection:bg-[var(--accent-primary)] selection:text-[var(--accent-primary-contrast)] transition-colors">
-      {/* Subtle Edge-Swipe Back Indicator */}
+      {/* Subtle Bidirectional Horizontal Swipe Back Indicator */}
       {edgeSwipePx > 14 && (
         <div
           className="fixed left-2 top-1/2 -translate-y-1/2 z-[70] w-10 h-10 rounded-full bg-[var(--accent-royal)] border border-[var(--accent-gold-border)] text-[var(--accent-gold)] flex items-center justify-center shadow-2xl pointer-events-none"
@@ -2818,14 +3361,25 @@ export default function App() {
           <ArrowLeft className="w-4 h-4" />
         </div>
       )}
+      {edgeSwipePx < -14 && (
+        <div
+          className="fixed right-2 top-1/2 -translate-y-1/2 z-[70] w-10 h-10 rounded-full bg-[var(--accent-royal)] border border-[var(--accent-gold-border)] text-[var(--accent-gold)] flex items-center justify-center shadow-2xl pointer-events-none"
+          style={{
+            transform: `translate(${-Math.min(44, Math.abs(edgeSwipePx) * 0.45)}px, -50%) scale(${Math.min(1.08, 0.75 + Math.abs(edgeSwipePx) / 160)})`,
+            opacity: Math.min(1, Math.abs(edgeSwipePx) / 50),
+          }}
+        >
+          <ArrowRight className="w-4 h-4" />
+        </div>
+      )}
 
-      {/* 1. Header (hidden inside full-screen YouTube experience) */}
-      {activeNav !== 'youtube' && (
+      {/* 1. Header (hidden inside full-screen YouTube, AI & dedicated platform views) */}
+      {!isDedicatedPlatformView && (
         <Header
           currentUser={currentUser}
           unreadNotifications={unreadNotificationsCount}
           unreadMessages={unreadMessagesCount + peopleDiscovery.pendingRequests.length}
-          isYouTubeActive={false}
+          activePlatform={null}
           isMotherlandLiveActive={activeNav === 'motherland_live'}
           onOpenNotifications={() => {
             if (requireSignedIn()) {
@@ -2849,10 +3403,7 @@ export default function App() {
             api.getCurrentUser().then((r) => r.user && setCurrentUser(r.user)).catch(() => {});
           }}
           onOpenAuth={() => setIsAuthOpen(true)}
-          onOpenYouTube={() => {
-            setActiveNav('youtube');
-            setYtRefreshSignal((s) => s + 1);
-          }}
+          onSelectPlatform={handleSelectPlatformFromRail}
           onOpenMotherlandLive={() => {
             setActiveNav('motherland_live');
             window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -2865,25 +3416,13 @@ export default function App() {
         />
       )}
 
-      {/* Automatic Offline Mode Banner (Hidden when Online, activates ONLY when Internet is Off) */}
-      {isOfflineModeActive && activeNav !== 'youtube' && (
-        <div
-          data-testid="auto-offline-banner"
-          className="w-full bg-amber-500/15 border-b border-amber-500/35 px-3 py-1.5 text-center text-[11px] font-bold text-amber-300 flex items-center justify-center gap-2"
-        >
-          <WifiOff className="w-3.5 h-3.5 shrink-0" />
-          <span>
-            অফলাইন মোড অটো চালু · {offlineVault.totalVideosCount}টি ভিডিও অফলাইনে রেডি
-          </span>
-        </div>
-      )}
-
       {/* Main Content Area */}
-      <main className={`flex-1 ${activeNav === 'youtube' ? 'pb-0' : hasMiniPlayer ? 'pb-40' : 'pb-24'}`}>
+      <main className={`flex-1 ${isDedicatedPlatformView ? 'pb-0' : hasMiniPlayer ? 'pb-40' : 'pb-24'}`}>
         {/* ========================================================= */}
         {/* TAB 1: HOME FEED (Persists across tab navigation!)        */}
         {/* ========================================================= */}
         <div className={activeNav === 'home' ? '' : 'hidden'}>
+          <SectionErrorBoundary sectionName="home">
           <PullToRefresh onRefresh={refreshAll} disabled={isRefreshing || activeNav !== 'home'}>
             <div className="max-w-6xl mx-auto px-2.5 sm:px-4 py-3.5 sm:py-4 grid grid-cols-1 lg:grid-cols-12 gap-5 w-full min-w-0">
               {/* Center Feed Column */}
@@ -2925,12 +3464,12 @@ export default function App() {
                         </button>
                       </div>
 
-                      <div className="mt-1.5 pt-1.5 border-t border-[var(--border-subtle)]/75 grid grid-cols-3 divide-x divide-[var(--border-subtle)]/70">
+                      <div className="mt-2 pt-2 border-t border-[var(--border-subtle)]/75 grid grid-cols-3 gap-1.5">
                         <button
                           type="button"
                           data-testid="composer-photo-btn"
                           onClick={() => setCreateModalState({ isOpen: true, initialMode: 'post' })}
-                          className="min-h-[36px] mx-0.5 rounded-lg hover:bg-[var(--bg-surface-alt)]/85 flex items-center justify-center gap-1.5 text-xs font-semibold tracking-[0.01em] text-[var(--text-primary)] transition-all active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]"
+                          className="min-h-[36px] rounded-xl ml-glass-chip flex items-center justify-center gap-1.5 text-xs font-semibold tracking-[0.01em] text-[var(--text-primary)] transition-all active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)] cursor-pointer"
                         >
                           <ImageIcon className="w-4 h-4 text-[var(--accent-primary)] flex-shrink-0" />
                           <span>Photo</span>
@@ -2942,7 +3481,7 @@ export default function App() {
                           onClick={() =>
                             setVideoPublishState({ isOpen: true, initialDestination: 'select' })
                           }
-                          className="min-h-[36px] mx-0.5 rounded-lg hover:bg-[var(--bg-surface-alt)]/85 flex items-center justify-center gap-1.5 text-xs font-semibold tracking-[0.01em] text-[var(--text-primary)] transition-all active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]"
+                          className="min-h-[36px] rounded-xl ml-glass-chip flex items-center justify-center gap-1.5 text-xs font-semibold tracking-[0.01em] text-[var(--text-primary)] transition-all active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)] cursor-pointer"
                         >
                           <Film className="w-4 h-4 text-[var(--accent-gold)] flex-shrink-0" />
                           <span>Video</span>
@@ -2952,7 +3491,7 @@ export default function App() {
                           type="button"
                           data-testid="composer-story-btn"
                           onClick={() => setCreateModalState({ isOpen: true, initialMode: 'story' })}
-                          className="min-h-[36px] mx-0.5 rounded-lg hover:bg-[var(--bg-surface-alt)]/85 flex items-center justify-center gap-1.5 text-xs font-semibold tracking-[0.01em] text-[var(--text-primary)] transition-all active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]"
+                          className="min-h-[36px] rounded-xl ml-glass-chip flex items-center justify-center gap-1.5 text-xs font-semibold tracking-[0.01em] text-[var(--text-primary)] transition-all active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)] cursor-pointer"
                         >
                           <PlusCircle className="w-4 h-4 text-rose-500 dark:text-rose-400 flex-shrink-0" />
                           <span>Story</span>
@@ -3006,7 +3545,7 @@ export default function App() {
 
                 {/* Feed Filter Tabs (All, For You, MOTHERLAND, Saved) */}
                 <div className="flex items-center justify-between gap-2 px-0.5">
-                  <div className="flex items-center gap-1 bg-[var(--bg-glass)] backdrop-blur-md p-1 rounded-xl border border-[var(--border-subtle)] overflow-x-auto no-scrollbar">
+                  <div className="flex items-center gap-1 ml-glass p-1 rounded-xl overflow-x-auto no-scrollbar">
                     {(
                       [
                         { key: 'all', label: 'All' },
@@ -3023,9 +3562,9 @@ export default function App() {
                           if (tab.key === 'saved' && !requireSignedIn()) return;
                           handleSelectFeedFilter(tab.key);
                         }}
-                        className={`min-h-[34px] px-3 py-1 rounded-lg text-xs font-bold whitespace-nowrap transition-all ${
+                        className={`min-h-[34px] px-3 py-1 rounded-lg text-xs font-bold whitespace-nowrap transition-all cursor-pointer ${
                           feedFilter === tab.key
-                            ? 'bg-[var(--accent-primary)] text-[var(--accent-primary-contrast)] shadow-sm'
+                            ? 'bg-[var(--accent-primary)] text-[var(--accent-primary-contrast)] border border-amber-300/40 shadow-sm'
                             : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
                         }`}
                       >
@@ -3041,7 +3580,7 @@ export default function App() {
                       setActiveNav('games');
                       window.scrollTo({ top: 0, behavior: 'auto' });
                     }}
-                    className="w-10 h-10 rounded-xl ml-glass hover:bg-[var(--bg-surface-alt)] border border-[var(--accent-primary-border)]/45 text-[var(--text-primary)] flex items-center justify-center transition-all active:scale-95 flex-shrink-0"
+                    className="w-10 h-10 rounded-xl ml-glass-icon text-[var(--text-primary)] flex items-center justify-center transition-all active:scale-95 flex-shrink-0 cursor-pointer"
                     title="BM Games"
                     aria-label="BM Games"
                   >
@@ -3050,10 +3589,7 @@ export default function App() {
                 </div>
 
               {/* Feed Stream with Interspersed Shorts Discovery Carousels */}
-              {(isFetchingInitialPosts ||
-                isLoadingHomePosts ||
-                isRefreshing ||
-                (!isMotherlandReady && (feedFilter === 'motherland' || feedFilter === 'saved'))) &&
+              {(isFetchingInitialPosts || isLoadingHomePosts || isRefreshing) &&
               posts.length === 0 ? (
                 <div className="space-y-4">
                   {[0, 1].map((idx) => (
@@ -3142,16 +3678,26 @@ export default function App() {
                           post={post}
                           currentUser={currentUser}
                           onReact={handleReact}
-                          onOpenComments={(id, ytId, meta) =>
+                          onOpenComments={(id, ytId, meta) => {
+                            setAutoplaySuspended(true);
                             setCommentsDrawerState({
                               isOpen: true,
                               postId: id,
                               youtubeVideoId: ytId,
                               source: meta?.source || post.source,
                               externalUrl: meta?.externalUrl || post.originalUrl || post.mediaUrl,
+                              originalUrl: meta?.originalUrl || post.originalUrl,
                               title: post.content.substring(0, 40),
-                            })
-                          }
+                              creatorId: meta?.creatorId || post.author?.id,
+                              creatorName: meta?.creatorName || post.author?.displayName,
+                              creatorUsername: meta?.creatorUsername || post.author?.username,
+                              creatorAvatar: meta?.creatorAvatar || post.author?.avatar,
+                              mediaType: meta?.mediaType || post.mediaType,
+                              videoUrl: meta?.videoUrl || post.mediaUrl,
+                              thumbnailUrl: meta?.thumbnailUrl || post.thumbnailUrl,
+                              startTime: meta?.startTime,
+                            });
+                          }}
                           onToggleSave={handleToggleSave}
                           onSharePost={handleSharePost}
                           onDeletePost={handleDeletePost}
@@ -3215,10 +3761,12 @@ export default function App() {
                       setVideoPublishState({ isOpen: true, initialDestination: 'select' });
                     }
                   }}
-                  className="w-full p-2.5 rounded-xl bg-[var(--accent-gold-soft)] hover:opacity-90 border border-[var(--accent-gold-border)] text-left flex items-center justify-between transition-colors"
+                  className="w-full p-2.5 rounded-xl ml-glass-chip text-left flex items-center justify-between transition-colors cursor-pointer"
                 >
                   <div className="flex items-center gap-2.5">
-                    <Film className="w-4 h-4 text-[var(--accent-gold)]" />
+                    <span className="w-8 h-8 rounded-lg ml-glass-icon flex items-center justify-center shrink-0">
+                      <Film className="w-4 h-4 text-[var(--accent-gold)]" />
+                    </span>
                     <div>
                       <span className="font-bold text-xs text-[var(--text-primary)] block">
                         Publish Video
@@ -3234,10 +3782,12 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => setActiveNav('video')}
-                  className="w-full p-2.5 rounded-xl bg-[var(--bg-surface-alt)] hover:opacity-90 border border-[var(--border-subtle)] text-left flex items-center justify-between transition-colors"
+                  className="w-full p-2.5 rounded-xl ml-glass-chip text-left flex items-center justify-between transition-colors cursor-pointer"
                 >
                   <div className="flex items-center gap-2.5">
-                    <PlaySquare className="w-4 h-4 text-[var(--accent-primary)]" />
+                    <span className="w-8 h-8 rounded-lg ml-glass-icon flex items-center justify-center shrink-0">
+                      <PlaySquare className="w-4 h-4 text-[var(--accent-primary)]" />
+                    </span>
                     <div>
                       <span className="font-bold text-xs text-[var(--text-primary)] block">
                         Video Theater
@@ -3254,10 +3804,12 @@ export default function App() {
                   type="button"
                   onClick={() => setIsSocialAppsOpen(true)}
                   data-testid="sidebar-marketplace-btn"
-                  className="w-full p-2.5 rounded-xl bg-[var(--bg-surface-alt)] hover:opacity-90 border border-[var(--border-subtle)] text-left flex items-center justify-between transition-colors"
+                  className="w-full p-2.5 rounded-xl ml-glass-chip text-left flex items-center justify-between transition-colors cursor-pointer"
                 >
                   <div className="flex items-center gap-2.5">
-                    <Compass className="w-4 h-4 text-[var(--accent-primary)]" />
+                    <span className="w-8 h-8 rounded-lg ml-glass-icon flex items-center justify-center shrink-0">
+                      <Compass className="w-4 h-4 text-[var(--accent-primary)]" />
+                    </span>
                     <div>
                       <span className="font-bold text-xs text-[var(--text-primary)] block">
                         Marketplace · Social Apps
@@ -3273,10 +3825,12 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => setActiveNav('youtube')}
-                  className="w-full p-2.5 rounded-xl bg-red-500/10 hover:bg-red-500/15 border border-red-500/20 text-left flex items-center justify-between transition-colors"
+                  className="w-full p-2.5 rounded-xl ml-glass-chip text-left flex items-center justify-between transition-colors cursor-pointer"
                 >
                   <div className="flex items-center gap-2.5">
-                    <Youtube className="w-4 h-4 text-[#FF0000]" />
+                    <span className="w-8 h-8 rounded-lg ml-glass-icon flex items-center justify-center shrink-0">
+                      <Youtube className="w-4 h-4 text-[#FF0000]" />
+                    </span>
                     <div>
                       <span className="font-bold text-xs text-[var(--text-primary)] block">
                         MOTHERLAND YouTube
@@ -3337,6 +3891,7 @@ export default function App() {
             </div>
             </div>
           </PullToRefresh>
+          </SectionErrorBoundary>
         </div>
 
         {/* Friends & People Discovery are integrated natively inside MOTHERLAND Messenger */}
@@ -3345,6 +3900,7 @@ export default function App() {
         {/* TAB 3: VIDEO (Persists exact state when hidden/Shorts!)   */}
         {/* ========================================================= */}
         <div className={activeNav === 'video' ? '' : 'hidden'}>
+          <SectionErrorBoundary sectionName="video" onBackToHome={() => navigateToHome({ scrollMode: 'restore' })}>
           <VideoSection
             currentUser={currentUser}
             isVisible={activeNav === 'video'}
@@ -3360,7 +3916,7 @@ export default function App() {
             onMinimizeWatch={() => setIsWatchMinimized(true)}
             onStageAnchorChange={setWatchAnchorElement}
             onUpNextChange={setUpNextWatchVideo}
-            onOpenComments={({ postId, youtubeVideoId, title, source, externalUrl }) =>
+            onOpenComments={({ postId, youtubeVideoId, title, source, externalUrl, creatorId, creatorName, creatorUsername, creatorAvatar, hasLiveTopStage }) =>
               setCommentsDrawerState({
                 isOpen: true,
                 postId,
@@ -3368,6 +3924,11 @@ export default function App() {
                 source,
                 externalUrl,
                 title,
+                creatorId,
+                creatorName,
+                creatorUsername,
+                creatorAvatar,
+                hasLiveTopStage,
               })
             }
             onOpenPlatformHub={() => setIsPlatformHubOpen(true)}
@@ -3387,12 +3948,14 @@ export default function App() {
             }}
             refreshSignal={videoRefreshSignal}
           />
+          </SectionErrorBoundary>
         </div>
 
         {/* ========================================================= */}
         {/* TAB 4: MENU HUB                                           */}
         {/* ========================================================= */}
         {activeNav === 'menu' && (
+          <SectionErrorBoundary sectionName="menu" onBackToHome={() => navigateToHome({ scrollMode: 'restore' })}>
           <MenuView
             currentUser={currentUser}
             theme={theme}
@@ -3451,12 +4014,14 @@ export default function App() {
             onOpenAuth={() => setIsAuthOpen(true)}
             onLogout={handleLogout}
           />
+          </SectionErrorBoundary>
         )}
 
         {/* ========================================================= */}
         {/* TAB 5: PROFILE                                            */}
         {/* ========================================================= */}
         {activeNav === 'profile' && (
+          <SectionErrorBoundary sectionName="profile" onBackToHome={() => navigateToHome({ scrollMode: 'restore' })}>
           <ProfileView
             currentUser={currentUser}
             userPosts={posts}
@@ -3471,6 +4036,15 @@ export default function App() {
                 youtubeVideoId: ytId,
                 source: meta?.source,
                 externalUrl: meta?.externalUrl,
+                originalUrl: meta?.originalUrl,
+                creatorId: meta?.creatorId,
+                creatorName: meta?.creatorName,
+                creatorUsername: meta?.creatorUsername,
+                creatorAvatar: meta?.creatorAvatar,
+                mediaType: meta?.mediaType,
+                videoUrl: meta?.videoUrl,
+                thumbnailUrl: meta?.thumbnailUrl,
+                startTime: meta?.startTime,
               })
             }
             onReact={handleReact}
@@ -3495,32 +4069,145 @@ export default function App() {
             onAccountDeleted={handleAccountDeleted}
             onSwitchAccount={handleSwitchAccount}
           />
+          </SectionErrorBoundary>
         )}
         {/* ========================================================= */}
         {/* TAB 6: MOTHERLAND YOUTUBE FULL EXPERIENCE                 */}
         {/* ========================================================= */}
         {activeNav === 'youtube' && (
+          <SectionErrorBoundary sectionName="youtube" onBackToHome={() => navigateToHome({ scrollMode: 'restore' })}>
           <YouTubeFullExperience
             onBackToMotherland={() => navigateToHome({ scrollMode: 'restore' })}
             refreshSignal={ytRefreshSignal}
           />
+          </SectionErrorBoundary>
         )}
+
+        {/* ========================================================= */}
+        {/* DEDICATED PLATFORM EXPERIENCES                            */}
+        {/* (Motherland -> YouTube -> Bilibili -> TikTok -> IG -> FB) */}
+        {/* ========================================================= */}
+        {(activeNav === 'motherland_app' ||
+          activeNav === 'bilibili' ||
+          activeNav === 'tiktok' ||
+          activeNav === 'instagram' ||
+          activeNav === 'facebook') &&
+          (() => {
+            const sharedPlatformProps = {
+              currentUser,
+              stories,
+              shorts,
+              onBackToSuperApp: () => navigateToHome({ scrollMode: 'restore' }),
+              onSelectPlatform: handleSelectPlatformFromRail,
+              onOpenAuth: () => setIsAuthOpen(true),
+              onOpenCreate: (mode: 'menu' | 'post' | 'story' | 'short' = 'menu') => {
+                if (requireSignedIn()) {
+                  setCreateModalState({ isOpen: true, initialMode: mode });
+                }
+              },
+              onOpenVideoPublish: () => {
+                if (requireSignedIn()) {
+                  setVideoPublishState({ isOpen: true, initialDestination: 'select' });
+                }
+              },
+              onOpenMessages: () => {
+                if (requireSignedIn()) {
+                  refreshUnreadMessages();
+                  setMessagesInitialTab('chats');
+                  setIsMessagesOpen(true);
+                }
+              },
+              isCommentsOpen: commentsDrawerState.isOpen,
+              onOpenComments: (meta: {
+                postId?: string;
+                youtubeVideoId?: string;
+                source?: PlatformSource;
+                externalUrl?: string;
+                originalUrl?: string;
+                title?: string;
+                creatorId?: string;
+                creatorName?: string;
+                creatorUsername?: string;
+                creatorAvatar?: string;
+                mediaType?: 'image' | 'video' | 'none' | 'text';
+                videoUrl?: string;
+                thumbnailUrl?: string;
+                startTime?: number;
+                hasLiveTopStage?: boolean;
+              }) =>
+                setCommentsDrawerState({
+                  isOpen: true,
+                  ...meta,
+                }),
+              onOpenCreator: (c: {
+                id: string;
+                name: string;
+                username?: string;
+                avatar?: string;
+                source?: PlatformSource;
+                channelId?: string;
+              }) =>
+                setCreatorTarget({
+                  userId: c.id,
+                  displayName: c.name,
+                  username: c.username,
+                  avatar: c.avatar,
+                  source: c.source || 'motherland',
+                  channelId: c.channelId || c.id,
+                }),
+              onOpenShortsPlayer: (list: ShortVideo[], initialIndex: number) =>
+                openShortsPlayer(list, initialIndex),
+              onReact: handleReact,
+              onToggleSave: handleToggleSave,
+              onSharePost: handleSharePost,
+              onDeletePost: handleDeletePost,
+              onEditPost: handleEditPost,
+              onReportPost: handleReportPost,
+              onBlockUser: handleBlockUser,
+            };
+
+            const node =
+              activeNav === 'motherland_app' ? (
+                <MotherlandNativeAppView {...sharedPlatformProps} />
+              ) : activeNav === 'bilibili' ? (
+                <BilibiliAppView {...sharedPlatformProps} />
+              ) : activeNav === 'tiktok' ? (
+                <TikTokAppView {...sharedPlatformProps} />
+              ) : activeNav === 'instagram' ? (
+                <InstagramAppView {...sharedPlatformProps} />
+              ) : (
+                <FacebookAppView {...sharedPlatformProps} />
+              );
+
+            return (
+              <SectionErrorBoundary
+                key={activeNav}
+                sectionName={activeNav}
+                onBackToHome={() => navigateToHome({ scrollMode: 'restore' })}
+              >
+                {node}
+              </SectionErrorBoundary>
+            );
+          })()}
 
         {/* ========================================================= */}
         {/* TAB 7: MOTHERLAND LIVE (LIVE TV, MOVIES & DRAMA)          */}
         {/* ========================================================= */}
         {activeNav === 'motherland_live' && (
+          <SectionErrorBoundary sectionName="motherland_live" onBackToHome={() => navigateToHome({ scrollMode: 'restore' })}>
           <MotherlandLiveView
             currentUser={currentUser}
             onBack={() => navigateToHome({ scrollMode: 'restore' })}
             onOpenAuth={() => setIsAuthOpen(true)}
           />
+          </SectionErrorBoundary>
         )}
 
         {/* ========================================================= */}
         {/* TAB 8: MOTHERLAND GAMES HUB (BM GAMES)                    */}
         {/* ========================================================= */}
         {activeNav === 'games' && (
+          <SectionErrorBoundary sectionName="games" onBackToHome={() => navigateToHome({ scrollMode: 'restore' })}>
           <GamesHubView
             currentUser={currentUser}
             sendWsEvent={sendWsEvent}
@@ -3549,20 +4236,29 @@ export default function App() {
             onBack={() => navigateToHome({ scrollMode: 'restore' })}
             onRequireAuth={() => setIsAuthOpen(true)}
           />
+          </SectionErrorBoundary>
         )}
 
         {/* ========================================================= */}
         {/* TAB 9: BOOKS, LITERATURE & EDUCATION HUB                  */}
         {/* ========================================================= */}
         {activeNav === 'books' && (
-          <BooksAppView onBack={() => navigateToHome({ scrollMode: 'restore' })} />
+          <SectionErrorBoundary sectionName="books" onBackToHome={() => navigateToHome({ scrollMode: 'restore' })}>
+            <BooksAppView onBack={() => navigateToHome({ scrollMode: 'restore' })} />
+          </SectionErrorBoundary>
         )}
 
         {/* ========================================================= */}
         {/* TAB 10: MOVIES, DRAMA & WEB SERIES HUB                    */}
         {/* ========================================================= */}
         {activeNav === 'movies' && (
-          <MoviesAppView onBack={() => navigateToHome({ scrollMode: 'restore' })} />
+          <SectionErrorBoundary sectionName="movies" onBackToHome={() => navigateToHome({ scrollMode: 'restore' })}>
+            <MoviesAppView
+              onBack={() => navigateToHome({ scrollMode: 'restore' })}
+              currentUser={currentUser}
+              onOpenAuth={() => setIsAuthOpen(true)}
+            />
+          </SectionErrorBoundary>
         )}
       </main>
 
@@ -3576,8 +4272,10 @@ export default function App() {
         }
         isMinimized={isWatchMinimized}
         isFullWatchVisible={activeNav === 'video' && !isWatchMinimized}
+        isCommentsOpen={commentsDrawerState.isOpen}
         isPausedByOverlay={
           shortsPlayerState.isOpen ||
+          activeNav === 'ai' ||
           activeNav === 'youtube' ||
           activeNav === 'games' ||
           activeNav === 'motherland_live' ||
@@ -3607,76 +4305,10 @@ export default function App() {
       />
 
       {/* 2. Bottom Navigation */}
-      {activeNav !== 'youtube' && (
+      {!isDedicatedPlatformView && (
         <BottomNav
           activeTab={shortsPlayerState.isOpen ? 'shorts' : activeNav}
-          onTabChange={(tab) => {
-            if (tab === 'shorts') {
-              const crossShortsExclude = getSectionExcludeIdsSet('shorts', false);
-              const latestUnsuppressed = filterPlayableVideos(filterUnsuppressed(shortsRef.current))
-                .filter(isEligibleShortVideo)
-                .filter((s) => !isIdInExclusionSet(crossShortsExclude, s.id, s.youtubeId));
-              if (!isOnline) {
-                void getOfflineShorts().then((offList) => {
-                  const chosen = offList.length > 0 ? offList : latestUnsuppressed;
-                  openShortsPlayer(chosen, 0);
-                });
-                return;
-              }
-              openShortsPlayer(latestUnsuppressed, 0);
-              const reqSeq = ++shortsReqSeqRef.current;
-              shortsAbortRef.current?.abort();
-              const controller = new AbortController();
-              shortsAbortRef.current = controller;
-              setIsLoadingHomeShorts(true);
-              api
-                .getShorts(false, 1, 12, '', controller.signal)
-                .then((res) => {
-                  if (controller.signal.aborted || reqSeq !== shortsReqSeqRef.current) return;
-                  const nextExclude = getSectionExcludeIdsSet('shorts', false);
-                  const fresh = filterPlayableVideos(filterUnsuppressed(res.shorts || []))
-                    .filter(isEligibleShortVideo)
-                    .filter((s) => !isIdInExclusionSet(nextExclude, s.id, s.youtubeId));
-                  if (fresh.length > 0) {
-                    setShorts(fresh);
-                    setShortsPage(1);
-                    setShortsNextPageToken(res.nextPageToken || null);
-                    setShortsHasMore(res.hasMore !== false);
-                    recordShownFeedIds('shorts', fresh.map((s) => s.youtubeId || s.id));
-                    setShortsPlayerState((prev) =>
-                      prev.isOpen && prev.list.length > 0
-                        ? prev
-                        : { isOpen: true, list: fresh, initialIndex: 0 }
-                    );
-                  }
-                })
-                .catch(() => {})
-                .finally(() => {
-                  if (reqSeq === shortsReqSeqRef.current) {
-                    setIsLoadingHomeShorts(false);
-                  }
-                });
-              return;
-            }
-            if (tab === 'video' && activeNav === 'video' && activeWatchVideo && !isWatchMinimized) {
-              setIsWatchMinimized(true);
-              return;
-            }
-            if (tab === 'home') {
-              navigateToHome({ scrollMode: activeNavRef.current === 'home' ? 'top' : 'restore' });
-              return;
-            }
-            setActiveNav(tab);
-            if (tab === 'video') {
-              setVideoRefreshSignal((s) => s + 1);
-            } else if (tab === 'menu') {
-              refreshNotifications();
-              refreshUnreadMessages();
-              window.scrollTo({ top: 0, behavior: 'smooth' });
-            } else {
-              window.scrollTo({ top: 0, behavior: 'smooth' });
-            }
-          }}
+          onTabChange={(tab) => activateMainNavTab(tab)}
           onOpenCreate={() => {
             if (requireSignedIn()) {
               setCreateModalState({ isOpen: true, initialMode: 'menu' });
@@ -3684,6 +4316,20 @@ export default function App() {
           }}
         />
       )}
+
+      {/* Floating Tiny Icon-Only MOTHERLAND AI Emblem above MENU button */}
+      {!isDedicatedPlatformView && !shortsPlayerState.isOpen && (
+        <MotherlandAILogo onClick={openAISection} />
+      )}
+
+      {/* Full Dedicated MOTHERLAND Master AI Section */}
+      <SectionErrorBoundary sectionName="ai" onBackToHome={closeAISection}>
+        <MotherlandAIWorkspace
+          isOpen={isAIOpen}
+          onClose={closeAISection}
+          currentUser={currentUser}
+        />
+      </SectionErrorBoundary>
 
       {/* 3. Create Hub Modal */}
       {currentUser && (
@@ -3749,14 +4395,18 @@ export default function App() {
         return (
           <ShortsPlayerModal
             isOpen={shortsPlayerState.isOpen}
+            isCommentsOpen={commentsDrawerState.isOpen}
             shorts={shortsPlayerState.list}
             initialIndex={shortsPlayerState.initialIndex}
             onClose={closeShortsPlayer}
+            onHorizontalSwipe={(dir) => {
+              activateMainNavTab(dir === 'next' ? 'books' : 'home', { fromSwipe: true });
+            }}
             onLoadMore={isLiveShortsSession ? undefined : handleLoadMoreShorts}
             isLoadingMore={isLiveShortsSession ? false : isLoadingMoreShorts}
             hasMoreShorts={isLiveShortsSession ? false : shortsHasMore}
             exhaustedNotice={isLiveShortsSession ? '' : shortsExhaustedNotice}
-            onOpenComments={({ postId, youtubeVideoId, title, source, externalUrl }) =>
+            onOpenComments={({ postId, youtubeVideoId, title, source, externalUrl, creatorId, creatorName, creatorUsername, creatorAvatar, hasLiveTopStage }) =>
               setCommentsDrawerState({
                 isOpen: true,
                 postId,
@@ -3764,6 +4414,11 @@ export default function App() {
                 source,
                 externalUrl,
                 title,
+                creatorId,
+                creatorName,
+                creatorUsername,
+                creatorAvatar,
+                hasLiveTopStage,
               })
             }
             onOpenCreator={(target) => setCreatorTarget(target)}
@@ -3783,7 +4438,17 @@ export default function App() {
         youtubeVideoId={commentsDrawerState.youtubeVideoId}
         source={commentsDrawerState.source}
         externalUrl={commentsDrawerState.externalUrl}
+        originalUrl={commentsDrawerState.originalUrl}
         title={commentsDrawerState.title}
+        creatorId={commentsDrawerState.creatorId}
+        creatorName={commentsDrawerState.creatorName}
+        creatorUsername={commentsDrawerState.creatorUsername}
+        creatorAvatar={commentsDrawerState.creatorAvatar}
+        mediaType={commentsDrawerState.mediaType}
+        videoUrl={commentsDrawerState.videoUrl}
+        thumbnailUrl={commentsDrawerState.thumbnailUrl}
+        startTime={commentsDrawerState.startTime}
+        hasLiveTopStage={commentsDrawerState.hasLiveTopStage}
         currentUser={currentUser}
         onOpenAuth={() => setIsAuthOpen(true)}
         onOpenCreator={(c) =>
@@ -3834,6 +4499,7 @@ export default function App() {
       <PlatformHubModal
         isOpen={isPlatformHubOpen}
         onClose={() => setIsPlatformHubOpen(false)}
+        isOwner={currentUser?.role === 'owner'}
         adapters={adapters}
         youtubeStatus={youtubeStatus}
         onKeyUpdated={bootstrapApp}

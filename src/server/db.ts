@@ -24,6 +24,7 @@ import {
   parseDeviceName,
 } from './persistence';
 import { DomainPartitionManager } from './domainStorage';
+import { getCountryTranslationLang } from '../services/countryCatalog.ts';
 import type {
   UserProfile,
   UserPrivacySettings,
@@ -916,7 +917,13 @@ export class MotherlandDatabase {
         ...user.privacy,
       },
       notificationPrefs: isSelf ? { ...defaultNotifPrefs, ...(user.notificationPrefs || {}) } : undefined,
-      translationPrefs: isSelf ? { enabled: true, targetLang: 'bn', ...(user.translationPrefs || {}) } : undefined,
+      translationPrefs: isSelf
+        ? {
+            enabled: true,
+            targetLang: getCountryTranslationLang(user.country),
+            ...(user.translationPrefs || {}),
+          }
+        : undefined,
       dataSaver: isSelf ? Boolean(user.dataSaver) : undefined,
       lastActiveAt: showLastSeen ? user.lastActiveAt || user.updatedAt : undefined,
       socialLinks: user.socialLinks,
@@ -1334,12 +1341,21 @@ export class MotherlandDatabase {
     const reactions = this.getPostReactions(post.id);
     const userReaction = userId ? this.getUserReaction(post.id, userId) : undefined;
     const isSaved = userId ? this.isPostSaved(post.id, userId) : false;
+    const localCommentsCount = (this.data.postComments[post.id] || []).length;
+    const isExternal = Boolean(post.source && post.source !== 'motherland');
 
     return {
       ...post,
       stats: {
         ...post.stats,
-        likes: reactions.length > 0 ? reactions.length : post.stats?.likes || 0,
+        likes: isExternal
+          ? Math.max(0, Number(post.stats?.likes || 0)) + reactions.length
+          : reactions.length > 0
+            ? reactions.length
+            : post.stats?.likes || 0,
+        comments: isExternal
+          ? Math.max(0, Number(post.stats?.comments || 0)) + localCommentsCount
+          : Math.max(localCommentsCount, Number(post.stats?.comments || 0)),
       },
       userInteractions: {
         isLiked: Boolean(userReaction),

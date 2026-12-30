@@ -4,6 +4,12 @@ import type { PlatformSource, Story, UserProfile } from '../types';
 import { useBackHandler } from '../hooks/useBackNavigation';
 import { FireLikeIcon } from './fire/MotherlandIcons';
 import { filterPlayableVideos, markBrokenVideo } from '../services/brokenVideoGuard';
+import { unwrapDirectMediaUrl } from '../services/standaloneSocialFeedService';
+import {
+  clearVideoStallRecovery,
+  handleVideoStallOrWait,
+  isVideoRecoveringStall,
+} from '../utils/videoStallRecovery';
 
 interface StoriesBarProps {
   currentUser: UserProfile | null;
@@ -190,7 +196,7 @@ export const StoriesBar: React.FC<StoriesBarProps> = ({
         className="w-full overflow-x-auto py-2 px-1 no-scrollbar touch-pan-xy flex items-stretch gap-2.5"
       >
         {/* Add Story / Own Story Card */}
-        <div className="flex-shrink-0 w-[94px] sm:w-[104px] h-[146px] sm:h-[160px] rounded-2xl overflow-hidden ml-glass border border-[var(--border-subtle)] flex flex-col relative group shadow-sm">
+        <div className="flex-shrink-0 w-[94px] sm:w-[104px] h-[146px] sm:h-[160px] rounded-2xl overflow-hidden ml-glass ml-floating-tile flex flex-col relative group">
           {ownStory ? (
             <button
               type="button"
@@ -269,7 +275,7 @@ export const StoriesBar: React.FC<StoriesBarProps> = ({
                 )}
               </div>
               <div className="relative flex-1 bg-[var(--bg-surface)] flex flex-col items-center justify-end pb-2 px-1.5 border-t border-[var(--border-subtle)]">
-                <span className="absolute -top-4 w-8 h-8 rounded-full bg-[var(--accent-primary)] text-[var(--accent-primary-contrast)] flex items-center justify-center shadow-md border-2 border-[var(--bg-surface-solid)]">
+                <span className="absolute -top-4 w-8 h-8 rounded-full bg-[var(--accent-primary)] text-[var(--accent-primary-contrast)] flex items-center justify-center shadow-md border-2 border-amber-300/70">
                   <Plus className="w-4 h-4 stroke-[3px]" />
                 </span>
                 <span className="text-[11px] font-bold text-[var(--text-primary)] truncate max-w-full text-center">
@@ -285,7 +291,7 @@ export const StoriesBar: React.FC<StoriesBarProps> = ({
               onClick={onCreateStory}
               aria-label="Create another story"
               title="Add Story"
-              className="absolute top-2 right-2 w-7 h-7 rounded-full bg-[var(--accent-primary)] text-white flex items-center justify-center shadow-md border border-white/40 z-10"
+              className="absolute top-2 right-2 w-7 h-7 rounded-full ml-glass-icon-dark text-white flex items-center justify-center shadow-md z-10 cursor-pointer"
             >
               <Plus className="w-3.5 h-3.5 stroke-[3px]" />
             </button>
@@ -318,7 +324,7 @@ export const StoriesBar: React.FC<StoriesBarProps> = ({
                 setSelectedStoryIndex(idx !== -1 ? idx : 0);
                 setProgress(0);
               }}
-              className="flex-shrink-0 w-[94px] sm:w-[104px] h-[146px] sm:h-[160px] rounded-2xl overflow-hidden relative group focus:outline-none border border-[var(--border-subtle)] shadow-sm text-left bg-black"
+              className="flex-shrink-0 w-[94px] sm:w-[104px] h-[146px] sm:h-[160px] rounded-2xl overflow-hidden relative group focus:outline-none ml-floating-tile text-left bg-black"
             >
               {story.thumbnailUrl || story.mediaType !== 'video' ? (
                 story.thumbnailUrl || story.mediaUrl || story.userAvatar ? (
@@ -389,9 +395,9 @@ export const StoriesBar: React.FC<StoriesBarProps> = ({
           <button
             type="button"
             onClick={onCreateStory}
-            className="flex-shrink-0 w-[136px] sm:w-[152px] h-[146px] sm:h-[160px] rounded-2xl border border-dashed border-[var(--border-strong)] bg-[var(--bg-surface)]/70 p-3 flex flex-col items-center justify-center text-center gap-1.5 hover:border-[var(--accent-primary-border)] transition-colors"
+            className="flex-shrink-0 w-[136px] sm:w-[152px] h-[146px] sm:h-[160px] rounded-2xl ml-glass ml-floating-tile p-3 flex flex-col items-center justify-center text-center gap-1.5 cursor-pointer"
           >
-            <div className="w-9 h-9 rounded-xl bg-[var(--bg-surface-alt)] flex items-center justify-center text-[var(--accent-primary)]">
+            <div className="w-9 h-9 rounded-xl ml-glass-icon flex items-center justify-center text-[var(--accent-primary)]">
               <Plus className="w-5 h-5" />
             </div>
             <p className="text-[11px] font-bold text-[var(--text-primary)] leading-tight">
@@ -507,7 +513,7 @@ export const StoriesBar: React.FC<StoriesBarProps> = ({
                         vid.play().catch(() => {});
                       }
                     }}
-                    className="w-11 h-11 rounded-xl bg-black/50 text-white flex items-center justify-center border border-white/15"
+                    className="w-10 h-10 rounded-xl ml-glass-icon-dark text-white flex items-center justify-center cursor-pointer"
                     aria-label={isStoryMuted ? 'Unmute story sound' : 'Mute story sound'}
                     title={isStoryMuted ? 'Unmute sound' : 'Mute sound'}
                   >
@@ -520,7 +526,7 @@ export const StoriesBar: React.FC<StoriesBarProps> = ({
                     target="_blank"
                     rel="noopener noreferrer"
                     onClick={(e) => e.stopPropagation()}
-                    className="w-11 h-11 rounded-xl bg-black/50 text-white flex items-center justify-center border border-white/15"
+                    className="w-10 h-10 rounded-xl ml-glass-icon-dark text-white flex items-center justify-center"
                     aria-label="Open on original platform"
                     title="Open original profile"
                   >
@@ -535,7 +541,7 @@ export const StoriesBar: React.FC<StoriesBarProps> = ({
                       onDeleteStory(currentStory.id);
                       setSelectedStoryIndex(null);
                     }}
-                    className="w-11 h-11 rounded-xl bg-black/50 text-red-400 flex items-center justify-center"
+                    className="w-10 h-10 rounded-xl ml-glass-icon-dark text-red-400 flex items-center justify-center cursor-pointer"
                     title="Delete Story"
                   >
                     <Trash2 className="w-4 h-4" />
@@ -548,7 +554,7 @@ export const StoriesBar: React.FC<StoriesBarProps> = ({
                     setSelectedStoryIndex(null);
                   }}
                   aria-label="Close story viewer"
-                  className="w-11 h-11 rounded-xl bg-black/50 text-white flex items-center justify-center"
+                  className="w-10 h-10 rounded-xl ml-glass-icon-dark text-white flex items-center justify-center cursor-pointer"
                 >
                   <X className="w-5 h-5" />
                 </button>
@@ -568,7 +574,7 @@ export const StoriesBar: React.FC<StoriesBarProps> = ({
                   <video
                     ref={storyVideoRef}
                     key={currentStory.id}
-                    src={currentStory.mediaUrl}
+                    src={unwrapDirectMediaUrl(currentStory.mediaUrl) || currentStory.mediaUrl}
                     autoPlay
                     playsInline
                     loop
@@ -582,7 +588,7 @@ export const StoriesBar: React.FC<StoriesBarProps> = ({
                       });
                       handleNext();
                     }}
-                    onLoadedMetadata={(e) => {
+                    onLoadedData={(e) => {
                       if (e.currentTarget.videoWidth === 0 && e.currentTarget.videoHeight === 0) {
                         markBrokenVideo({
                           id: currentStory.id,
@@ -593,6 +599,15 @@ export const StoriesBar: React.FC<StoriesBarProps> = ({
                         handleNext();
                       }
                     }}
+                    onWaiting={(e) => handleVideoStallOrWait(e.currentTarget, { isExpectedPlaying: () => !isPaused })}
+                    onStalled={(e) => handleVideoStallOrWait(e.currentTarget, { isExpectedPlaying: () => !isPaused })}
+                    onPlaying={(e) => clearVideoStallRecovery(e.currentTarget)}
+                    onPause={(e) => {
+                      if (isVideoRecoveringStall(e.currentTarget)) return;
+                      clearVideoStallRecovery(e.currentTarget);
+                    }}
+                    onEnded={(e) => clearVideoStallRecovery(e.currentTarget)}
+                    onTimeUpdate={(e) => clearVideoStallRecovery(e.currentTarget)}
                     className="w-full h-full object-contain"
                   />
                 ) : null
@@ -677,7 +692,7 @@ export const StoriesBar: React.FC<StoriesBarProps> = ({
                     setTimeout(() => setReplySentNotice(false), 1800);
                   }
                 }}
-                className="w-9 h-9 rounded-xl bg-[#2B8A86] text-[#F8F4EC] flex items-center justify-center"
+                className="w-9 h-9 rounded-xl ml-glass-icon-dark text-emerald-300 flex items-center justify-center cursor-pointer"
               >
                 <Send className="w-4 h-4" />
               </button>
@@ -690,10 +705,10 @@ export const StoriesBar: React.FC<StoriesBarProps> = ({
                   }))
                 }
                 aria-label="Fire Like Story"
-                className={`w-9 h-9 rounded-xl flex items-center justify-center transition-all ${
+                className={`w-9 h-9 rounded-xl ml-glass-icon-dark flex items-center justify-center transition-all cursor-pointer ${
                   likedStories[currentStory.id]
-                    ? 'text-orange-400 bg-orange-500/20 border border-orange-400/50'
-                    : 'text-white/80 bg-[#162846]'
+                    ? 'text-orange-400 ring-1 ring-orange-400/60'
+                    : 'text-white/80'
                 }`}
               >
                 <FireLikeIcon size={18} active={Boolean(likedStories[currentStory.id])} />

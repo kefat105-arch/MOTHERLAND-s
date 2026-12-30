@@ -3,7 +3,6 @@ import { Flame, ChevronRight, Loader2, RefreshCw, VolumeX, Youtube, Music2, Came
 import type { ShortVideo } from '../types';
 import { TranslatableText } from './common/ExpandableTranslatableText';
 import {
-  useOfflineConnectivity,
   useOfflineMediaSrc,
 } from '../services/offlineVideoEngine';
 import { buildYouTubeEmbedUrl } from '../utils/youtubePlayerBridge';
@@ -12,8 +11,14 @@ import {
   pauseAllFeedAutoplay,
   registerAutoplayCandidate,
 } from '../utils/feedAutoplayCoordinator';
-import { warmVideoStreamFast } from '../utils/instantVideoPreloader';
+import { warmVideoStreamFast, yieldPrewarmForActivePlayback } from '../utils/instantVideoPreloader';
 import { markBrokenVideo } from '../services/brokenVideoGuard';
+import { unwrapDirectMediaUrl } from '../services/standaloneSocialFeedService';
+import {
+  clearVideoStallRecovery,
+  handleVideoStallOrWait,
+  isVideoRecoveringStall,
+} from '../utils/videoStallRecovery';
 
 interface HomeShortsCarouselProps {
   offset: number;
@@ -27,7 +32,6 @@ interface HomeShortsCarouselProps {
 interface ShortPreviewCardProps {
   short: ShortVideo;
   isActivePreview: boolean;
-  isOnline: boolean;
   cardRef: (el: HTMLButtonElement | null) => void;
   onClick: () => void;
 }
@@ -35,7 +39,6 @@ interface ShortPreviewCardProps {
 const ShortPreviewCard: React.FC<ShortPreviewCardProps> = ({
   short,
   isActivePreview,
-  isOnline,
   cardRef,
   onClick,
 }) => {
@@ -47,14 +50,25 @@ const ShortPreviewCard: React.FC<ShortPreviewCardProps> = ({
   );
 
   const isYouTube = Boolean(short.youtubeId && (short.source === 'youtube' || !short.videoUrl) && !resolvedVideo.startsWith('blob:'));
-  const nativeVideoSrc = resolvedVideo || (!isYouTube ? short.videoUrl : '');
+  const lockedSrcRef = useRef<{ id: string; url: string } | null>(null);
+  const nativeVideoSrc = (() => {
+    if (isYouTube) return '';
+    if (lockedSrcRef.current && lockedSrcRef.current.id === short.id) {
+      return lockedSrcRef.current.url;
+    }
+    const rawCandidate = resolvedVideo || short.videoUrl || '';
+    const candidate = unwrapDirectMediaUrl(rawCandidate) || rawCandidate;
+    if (candidate) lockedSrcRef.current = { id: short.id, url: candidate };
+    return candidate;
+  })();
 
   useEffect(() => {
     setPreviewReady(false);
+    if (!isActivePreview) lockedSrcRef.current = null;
   }, [isActivePreview, short.id]);
 
   const ytPreviewUrl =
-    isActivePreview && isYouTube && isOnline && short.youtubeId
+    isActivePreview && isYouTube && short.youtubeId
       ? buildYouTubeEmbedUrl(short.youtubeId, {
           autoplay: true,
           controls: false,
@@ -69,10 +83,8 @@ const ShortPreviewCard: React.FC<ShortPreviewCardProps> = ({
       ref={cardRef}
       type="button"
       onClick={onClick}
-      className={`flex-shrink-0 w-[132px] sm:w-[148px] aspect-[9/16] rounded-2xl overflow-hidden bg-black border snap-start relative group text-left shadow-sm transition-all ${
-        isActivePreview
-          ? 'border-[var(--accent-gold)]/70 ring-1 ring-[var(--accent-gold)]/35'
-          : 'border-[var(--border-subtle)]'
+      className={`flex-shrink-0 w-[132px] sm:w-[148px] aspect-[9/16] rounded-2xl overflow-hidden bg-black ml-floating-tile snap-start relative group text-left transition-all ${
+        isActivePreview ? 'ring-2 ring-amber-400/70' : ''
       }`}
     >
       {/* Thumbnail poster (remains visible until muted video preview starts playing) */}
@@ -108,7 +120,9 @@ const ShortPreviewCard: React.FC<ShortPreviewCardProps> = ({
               reason: 'short_preview_video_error',
             });
           }}
-          onLoadedMetadata={(e) => {
+          onLoadedMetadata={() => {}}
+          onLoadedData={(e) => {
+            setPreviewReady(true);
             if (e.currentTarget.videoWidth === 0 && e.currentTarget.videoHeight === 0) {
               markBrokenVideo({
                 id: short.id,
@@ -118,9 +132,30 @@ const ShortPreviewCard: React.FC<ShortPreviewCardProps> = ({
               });
             }
           }}
-          onLoadedData={() => setPreviewReady(true)}
-          onPlaying={() => setPreviewReady(true)}
-          onCanPlay={() => setPreviewReady(true)}
+          onWaiting={(e) => {
+            yieldPrewarmForActivePlayback(2000);
+            handleVideoStallOrWait(e.currentTarget, { isExpectedPlaying: () => isActivePreview });
+          }}
+          onStalled={(e) => {
+            yieldPrewarmForActivePlayback(2000);
+            handleVideoStallOrWait(e.currentTarget, { isExpectedPlaying: () => isActivePreview });
+          }}
+          onPlaying={(e) => {
+            clearVideoStallRecovery(e.currentTarget);
+            setPreviewReady(true);
+          }}
+          onPause={(e) => {
+            if (isVideoRecoveringStall(e.currentTarget)) return;
+            clearVideoStallRecovery(e.currentTarget);
+          }}
+          onEnded={(e) => clearVideoStallRecovery(e.currentTarget)}
+          onTimeUpdate={(e) => clearVideoStallRecovery(e.currentTarget)}
+          onCanPlay={(e) => {
+            setPreviewReady(true);
+            if (isActivePreview && e.currentTarget.paused) {
+              e.currentTarget.play().catch(() => {});
+            }
+          }}
           className="absolute inset-0 w-full h-full object-cover pointer-events-none"
         />
       ) : isActivePreview && ytPreviewUrl ? (
@@ -136,7 +171,7 @@ const ShortPreviewCard: React.FC<ShortPreviewCardProps> = ({
         />
       ) : null}
 
-      <span className="absolute top-2 left-2 z-10 px-1.5 py-0.5 rounded-md bg-black/65 backdrop-blur-sm border border-white/15 text-white text-[9px] font-semibold inline-flex items-center gap-1 pointer-events-none">
+      <span className="absolute top-2 left-2 z-10 px-1.5 py-0.5 rounded-md ml-glass-icon-dark text-white text-[9px] font-semibold inline-flex items-center gap-1 pointer-events-none">
         {short.source === 'youtube' ? (
           <>
             <Youtube className="w-2.5 h-2.5 text-red-400" /> YouTube
@@ -176,7 +211,7 @@ const ShortPreviewCard: React.FC<ShortPreviewCardProps> = ({
       {isActivePreview && (
         <span
           aria-label="Muted preview"
-          className="absolute top-2 right-2 z-10 w-6 h-6 rounded-full bg-black/60 backdrop-blur-sm border border-white/15 flex items-center justify-center text-white/90 pointer-events-none"
+          className="absolute top-2 right-2 z-10 w-6 h-6 rounded-full ml-glass-icon-dark flex items-center justify-center text-white/90 pointer-events-none"
         >
           <VolumeX className="w-3 h-3" />
         </span>
@@ -208,21 +243,21 @@ export const HomeShortsCarousel: React.FC<HomeShortsCarouselProps> = ({
   const cardRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const [isStripActiveInViewport, setIsStripActiveInViewport] = useState(false);
   const [activeCardIndex, setActiveCardIndex] = useState(0);
-  const { isOnline } = useOfflineConnectivity();
   const hRafRef = useRef(false);
   const hSettleTimerRef = useRef<number | null>(null);
   const stripCandidateId = `home_shorts_strip_${offset}`;
 
+  const cycleShift = offset > 0 ? Math.floor(offset / 5) * 5 + 5 : 0;
   const rotated =
-    shorts.length > 0 && offset > 0 && shorts.length > 3
-      ? [...shorts.slice(offset % shorts.length), ...shorts.slice(0, offset % shorts.length)]
+    shorts.length > 5 && cycleShift > 0
+      ? [...shorts.slice(cycleShift % shorts.length), ...shorts.slice(0, cycleShift % shorts.length)]
       : shorts;
   const visibleSlice = rotated.slice(0, 10);
 
   useEffect(() => {
     visibleSlice.slice(0, 3).forEach((s) => {
       if (s.source !== 'youtube' && s.videoUrl) {
-        warmVideoStreamFast(s.videoUrl);
+        warmVideoStreamFast(s.videoUrl, 'home');
       }
     });
   }, [visibleSlice.length, visibleSlice[0]?.id, visibleSlice[1]?.id, visibleSlice[2]?.id]);
@@ -328,7 +363,7 @@ export const HomeShortsCarousel: React.FC<HomeShortsCarouselProps> = ({
     >
       <div className="flex items-center justify-between mb-3 gap-2">
         <div className="flex items-center gap-2 min-w-0">
-          <div className="w-7 h-7 rounded-lg bg-[var(--accent-gold-soft)] border border-[var(--accent-gold-border)] flex items-center justify-center text-[var(--accent-gold)] shrink-0">
+          <div className="w-7 h-7 rounded-lg ml-glass-icon flex items-center justify-center text-[var(--accent-gold)] shrink-0">
             <Flame className="w-4 h-4" />
           </div>
           <h3 className="font-bold text-sm text-[var(--text-primary)] truncate">Small Video</h3>
@@ -336,7 +371,7 @@ export const HomeShortsCarousel: React.FC<HomeShortsCarouselProps> = ({
         <button
           type="button"
           onClick={() => handleOpenCard(0)}
-          className="text-xs font-bold text-[var(--accent-primary)] hover:underline flex items-center gap-0.5 min-h-[36px] px-1 shrink-0"
+          className="text-xs font-bold text-[var(--accent-primary)] ml-glass-chip flex items-center gap-0.5 h-8 px-2.5 rounded-xl shrink-0 cursor-pointer"
         >
           <span>Watch all</span>
           <ChevronRight className="w-3.5 h-3.5" />
@@ -392,7 +427,6 @@ export const HomeShortsCarousel: React.FC<HomeShortsCarouselProps> = ({
                 key={`${short.id}-${offset}`}
                 short={short}
                 isActivePreview={isActivePreview}
-                isOnline={isOnline}
                 cardRef={(el) => {
                   cardRefs.current[idx] = el;
                 }}

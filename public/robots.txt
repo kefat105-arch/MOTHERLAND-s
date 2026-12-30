@@ -1,0 +1,8 @@
+User-agent: *
+Disallow: /api/
+Disallow: /uploads/
+Disallow: /data/
+Disallow: /backups/
+Disallow: /assets/aistudio/
+Disallow: /owner/
+Disallow: /admin/

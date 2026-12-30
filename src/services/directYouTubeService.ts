@@ -12,9 +12,7 @@ import type {
   YouTubeCommentThread,
 } from '../types';
 import {
-  getActiveYouTubeApiKey,
   setActiveYouTubeApiKey,
-  PROVIDED_YOUTUBE_API_KEY,
   VERIFIED_YOUTUBE_VIDEOS,
 } from './youtubeService';
 import { BD_YOUTUBE_LIVE_CHANNELS } from './serverlessLiveTvService';
@@ -29,12 +27,19 @@ import {
   YOUTUBE_CHART_CATEGORY_IDS,
 } from '../shared/videoCategories';
 import {
+  bumpDirectDiscoveryRotation,
   getPreferredRegionOrder,
   getPersonalizedDirectQueries,
   scoreAndRankDirectFeed,
   recordFeedSignal,
 } from './feedIntelligence';
-import { getStoredUserCountry } from './countryCatalog';
+import {
+  getCountryFeedProfile,
+  getCountryFeedQuotaProfile,
+  getStoredUserCountry,
+  getYouTubePopularRegionCode,
+  inferCountryFromAudioLanguage,
+} from './countryCatalog';
 import { isMotherlandServerAvailable } from './offlineVideoEngine';
 import {
   filterPlayableVideos,
@@ -79,12 +84,16 @@ function isSearchInQuotaBackoff(): boolean {
 }
 
 function markSearchQuotaBackoff(minutes = 12): void {
+  searchProbeVerifiedOk = false;
   try {
     localStorage.setItem(YT_SEARCH_BACKOFF_KEY, String(Date.now() + minutes * 60 * 1000));
   } catch {
     // ignore
   }
 }
+
+let searchProbeVerifiedOk = false;
+let activeSearchProbePromise: Promise<boolean> | null = null;
 
 interface CachedChannelMeta {
   avatar: string;
@@ -274,23 +283,54 @@ async function callYouTubeDirectApi(
   oauthToken?: string,
   timeoutMs = 5000
 ): Promise<any> {
-  const url = new URL(`${YT_API_BASE}/${endpoint}`);
+  const isPublicSearch = endpoint === 'search' && !oauthToken;
+  if (isPublicSearch && isSearchInQuotaBackoff()) {
+    const bErr: any = new Error('YouTube search quota backoff active');
+    bErr.status = 429;
+    throw bErr;
+  }
+
+  let isProbeOwner = false;
+  let resolveProbe: ((ok: boolean) => void) | null = null;
+  if (isPublicSearch && !searchProbeVerifiedOk) {
+    if (activeSearchProbePromise) {
+      const ok = await activeSearchProbePromise;
+      if (!ok || isSearchInQuotaBackoff()) {
+        const bErr: any = new Error('YouTube search quota backoff active');
+        bErr.status = 429;
+        throw bErr;
+      }
+    } else {
+      isProbeOwner = true;
+      activeSearchProbePromise = new Promise<boolean>((resolve) => {
+        resolveProbe = resolve;
+      });
+    }
+  }
+
+  const finishProbe = (ok: boolean) => {
+    if (!isProbeOwner) return;
+    if (ok) searchProbeVerifiedOk = true;
+    resolveProbe?.(ok);
+    activeSearchProbePromise = null;
+  };
+
+  const qs = new URLSearchParams();
   for (const [k, v] of Object.entries(params)) {
     if (v !== undefined && v !== null && v !== '') {
-      url.searchParams.set(k, v);
+      qs.set(k, v);
     }
   }
   const headers: Record<string, string> = {};
+  let requestUrl: string;
+  let fetchOpts: RequestInit;
   if (oauthToken) {
     headers.Authorization = `Bearer ${oauthToken}`;
+    requestUrl = `${YT_API_BASE}/${endpoint}?${qs.toString()}`;
+    fetchOpts = { headers };
   } else {
-    const key = getActiveYouTubeApiKey();
-    if (!key) {
-      const err: any = new Error('NO_API_KEY');
-      err.code = 'NO_API_KEY';
-      throw err;
-    }
-    url.searchParams.set('key', key);
+    requestUrl = `/api/youtube/v3/${endpoint}?${qs.toString()}`;
+    fetchOpts = { headers, credentials: 'include' };
   }
 
   let controller: AbortController | null = null;
@@ -317,8 +357,9 @@ async function callYouTubeDirectApi(
 
   let res: Response;
   try {
-    res = await fetch(url.toString(), { headers, signal: effectiveSignal });
+    res = await fetch(requestUrl, { ...fetchOpts, signal: effectiveSignal });
   } catch (err: any) {
+    finishProbe(false);
     if (timedOut && !signal?.aborted) {
       const tErr: any = new Error('YouTube request timed out');
       tErr.name = 'TimeoutError';
@@ -334,13 +375,22 @@ async function callYouTubeDirectApi(
 
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    const reason = data?.error?.errors?.[0]?.reason || '';
-    const err: any = new Error(data?.error?.message || `YouTube API error (${res.status})`);
+    const reason = String(data?.error?.errors?.[0]?.reason || '');
+    const msg = String(data?.error?.message || `YouTube API error (${res.status})`);
+    if (
+      res.status === 429 ||
+      (res.status === 403 && /quota|rateLimit|dailyLimit/i.test(`${reason} ${msg}`))
+    ) {
+      markSearchQuotaBackoff(15);
+    }
+    finishProbe(false);
+    const err: any = new Error(msg);
     err.status = res.status;
     err.reason = reason;
     err.youtubeError = data?.error;
     throw err;
   }
+  finishProbe(true);
   return data;
 }
 
@@ -430,6 +480,16 @@ function mapVideoItem(rawItem: any, channelMap?: Map<string, CachedChannelMeta>)
     },
     categoryId: cls.categoryId,
     categoryLabel: cls.categoryLabel,
+    countryCode:
+      String(
+        rawItem?._originRegion ||
+          inferCountryFromAudioLanguage(
+            rawItem?.snippet?.defaultAudioLanguage || rawItem?.snippet?.defaultLanguage
+          ) ||
+          ''
+      )
+        .trim()
+        .toUpperCase() || undefined,
   };
 }
 
@@ -464,6 +524,7 @@ function mapItemToPost(item: ReturnType<typeof mapVideoItem>): Post {
       views: item.stats.views || 0,
     },
     createdAt: item.publishedAt || new Date().toISOString(),
+    ...(item.countryCode ? { countryCode: item.countryCode } : {}),
   } as Post;
 }
 
@@ -492,6 +553,7 @@ function mapItemToShort(item: ReturnType<typeof mapVideoItem>): ShortVideo {
       shares: 0,
     },
     createdAt: item.publishedAt || new Date().toISOString(),
+    ...(item.countryCode ? { countryCode: item.countryCode } : {}),
   };
 }
 
@@ -571,6 +633,7 @@ function getFallbackLongPool(
       stats: { views: 120000, likes: 4800, comments: 210 },
       categoryId: cls.categoryId,
       categoryLabel: cls.categoryLabel,
+      countryCode: inferCountryFromAudioLanguage(cls.language),
       tags: v.tags || [],
     };
   });
@@ -726,36 +789,37 @@ export const directYouTubeService = {
     configured: boolean;
     quotaExceeded: boolean;
     connected: boolean;
+    valid?: boolean;
+    testSuccess?: boolean;
+    message?: string;
     directYouTubeMode: boolean;
     keyPreview: string;
   }> {
-    const key = getActiveYouTubeApiKey();
-    if (!key) {
+    try {
+      const res = await fetch('/api/youtube/status', { credentials: 'include' });
+      const data = await res.json().catch(() => ({}));
+      const configured = Boolean(data?.configured);
+      const valid = Boolean(data?.valid !== false && data?.testSuccess !== false && configured);
+      const quota = String(data?.errorReason || data?.message || '').toLowerCase().includes('quota');
+      return {
+        configured,
+        quotaExceeded: quota,
+        connected: valid,
+        valid,
+        testSuccess: Boolean(data?.testSuccess),
+        message: data?.message,
+        directYouTubeMode: false,
+        keyPreview: '',
+      };
+    } catch {
       return {
         configured: false,
         quotaExceeded: false,
         connected: false,
-        directYouTubeMode: true,
+        valid: false,
+        testSuccess: false,
+        directYouTubeMode: false,
         keyPreview: '',
-      };
-    }
-    try {
-      await callYouTubeDirectApi('videos', { part: 'id', id: 'dQw4w9WgXcQ' });
-      return {
-        configured: true,
-        quotaExceeded: false,
-        connected: true,
-        directYouTubeMode: true,
-        keyPreview: `${key.slice(0, 8)}...${key.slice(-4)}`,
-      };
-    } catch (err: any) {
-      const quota = err?.status === 403 && /quota/i.test(String(err?.message || err?.reason || ''));
-      return {
-        configured: true,
-        quotaExceeded: quota,
-        connected: !quota && err?.status !== 400,
-        directYouTubeMode: true,
-        keyPreview: `${key.slice(0, 8)}...${key.slice(-4)}`,
       };
     }
   },
@@ -764,23 +828,25 @@ export const directYouTubeService = {
     apiKey: string
   ): Promise<{ success: boolean; keyPreview: string; message?: string; error?: string }> {
     const clean = String(apiKey || '').trim();
-    if (!clean) {
-      setActiveYouTubeApiKey('');
-      return { success: true, keyPreview: `${PROVIDED_YOUTUBE_API_KEY.slice(0, 8)}...` };
+    setActiveYouTubeApiKey('');
+    if (!clean || clean.length < 10) {
+      throw new Error('Please enter a valid YouTube Data API v3 Key');
     }
-    const prev = getActiveYouTubeApiKey();
-    setActiveYouTubeApiKey(clean);
-    try {
-      await callYouTubeDirectApi('videos', { part: 'id', id: 'dQw4w9WgXcQ' });
-      return {
-        success: true,
-        keyPreview: `${clean.slice(0, 8)}...${clean.slice(-4)}`,
-        message: 'YouTube API Key verified directly with Google YouTube servers.',
-      };
-    } catch (err: any) {
-      setActiveYouTubeApiKey(prev === PROVIDED_YOUTUBE_API_KEY ? '' : prev);
-      throw new Error(err?.message || 'Invalid YouTube Data API v3 Key');
+    const res = await fetch('/api/youtube/set-key', {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ apiKey: clean }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data?.success) {
+      throw new Error(data?.error || data?.message || 'Only the verified Owner account can update the Vault YouTube API key.');
     }
+    return {
+      success: true,
+      keyPreview: '',
+      message: data?.message || 'YouTube API Key verified and locked inside the Owner Vault.',
+    };
   },
 
   async searchVideos(
@@ -817,6 +883,9 @@ export const directYouTubeService = {
 
     const activeQuery = queryChain[qIdx % queryChain.length] || clean;
     try {
+      if (isSearchInQuotaBackoff()) {
+        throw new Error('QUOTA_BACKOFF');
+      }
       const searchParams: Record<string, string> = {
         part: 'snippet',
         q: activeQuery,
@@ -992,6 +1061,10 @@ export const directYouTubeService = {
       ]).catch(() => undefined);
     };
 
+    if (!options.pageToken && page === 1) {
+      bumpDirectDiscoveryRotation();
+    }
+
     const regionOrder = getPreferredRegionOrder(
       `${sessionSeed}_${bucket}_${category}_${type}`,
       category,
@@ -1001,6 +1074,8 @@ export const directYouTubeService = {
       category,
       isShorts: type === 'shorts',
       seed: `${sessionSeed}_${bucket}_${category}_${type}`,
+      country: userCountry,
+      refreshGen: page - 1,
     });
     const seedNum = hashSeedStr(`${sessionSeed}_${bucket}_${category}_${type}`);
     const bucketShift = bucket === 'video' ? 3 : bucket === 'home' ? 1 : 0;
@@ -1008,7 +1083,7 @@ export const directYouTubeService = {
     let cursor: DirectCursor = decodeCursor(options.pageToken || '') || {
       mode: type !== 'shorts' && isMixedFeed ? 'api_chart' : (isSearchInQuotaBackoff() ? 'api_chart' : 'api_search'),
       qIdx: (seedNum + bucketShift * 2) % Math.max(1, queryList.length),
-      rIdx: bucketShift % Math.max(1, regionOrder.length),
+      rIdx: 0,
       chartIdx: (seedNum + bucketShift * 3) % YOUTUBE_CHART_CATEGORY_IDS.length,
       pageToken: '',
       offset: 0,
@@ -1021,26 +1096,58 @@ export const directYouTubeService = {
     const maxAttempts = isMixedFeed ? 2 : 2;
 
     try {
+      const inferOriginFromSearch = (q: string): string | undefined => {
+        const lower = q.toLowerCase();
+        const activeProf = getCountryFeedProfile(userCountry);
+        if (
+          lower.includes(activeProf.name.toLowerCase()) ||
+          activeProf.queries.some((cq) => cq.toLowerCase() === lower) ||
+          activeProf.shortsQueries.some((sq) => sq.toLowerCase() === lower) ||
+          activeProf.keywords.some((kw) => lower.includes(kw.toLowerCase()))
+        ) {
+          return userCountry;
+        }
+        if (/[\u4E00-\u9FFF]/.test(q) || /\b(china|chinese|cpop|mandarin|douyin|bilibili)\b/.test(lower)) return 'CN';
+        if (/[\u3040-\u30FF]/.test(q) || /\b(japan|japanese|jpop|tokyo|osaka|anime)\b/.test(lower)) return 'JP';
+        if (/[\uAC00-\uD7AF]/.test(q) || /\b(korea|korean|kpop|seoul|kdrama)\b/.test(lower)) return 'KR';
+        if (/[\u0980-\u09FF]/.test(q) || /\b(bangladesh|bangla|dhaka|sylhet)\b/.test(lower)) return 'BD';
+        if (/\b(india|indian|hindi|bollywood|kolkata|mumbai|delhi|tamil|telugu)\b/.test(lower)) return 'IN';
+        if (/\b(pakistan|pakistani|urdu|lahore|karachi|islamabad)\b/.test(lower)) return 'PK';
+        if (/\b(nepal|nepali|kathmandu)\b/.test(lower)) return 'NP';
+        return undefined;
+      };
+
       if (isMixedFeed && type === 'long' && cursor.mode === 'api_chart') {
-        // Pull 2 diverse creator chart categories + 1 targeted search so total YouTube latency stays <2.5s
-        const diverseChartCats = ['10', '23', '28', '19', '17', '26', '15', '1'];
-        const chartOffsets = [0, 1];
-        const chartPromises = chartOffsets.map((offset) => {
-          const catCode = diverseChartCats[(cursor.chartIdx + offset) % diverseChartCats.length] || '10';
-          const rIdx = (cursor.rIdx + offset) % regionOrder.length;
+        const quotaProfile = getCountryFeedQuotaProfile(userCountry);
+        const diverseChartCats = ['10', '23', '28', '24', '17', '20', '25', '1'];
+        const primaryReg = regionOrder[0] || userCountry;
+        const secondaryReg =
+          regionOrder[1 + (cursor.rIdx % Math.max(1, regionOrder.length - 1))] ||
+          regionOrder[1] ||
+          'IN';
+        const chartRegs =
+          quotaProfile.ownShare >= 0.70
+            ? [primaryReg, primaryReg, primaryReg, secondaryReg]
+            : [primaryReg, primaryReg, secondaryReg];
+        const chartPromises = chartRegs.map((reg, offset) => {
+          const catCode = diverseChartCats[(cursor.chartIdx + offset * 2) % diverseChartCats.length] || '10';
+          const apiRegionCode = getYouTubePopularRegionCode(reg);
           return callYouTubeDirectApi(
             'videos',
             {
               part: 'snippet,contentDetails,statistics,status',
               chart: 'mostPopular',
-              regionCode: regionOrder[rIdx] || 'BD',
+              regionCode: apiRegionCode,
               videoCategoryId: catCode,
-              maxResults: '18',
+              maxResults: '14',
             },
             options.signal,
             undefined,
             3200
-          );
+          ).then((res) => ({
+            ...res,
+            items: (res?.items || []).map((it: any) => ({ ...it, _originRegion: reg })),
+          }));
         });
 
         const searchQueries = [
@@ -1063,32 +1170,50 @@ export const directYouTubeService = {
                   options.signal,
                   undefined,
                   2800
-                )
+                ).then((res) => ({ res, originRegion: inferOriginFromSearch(sq) }))
               )
             )
               .then(async (searchSettled) => {
                 const ids: string[] = [];
+                const originByVid = new Map<string, string>();
                 for (const sr of searchSettled) {
                   if (sr.status === 'fulfilled') {
-                    for (const it of sr.value?.items || []) {
+                    for (const it of sr.value?.res?.items || []) {
                       const vid = it?.id?.videoId;
-                      if (vid && !isFilteredOut(vid) && !ids.includes(vid)) ids.push(vid);
+                      if (vid && !isFilteredOut(vid) && !ids.includes(vid)) {
+                        ids.push(vid);
+                        if (sr.value.originRegion) originByVid.set(vid, sr.value.originRegion);
+                      }
                     }
-                  } else if (sr.reason?.status === 403 || /quota/i.test(String(sr.reason?.message || sr.reason?.reason || ''))) {
+                  } else if (
+                    sr.reason?.status === 429 ||
+                    sr.reason?.status === 403 ||
+                    /quota|rateLimit/i.test(String(sr.reason?.message || sr.reason?.reason || ''))
+                  ) {
                     markSearchQuotaBackoff(15);
                   }
                 }
                 if (!ids.length) return { items: [] };
-                return callYouTubeDirectApi(
+                const vidRes = await callYouTubeDirectApi(
                   'videos',
                   { part: 'snippet,contentDetails,statistics,status', id: ids.slice(0, 20).join(',') },
                   options.signal,
                   undefined,
                   2600
                 );
+                return {
+                  ...vidRes,
+                  items: (vidRes?.items || []).map((it: any) =>
+                    originByVid.has(it.id) ? { ...it, _originRegion: originByVid.get(it.id) } : it
+                  ),
+                };
               })
               .catch((err: any) => {
-                if (err?.status === 403 || /quota/i.test(String(err?.message || err?.reason || ''))) {
+                if (
+                  err?.status === 429 ||
+                  err?.status === 403 ||
+                  /quota|rateLimit/i.test(String(err?.message || err?.reason || ''))
+                ) {
                   markSearchQuotaBackoff(15);
                 }
                 return { items: [] };
@@ -1106,7 +1231,11 @@ export const directYouTubeService = {
           } else {
             const err: any = res.reason;
             if (err?.name === 'AbortError') throw err;
-            if (err?.status === 403 || /quota/i.test(String(err?.message || err?.reason || ''))) {
+            if (
+              err?.status === 429 ||
+              err?.status === 403 ||
+              /quota|rateLimit/i.test(String(err?.message || err?.reason || ''))
+            ) {
               quotaExceeded = true;
             }
           }
@@ -1158,22 +1287,28 @@ export const directYouTubeService = {
               options.signal,
               undefined,
               3200
-            )
+            ).then((res) => ({ res, originRegion: inferOriginFromSearch(q) }))
           )
         );
         const candidateIds: string[] = [];
+        const shortOriginByVid = new Map<string, string>();
         for (const res of searchSettled) {
           if (res.status === 'fulfilled') {
-            for (const it of res.value?.items || []) {
+            for (const it of res.value?.res?.items || []) {
               const id = it?.id?.videoId;
               if (id && !seen.has(id) && !isFilteredOut(id) && !candidateIds.includes(id)) {
                 candidateIds.push(id);
+                if (res.value.originRegion) shortOriginByVid.set(id, res.value.originRegion);
               }
             }
           } else {
             const err: any = res.reason;
             if (err?.name === 'AbortError') throw err;
-            if (err?.status === 403 || /quota/i.test(String(err?.message || err?.reason || ''))) {
+            if (
+              err?.status === 429 ||
+              err?.status === 403 ||
+              /quota|rateLimit/i.test(String(err?.message || err?.reason || ''))
+            ) {
               markSearchQuotaBackoff(15);
               quotaExceeded = true;
             }
@@ -1187,7 +1322,11 @@ export const directYouTubeService = {
             undefined,
             3000
           );
-          const playableRaw = (vidData.items || []).filter((v: any) => isDirectYouTubeRawPlayable(v, userCountry));
+          const playableRaw = (vidData.items || [])
+            .filter((v: any) => isDirectYouTubeRawPlayable(v, userCountry))
+            .map((v: any) =>
+              shortOriginByVid.has(v.id) ? { ...v, _originRegion: shortOriginByVid.get(v.id) } : v
+            );
           const chIds = playableRaw.map((v: any) => v.snippet?.channelId).filter(Boolean);
           const chMap = await safeFetchChannelMeta(chIds);
           for (const raw of playableRaw) {
@@ -1211,14 +1350,14 @@ export const directYouTubeService = {
       while (!quotaExceeded && items.length < pageSize && attempts < maxAttempts) {
         attempts++;
         if (cursor.mode === 'api_chart' || isSearchInQuotaBackoff()) {
-          const region = regionOrder[cursor.rIdx % regionOrder.length] || 'BD';
+          const region = regionOrder[cursor.rIdx % regionOrder.length] || userCountry;
           const catId = YOUTUBE_CHART_CATEGORY_IDS[cursor.chartIdx % YOUTUBE_CHART_CATEGORY_IDS.length] || '0';
           const data = await callYouTubeDirectApi(
             'videos',
             {
               part: 'snippet,contentDetails,statistics,status',
               chart: 'mostPopular',
-              regionCode: region,
+              regionCode: getYouTubePopularRegionCode(region),
               videoCategoryId: catId,
               maxResults: String(Math.min(20, pageSize + 6)),
               pageToken: cursor.pageToken,
@@ -1227,7 +1366,9 @@ export const directYouTubeService = {
             undefined,
             3000
           );
-          const playableRaw = (data.items || []).filter((v: any) => isDirectYouTubeRawPlayable(v, userCountry));
+          const playableRaw = (data.items || [])
+            .filter((v: any) => isDirectYouTubeRawPlayable(v, userCountry))
+            .map((v: any) => ({ ...v, _originRegion: region }));
           const chIds = playableRaw.map((v: any) => v.snippet?.channelId).filter(Boolean);
           const chMap = await safeFetchChannelMeta(chIds);
           for (const raw of playableRaw) {
@@ -1263,7 +1404,11 @@ export const directYouTubeService = {
             undefined,
             3000
           ).catch((err: any) => {
-            if (err?.status === 403 || /quota/i.test(String(err?.message || err?.reason || ''))) {
+            if (
+              err?.status === 429 ||
+              err?.status === 403 ||
+              /quota|rateLimit/i.test(String(err?.message || err?.reason || ''))
+            ) {
               markSearchQuotaBackoff(15);
             }
             throw err;
@@ -1369,12 +1514,13 @@ export const directYouTubeService = {
       };
     }
 
-    // Score & rank via Instagram + TikTok + YouTube + Facebook + Bilibili Hybrid Intelligence
+    // Score & rank via exact Country Quota Tiers -> India -> Bangladesh -> Pakistan -> Nepal -> Non-English -> English
     const ranked = scoreAndRankDirectFeed(items, {
       limit: pageSize,
+      page,
       excludeIds: options.excludeIds,
       seed: `${sessionSeed}_${category}_${type}_${page}`,
-      exploreRatio: isMixedFeed ? 0.34 : 0.15,
+      country: userCountry,
     });
 
     const nextTok = encodeCursor(cursor);
@@ -1539,29 +1685,31 @@ export const directYouTubeService = {
     title: string;
     channelAvatar?: string;
   } | null> {
-    try {
-      const params: Record<string, string> = {
-        part: 'snippet',
-        eventType: 'live',
-        type: 'video',
-        maxResults: '4',
-      };
-      if (youtubeChannelId && youtubeChannelId.startsWith('UC')) {
-        params.channelId = youtubeChannelId;
-      } else {
-        params.q = query;
-      }
-      const res = await callYouTubeDirectApi('search', params);
-      const first = (res.items || []).find((it: any) => Boolean(it?.id?.videoId));
-      if (first?.id?.videoId) {
-        return {
-          videoId: first.id.videoId,
-          title: first.snippet?.title || query,
-          channelAvatar: first.snippet?.thumbnails?.medium?.url || '',
+    if (!isSearchInQuotaBackoff()) {
+      try {
+        const params: Record<string, string> = {
+          part: 'snippet',
+          eventType: 'live',
+          type: 'video',
+          maxResults: '4',
         };
+        if (youtubeChannelId && youtubeChannelId.startsWith('UC')) {
+          params.channelId = youtubeChannelId;
+        } else {
+          params.q = query;
+        }
+        const res = await callYouTubeDirectApi('search', params);
+        const first = (res.items || []).find((it: any) => Boolean(it?.id?.videoId));
+        if (first?.id?.videoId) {
+          return {
+            videoId: first.id.videoId,
+            title: first.snippet?.title || query,
+            channelAvatar: first.snippet?.thumbnails?.medium?.url || '',
+          };
+        }
+      } catch {
+        // Fallback to channel uploads if live search quota limited
       }
-    } catch {
-      // Fallback to channel uploads if live search quota limited
     }
     if (youtubeChannelId && youtubeChannelId.startsWith('UC')) {
       try {
@@ -1669,7 +1817,7 @@ export const directYouTubeService = {
     };
 
     const userCountry = getStoredUserCountry();
-    if (!pageToken.startsWith('mllv_')) {
+    if (!pageToken.startsWith('mllv_') && !isSearchInQuotaBackoff()) {
       try {
         const queriesToRun = cleanQ
           ? [{ q: cleanQ, order: 'date' as const }]
@@ -1735,14 +1883,15 @@ export const directYouTubeService = {
       }
     }
 
-    // Optional backend /api/youtube/live enrichment only when server is already awake
-    if (isMotherlandServerAvailable()) {
+    // Optional backend /api/youtube/live enrichment when server is reachable
+    if (typeof navigator === 'undefined' || navigator.onLine !== false) {
       try {
         const serverUrl = `/api/youtube/live?creatorOnly=1&country=${encodeURIComponent(userCountry)}${
           cleanQ ? `&q=${encodeURIComponent(cleanQ)}` : ''
         }${pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : ''}`;
         const resp = await fetch(serverUrl, {
           headers: { 'x-user-country': userCountry },
+          signal: typeof AbortSignal !== 'undefined' && 'timeout' in AbortSignal ? AbortSignal.timeout(4500) : undefined,
         });
         if (resp.ok) {
           const data = await resp.json();

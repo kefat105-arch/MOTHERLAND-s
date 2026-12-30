@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import {
   AlertCircle,
   ArrowRight,
+  CheckCircle2,
   ChevronDown,
   Crown,
   Eye,
@@ -9,8 +10,10 @@ import {
   Globe,
   Hash,
   KeyRound,
+  Loader2,
   Lock,
   Mail,
+  Phone,
   ShieldCheck,
   User,
   X,
@@ -18,9 +21,12 @@ import {
 import { api } from '../api';
 import {
   COUNTRY_OPTIONS,
+  formatPhoneWithDialCode,
+  getCountryOption,
   getStoredUserCountry,
   setStoredUserCountry,
 } from '../services/countryCatalog';
+import { syncTranslationLangWithCountry } from '../services/translationService';
 import { useBackHandler } from '../hooks/useBackNavigation';
 import { MotherlandLogo } from './layout/MotherlandLogo';
 import { useFirebase } from '../contexts/FirebaseContext';
@@ -59,6 +65,13 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   const [showRegPassword, setShowRegPassword] = useState(false);
   const [regFullName, setRegFullName] = useState('');
   const [regCountry, setRegCountry] = useState<string>(() => getStoredUserCountry() || 'BD');
+  const [regOtpCode, setRegOtpCode] = useState('');
+  const [isSendingRegOtp, setIsSendingRegOtp] = useState(false);
+  const [isVerifyingRegOtp, setIsVerifyingRegOtp] = useState(false);
+  const [regOtpSent, setRegOtpSent] = useState(false);
+  const [regOtpVerified, setRegOtpVerified] = useState(false);
+  const [regOtpPreview, setRegOtpPreview] = useState('');
+  const [regOtpNotice, setRegOtpNotice] = useState('');
 
   // First-Run Founder Setup state (active ONLY when 0 accounts exist)
   const [founderNumber, setFounderNumber] = useState('');
@@ -86,6 +99,11 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     if (!isOpen) return;
     setAuthError('');
     setForgotError('');
+    setRegOtpCode('');
+    setRegOtpSent(false);
+    setRegOtpVerified(false);
+    setRegOtpPreview('');
+    setRegOtpNotice('');
     let cancelled = false;
     api
       .getFounderStatus()
@@ -184,6 +202,62 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     }
   };
 
+  const selectedCountryOption = getCountryOption(regCountry);
+  const trimmedRegId = regIdentifier.trim();
+  const isPhoneRegInput =
+    Boolean(trimmedRegId) &&
+    !trimmedRegId.includes('@') &&
+    !/[a-zA-Z]/.test(trimmedRegId) &&
+    /\d/.test(trimmedRegId);
+
+  const handleSendRegOtp = async () => {
+    if (!isPhoneRegInput || trimmedRegId.replace(/\D/g, '').length < 6) {
+      setAuthError('Please enter a valid mobile number first.');
+      return;
+    }
+    setAuthError('');
+    setRegOtpNotice('');
+    setIsSendingRegOtp(true);
+    try {
+      const res = await api.sendOtp(trimmedRegId, 'register', regCountry);
+      if (res.success) {
+        setRegOtpSent(true);
+        setRegOtpVerified(false);
+        setRegOtpPreview(res.previewCode || '');
+        setRegOtpNotice(res.message || 'Verification code sent to your mobile number.');
+      } else {
+        setAuthError(res.message || 'Could not send verification code.');
+      }
+    } catch (err: any) {
+      setAuthError(err?.message || 'Failed to send verification code.');
+    } finally {
+      setIsSendingRegOtp(false);
+    }
+  };
+
+  const handleVerifyRegOtp = async () => {
+    const cleanCode = regOtpCode.trim();
+    if (!cleanCode) {
+      setAuthError('Please enter the 6-digit verification code.');
+      return;
+    }
+    setAuthError('');
+    setIsVerifyingRegOtp(true);
+    try {
+      const res = await api.verifyOtp(trimmedRegId, cleanCode, 'register', regCountry);
+      if (res.success) {
+        setRegOtpVerified(true);
+        setRegOtpNotice('Mobile number verified!');
+      } else {
+        setAuthError(res.message || 'Invalid verification code.');
+      }
+    } catch (err: any) {
+      setAuthError(err?.message || 'Verification failed.');
+    } finally {
+      setIsVerifyingRegOtp(false);
+    }
+  };
+
   const handleCreateAccountSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     const identifier = regIdentifier.trim();
@@ -195,19 +269,28 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       setAuthError('Password must be at least 6 characters.');
       return;
     }
+    if (isPhoneRegInput && !regOtpVerified) {
+      setAuthError('Please verify your mobile number with the one-step OTP code before creating your account.');
+      return;
+    }
 
     setAuthError('');
     setIsSubmitting(true);
     try {
+      const normalizedIdentifier = isPhoneRegInput
+        ? formatPhoneWithDialCode(identifier, regCountry)
+        : identifier;
       const payload: RegisterPayload = {
-        identifier,
+        identifier: normalizedIdentifier,
         password: regPassword,
         fullName: regFullName.trim() || undefined,
         country: regCountry,
+        phoneOtpVerified: isPhoneRegInput ? regOtpVerified : true,
       };
       const res = await api.register(payload);
       if (res.token && res.user) {
-        setStoredUserCountry(res.user.country || regCountry);
+        const activeCode = setStoredUserCountry(res.user.country || regCountry);
+        syncTranslationLangWithCountry(activeCode, true);
         onAuthSuccess(res.user);
         onClose();
       } else {
@@ -293,12 +376,12 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       }}
       className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/65 backdrop-blur-md overflow-y-auto animate-in fade-in duration-200"
     >
-      <div className="relative w-full max-w-md ml-glass-elevated rounded-2xl shadow-2xl p-6 sm:p-8 text-[var(--text-primary)] my-8">
+      <div className="relative w-full max-w-md ml-glass-elevated border border-amber-400/25 rounded-2xl shadow-2xl p-6 sm:p-8 text-[var(--text-primary)] my-8">
         <button
           type="button"
           onClick={onClose}
           aria-label="Close authentication modal"
-          className="absolute top-3.5 right-3.5 w-11 h-11 flex items-center justify-center text-[var(--text-secondary)] hover:text-[var(--text-primary)] rounded-full hover:bg-[var(--bg-surface-alt)] transition-colors"
+          className="absolute top-3.5 right-3.5 w-10 h-10 rounded-xl ml-glass-icon flex items-center justify-center text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-colors"
         >
           <X className="w-5 h-5" />
         </button>
@@ -431,7 +514,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                   type="button"
                   onClick={() => setShowFounderPassword((prev) => !prev)}
                   aria-label={showFounderPassword ? 'Hide password' : 'Show password'}
-                  className="absolute right-1.5 top-1/2 -translate-y-1/2 w-9 h-9 flex items-center justify-center text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                  className="absolute right-1.5 top-1/2 -translate-y-1/2 w-8 h-8 rounded-lg ml-glass-icon flex items-center justify-center text-[var(--text-muted)] hover:text-[var(--text-primary)]"
                 >
                   {showFounderPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                 </button>
@@ -511,7 +594,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                   type="button"
                   onClick={() => setShowLoginPassword((prev) => !prev)}
                   aria-label={showLoginPassword ? 'Hide password' : 'Show password'}
-                  className="absolute right-1.5 top-1/2 -translate-y-1/2 w-9 h-9 flex items-center justify-center text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                  className="absolute right-1.5 top-1/2 -translate-y-1/2 w-8 h-8 rounded-lg ml-glass-icon flex items-center justify-center text-[var(--text-muted)] hover:text-[var(--text-primary)]"
                 >
                   {showLoginPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                 </button>
@@ -538,7 +621,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
               onClick={handleGoogleSignIn}
               disabled={isBusy}
               data-testid="firebase-google-signin-btn"
-              className="w-full min-h-[44px] py-2.5 px-4 bg-[var(--bg-surface-alt)] hover:border-[var(--border-strong)] border border-[var(--border-subtle)] text-[var(--text-primary)] font-bold rounded-xl text-xs transition-all flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
+              className="w-full min-h-[44px] py-2.5 px-4 ml-glass-chip hover:border-amber-400/50 text-[var(--text-primary)] font-bold rounded-xl text-xs transition-all flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
             >
               <Globe className="w-4 h-4 text-[var(--accent-gold)]" />
               <span>{isGoogleLoading ? 'Connecting Google...' : 'Continue with Google'}</span>
@@ -585,7 +668,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                           setAuthError('Network unavailable. Could not verify saved session.');
                         }
                       }}
-                      className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[var(--bg-surface-alt)] border border-[var(--border-subtle)] hover:border-[var(--accent-primary-border)] text-[11px] text-[var(--text-primary)] transition-colors cursor-pointer"
+                      className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg ml-glass-chip hover:border-amber-400/50 text-[11px] text-[var(--text-primary)] transition-colors cursor-pointer"
                     >
                       {acc.avatar ? (
                         <img src={acc.avatar} alt="" className="w-4 h-4 rounded-full object-cover" />
@@ -605,23 +688,145 @@ export const AuthModal: React.FC<AuthModalProps> = ({
 
         {activeTab === 'register' && (
           <form onSubmit={handleCreateAccountSubmit} className="space-y-4">
+            {/* Recommended Country Selection FIRST so phone prefix & personalized country feed match */}
+            <div className="p-3 rounded-xl bg-[var(--accent-primary-soft)]/50 border border-[var(--accent-primary-border)] space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <label className="block text-xs font-bold text-[var(--text-primary)]">
+                  Country (দেশ নির্বাচন করুন)
+                </label>
+                <span className="text-[10px] font-bold text-[var(--accent-primary)]">
+                  Recommended
+                </span>
+              </div>
+              <div className="relative">
+                <select
+                  aria-label="Country"
+                  value={regCountry}
+                  onChange={(e) => {
+                    setRegCountry(e.target.value);
+                    setRegOtpSent(false);
+                    setRegOtpVerified(false);
+                    setRegOtpPreview('');
+                    setRegOtpNotice('');
+                  }}
+                  className="w-full appearance-none bg-[var(--bg-surface-solid)] border border-[var(--border-subtle)] rounded-xl px-4 py-2.5 pl-10 pr-10 text-sm text-[var(--text-primary)] focus:outline-none focus:border-[var(--accent-primary)] transition-colors"
+                >
+                  {COUNTRY_OPTIONS.map((c) => (
+                    <option key={c.code} value={c.code}>
+                      {c.flag} {c.name} ({c.dialCode})
+                    </option>
+                  ))}
+                </select>
+                <Globe className="w-4 h-4 text-[var(--accent-primary)] absolute left-3.5 top-3 pointer-events-none" />
+                <ChevronDown className="w-4 h-4 text-[var(--text-muted)] absolute right-3.5 top-3 pointer-events-none" />
+              </div>
+              <p className="text-[11px] text-[var(--text-secondary)] leading-snug">
+                আপনি যে দেশ বেছে নেবেন, সেই দেশের ভিডিও সবচেয়ে বেশি গুরুত্ব পাবে (তারপর বাংলা, হিন্দি, উর্দু ও বিশ্বব্যাপী ভিডিও)।
+              </p>
+            </div>
+
             <div>
               <label className="block text-xs font-medium text-[var(--text-secondary)] mb-1">
                 Phone Number or Gmail
               </label>
-              <div className="relative">
-                <input
-                  type="text"
-                  value={regIdentifier}
-                  onChange={(e) => setRegIdentifier(e.target.value)}
-                  placeholder="Enter phone number or Gmail"
-                  autoComplete="username"
-                  required
-                  className="w-full bg-[var(--bg-surface-alt)] border border-[var(--border-subtle)] rounded-xl px-4 py-2.5 pl-10 text-sm text-[var(--text-primary)] placeholder-[var(--text-muted)] focus:outline-none focus:border-[var(--accent-primary)] transition-colors"
-                />
-                <Mail className="w-4 h-4 text-[var(--text-muted)] absolute left-3.5 top-3" />
+              <div className="flex items-center gap-2">
+                {isPhoneRegInput && (
+                  <div
+                    data-testid="reg-country-dial-badge"
+                    className="min-h-[42px] px-3 rounded-xl bg-[var(--bg-surface-alt)] border border-[var(--border-subtle)] flex items-center gap-1.5 text-xs font-bold text-[var(--text-primary)] shrink-0"
+                  >
+                    <span>{selectedCountryOption.flag}</span>
+                    <span className="tabular-nums">{selectedCountryOption.dialCode}</span>
+                  </div>
+                )}
+                <div className="relative flex-1">
+                  <input
+                    type="text"
+                    value={regIdentifier}
+                    onChange={(e) => {
+                      setRegIdentifier(e.target.value);
+                      if (regOtpSent || regOtpVerified) {
+                        setRegOtpSent(false);
+                        setRegOtpVerified(false);
+                        setRegOtpCode('');
+                        setRegOtpPreview('');
+                        setRegOtpNotice('');
+                      }
+                    }}
+                    placeholder={`Mobile (${selectedCountryOption.dialCode}...) or Gmail`}
+                    autoComplete="username"
+                    required
+                    className="w-full bg-[var(--bg-surface-alt)] border border-[var(--border-subtle)] rounded-xl px-4 py-2.5 pl-10 text-sm text-[var(--text-primary)] placeholder-[var(--text-muted)] focus:outline-none focus:border-[var(--accent-primary)] transition-colors"
+                  />
+                  {isPhoneRegInput ? (
+                    <Phone className="w-4 h-4 text-[var(--accent-primary)] absolute left-3.5 top-3" />
+                  ) : (
+                    <Mail className="w-4 h-4 text-[var(--text-muted)] absolute left-3.5 top-3" />
+                  )}
+                </div>
               </div>
             </div>
+
+            {/* 1-Step Mobile OTP Verification (auto-appears when registering with phone number) */}
+            {isPhoneRegInput && (
+              <div className="p-3 rounded-xl bg-[var(--bg-surface-alt)] border border-[var(--border-subtle)] space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-bold text-[var(--text-primary)] flex items-center gap-1.5">
+                    {regOtpVerified ? (
+                      <CheckCircle2 className="w-4 h-4 text-emerald-500" />
+                    ) : (
+                      <ShieldCheck className="w-4 h-4 text-[var(--accent-primary)]" />
+                    )}
+                    {regOtpVerified ? 'Mobile Verified (ভেরিফাইড)' : '1-Step Mobile Verification'}
+                  </span>
+                  {!regOtpVerified && (
+                    <button
+                      type="button"
+                      onClick={handleSendRegOtp}
+                      disabled={isSendingRegOtp}
+                      className="min-h-[34px] px-3 py-1 rounded-lg bg-[var(--accent-primary)] hover:bg-[var(--accent-primary-hover)] text-[var(--accent-primary-contrast)] text-[11px] font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                    >
+                      {isSendingRegOtp && <Loader2 className="w-3 h-3 animate-spin" />}
+                      <span>{regOtpSent ? 'Resend Code' : 'Send Code'}</span>
+                    </button>
+                  )}
+                </div>
+
+                {regOtpNotice && (
+                  <p className={`text-[11px] font-medium ${regOtpVerified ? 'text-emerald-500' : 'text-[var(--text-secondary)]'}`}>
+                    {regOtpNotice}
+                    {regOtpPreview && !regOtpVerified && (
+                      <span className="ml-1.5 px-1.5 py-0.5 rounded bg-[var(--accent-primary-soft)] text-[var(--accent-primary)] font-mono font-bold">
+                        Code: {regOtpPreview}
+                      </span>
+                    )}
+                  </p>
+                )}
+
+                {regOtpSent && !regOtpVerified && (
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      maxLength={6}
+                      value={regOtpCode}
+                      onChange={(e) => setRegOtpCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                      placeholder="6-digit OTP code"
+                      className="flex-1 bg-[var(--bg-surface-solid)] border border-[var(--border-subtle)] rounded-xl px-3 py-2 text-sm text-[var(--text-primary)] font-mono tracking-widest placeholder-[var(--text-muted)] focus:outline-none focus:border-[var(--accent-primary)]"
+                    />
+                    <button
+                      type="button"
+                      onClick={handleVerifyRegOtp}
+                      disabled={isVerifyingRegOtp || regOtpCode.length < 4}
+                      className="min-h-[40px] px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                    >
+                      {isVerifyingRegOtp && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                      <span>Verify</span>
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
 
             <div>
               <label className="block text-xs font-medium text-[var(--text-secondary)] mb-1">
@@ -643,7 +848,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                   type="button"
                   onClick={() => setShowRegPassword((prev) => !prev)}
                   aria-label={showRegPassword ? 'Hide password' : 'Show password'}
-                  className="absolute right-1.5 top-1/2 -translate-y-1/2 w-9 h-9 flex items-center justify-center text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                  className="absolute right-1.5 top-1/2 -translate-y-1/2 w-8 h-8 rounded-lg ml-glass-icon flex items-center justify-center text-[var(--text-muted)] hover:text-[var(--text-primary)]"
                 >
                   {showRegPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                 </button>
@@ -667,28 +872,6 @@ export const AuthModal: React.FC<AuthModalProps> = ({
               </div>
             </div>
 
-            <div>
-              <label className="block text-xs font-medium text-[var(--text-secondary)] mb-1">
-                Country
-              </label>
-              <div className="relative">
-                <select
-                  aria-label="Country"
-                  value={regCountry}
-                  onChange={(e) => setRegCountry(e.target.value)}
-                  className="w-full appearance-none bg-[var(--bg-surface-alt)] border border-[var(--border-subtle)] rounded-xl px-4 py-2.5 pl-10 pr-10 text-sm text-[var(--text-primary)] focus:outline-none focus:border-[var(--accent-primary)] transition-colors"
-                >
-                  {COUNTRY_OPTIONS.map((c) => (
-                    <option key={c.code} value={c.code}>
-                      {c.flag} {c.name}
-                    </option>
-                  ))}
-                </select>
-                <Globe className="w-4 h-4 text-[var(--text-muted)] absolute left-3.5 top-3 pointer-events-none" />
-                <ChevronDown className="w-4 h-4 text-[var(--text-muted)] absolute right-3.5 top-3 pointer-events-none" />
-              </div>
-            </div>
-
             <button
               type="submit"
               disabled={isBusy}
@@ -709,7 +892,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
               onClick={handleGoogleSignIn}
               disabled={isBusy}
               data-testid="firebase-google-signup-btn"
-              className="w-full min-h-[44px] py-2.5 px-4 bg-[var(--bg-surface-alt)] hover:border-[var(--border-strong)] border border-[var(--border-subtle)] text-[var(--text-primary)] font-bold rounded-xl text-xs transition-all flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
+              className="w-full min-h-[44px] py-2.5 px-4 ml-glass-chip hover:border-amber-400/50 text-[var(--text-primary)] font-bold rounded-xl text-xs transition-all flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
             >
               <Globe className="w-4 h-4 text-[var(--accent-gold)]" />
               <span>{isGoogleLoading ? 'Connecting Google...' : 'Continue with Google'}</span>
@@ -803,7 +986,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                       type="button"
                       onClick={() => setShowNewPassword((prev) => !prev)}
                       aria-label={showNewPassword ? 'Hide password' : 'Show password'}
-                      className="absolute right-1.5 top-1/2 -translate-y-1/2 w-8 h-8 flex items-center justify-center text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                      className="absolute right-1.5 top-1/2 -translate-y-1/2 w-8 h-8 rounded-lg ml-glass-icon flex items-center justify-center text-[var(--text-muted)] hover:text-[var(--text-primary)]"
                     >
                       {showNewPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                     </button>

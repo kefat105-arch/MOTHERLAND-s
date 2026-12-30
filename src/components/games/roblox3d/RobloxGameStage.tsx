@@ -14,7 +14,7 @@ import {
   Radar,
   RefreshCw,
   RotateCcw,
-  Send,
+  RotateCw,
   Settings,
   Smile,
   Trophy,
@@ -28,11 +28,15 @@ import {
 import type { RealtimeEvent } from '../../../hooks/useRealtime';
 import { useBackHandler } from '../../../hooks/useBackNavigation';
 import type {
+  GameChatMessageItem,
+  GameChatPlayer,
+} from '../../../services/firebaseSocialService';
+import type {
   RobloxAvatarConfig,
   UserProfile,
   WorldRoomPlayerSnapshot,
-  WorldRoomPublicState,
 } from '../../../types';
+import { GameMessengerOverlay } from '../GameMessengerOverlay';
 import { AvatarCustomizerModal } from './AvatarCustomizerModal';
 import { DalgonaModalOverlay } from './DalgonaModalOverlay';
 import { createUnifiedRobloxWorld, getRobloxWorldMeta } from './gameRegistry';
@@ -171,7 +175,6 @@ export const RobloxGameStage: React.FC<RobloxGameStageProps> = ({
     })()
   );
 
-  const guestWsRef = useRef<WebSocket | null>(null);
   const selfUserIdRef = useRef<string>(currentUser?.id || `wg_${guestIdRef.current}`);
   const serverCtxRef = useRef<ServerWorldContext | null>(null);
   const remoteTargetsRef = useRef<Map<string, WorldRoomPlayerSnapshot>>(new Map());
@@ -212,13 +215,37 @@ export const RobloxGameStage: React.FC<RobloxGameStageProps> = ({
   const [showAvatarModal, setShowAvatarModal] = useState(false);
   const [contextLost, setContextLost] = useState(false);
 
+  // Free Fire-style auto-landscape rotation state
+  const [preferLandscape, setPreferLandscape] = useState(true);
+  const [isViewportPortrait, setIsViewportPortrait] = useState<boolean>(
+    () => typeof window !== 'undefined' && window.innerHeight > window.innerWidth
+  );
+  const applyCssRotate90 = preferLandscape && isViewportPortrait;
+  const rotated90Ref = useRef(applyCssRotate90);
+  rotated90Ref.current = applyCssRotate90;
+
+  useEffect(() => {
+    const syncOrientation = () => {
+      setIsViewportPortrait(window.innerHeight > window.innerWidth);
+    };
+    window.addEventListener('resize', syncOrientation);
+    window.addEventListener('orientationchange', syncOrientation);
+    return () => {
+      window.removeEventListener('resize', syncOrientation);
+      window.removeEventListener('orientationchange', syncOrientation);
+    };
+  }, []);
+
+  useEffect(() => {
+    cameraCtrlRef.current?.setRotated90(applyCssRotate90);
+  }, [applyCssRotate90]);
+
   // Unified Roblox CoreGui States: Core Menu, Leaderboard, Chat, Voice, Camera Sensitivity, Emotes
   const [coreMenuOpen, setCoreMenuOpen] = useState(false);
   const [coreMenuTab, setCoreMenuTab] = useState<'players' | 'settings'>('players');
   const [leaderboardOpen, setLeaderboardOpen] = useState(false);
   const [cameraSens, setCameraSens] = useState(1.0);
   const [chatOpen, setChatOpen] = useState(false);
-  const [chatInput, setChatInput] = useState('');
   const [chatMessages, setChatMessages] = useState<WorldChatEntry[]>([]);
   const [unreadChatCount, setUnreadChatCount] = useState(0);
   const [emoteMenuOpen, setEmoteMenuOpen] = useState(false);
@@ -228,7 +255,6 @@ export const RobloxGameStage: React.FC<RobloxGameStageProps> = ({
 
   const chatOpenRef = useRef(chatOpen);
   chatOpenRef.current = chatOpen;
-  const chatScrollRef = useRef<HTMLDivElement | null>(null);
 
   // WebRTC Voice Mesh Refs
   const localVoiceStreamRef = useRef<MediaStream | null>(null);
@@ -270,22 +296,42 @@ export const RobloxGameStage: React.FC<RobloxGameStageProps> = ({
     30
   );
 
-  // Transmit world events through authenticated App WS or isolated guest WS
+  // Serverless P2P Channel Ref (replaces backend game servers completely)
+  const broadcastRef = useRef<BroadcastChannel | null>(null);
+
+  // Transmit world events through serverless BroadcastChannel peer mesh (zero custom server)
   const emitWorldWs = useCallback(
     (event: string, payload: Record<string, any>): boolean => {
-      if (currentUser) {
-        return sendWsEvent(event, payload);
+      const ch = broadcastRef.current;
+      const msgPayload = {
+        ...payload,
+        event,
+        type: event,
+        userId: selfUserIdRef.current,
+        displayName:
+          currentUser?.displayName || `Player-${guestIdRef.current.slice(-4).toUpperCase()}`,
+        avatarConfig: avatarConfigRef.current,
+        ts: Date.now(),
+      };
+      if (event === 'world:chat' && payload.text) {
+        const entry: WorldChatEntry = {
+          id: `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          userId: selfUserIdRef.current,
+          displayName: msgPayload.displayName,
+          text: String(payload.text || ''),
+          ts: Date.now(),
+        };
+        setChatMessages((prev) => [...prev.slice(-49), entry]);
       }
-      const ws = guestWsRef.current;
-      if (!ws || ws.readyState !== WebSocket.OPEN) return false;
+      if (!ch) return true;
       try {
-        ws.send(JSON.stringify({ event, payload }));
+        ch.postMessage(msgPayload);
         return true;
       } catch {
         return false;
       }
     },
-    [currentUser, sendWsEvent]
+    [currentUser]
   );
 
   const emitWorldWsRef = useRef(emitWorldWs);
@@ -434,235 +480,186 @@ export const RobloxGameStage: React.FC<RobloxGameStageProps> = ({
     };
   }, [stopVoiceChat]);
 
-  const applyRoomStateSnapshot = useCallback(
-    (state: WorldRoomPublicState, explicitSelfId?: string) => {
-      if (!state || state.worldId !== worldId) return;
-      if (explicitSelfId) {
-        selfUserIdRef.current = explicitSelfId;
-      }
-      const selfId = selfUserIdRef.current;
-
-      const roster = state.players || [];
-      const selfSnap = roster.find((p) => p.userId === selfId);
-
-      serverCtxRef.current = {
-        phase: state.phase,
-        phaseTimer: state.phaseTimer,
-        phaseData: state.phaseData || {},
-        playerCount: state.playerCount,
-        selfUserId: selfId,
-        selfScore: selfSnap?.score ?? 0,
-      };
-      const hospState = state.worldId === 'horror_hospital' ? state.phaseData?.hospital : null;
-      const totalParticipants = hospState ? Number(hospState.totalParticipants || 8) : (state.playerCount || Math.max(1, roster.length));
-      setServerHud({
-        serverNumber: state.serverNumber || 1,
-        playerCount: totalParticipants,
-        maxPlayers: state.maxPlayers || (state.worldId === 'horror_hospital' ? 8 : 25),
-        players: roster,
-      });
-
-      const nextMap = new Map<string, WorldRoomPlayerSnapshot>();
-      for (const p of roster) {
-        if (p.userId !== selfId) {
-          nextMap.set(p.userId, p);
-        }
-      }
-      remoteTargetsRef.current = nextMap;
-    },
-    [worldId]
-  );
-
-  // Real 25-Player Room WebSocket Bridge (Movement + Chat + WebRTC Voice)
+  // Serverless Peer-to-Peer BroadcastChannel Mesh (Zero Custom Server)
   useEffect(() => {
+    const selfId = currentUser?.id || guestIdRef.current;
+    selfUserIdRef.current = selfId;
     const displayName =
       currentUser?.displayName || `Player-${guestIdRef.current.slice(-4).toUpperCase()}`;
 
-    const handleIncomingEvent = (evt: RealtimeEvent | Record<string, any>) => {
-      const evType = evt.type || evt.event;
-      if (!evType) return;
-      if (evType === 'world:joined') {
-        const state = evt.state as WorldRoomPublicState | undefined;
-        if (state) applyRoomStateSnapshot(state, evt.selfUserId);
-      } else if (evType === 'world:state') {
-        const state = evt.state as WorldRoomPublicState | undefined;
-        if (state) applyRoomStateSnapshot(state);
-      } else if (evType === 'world:player_moved') {
-        const p = evt.player as WorldRoomPlayerSnapshot | undefined;
-        if (p && p.userId && p.userId !== selfUserIdRef.current) {
-          remoteTargetsRef.current.set(p.userId, p);
-        }
-      } else if (evType === 'world:player_left') {
-        const uid = String(evt.userId || '');
-        if (uid) {
-          remoteTargetsRef.current.delete(uid);
-          closeVoicePeer(uid);
-          setServerHud((prev) => ({
-            ...prev,
-            playerCount: typeof evt.playerCount === 'number' ? Math.max(1, evt.playerCount) : Math.max(1, prev.playerCount - 1),
-            players: prev.players.filter((pl) => pl.userId !== uid),
-          }));
-        }
-      } else if (evType === 'world:chat') {
-        const msg: WorldChatEntry = {
-          id: `${evt.ts || Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-          userId: String(evt.userId || ''),
-          displayName: String(evt.displayName || 'Player'),
-          text: String(evt.text || ''),
-          ts: Number(evt.ts || Date.now()),
-        };
-        if (msg.text) {
-          setChatMessages((prev) => [...prev.slice(-49), msg]);
-          if (!chatOpenRef.current && msg.userId !== selfUserIdRef.current) {
-            setUnreadChatCount((c) => c + 1);
-          }
-        }
-      } else if (evType === 'world:voice_state') {
-        const uid = String(evt.userId || '');
-        if (uid) {
-          const speaking = Boolean(evt.speaking);
-          const target = remoteTargetsRef.current.get(uid);
-          if (target) {
-            target.speaking = speaking;
-          }
-          setServerHud((prev) => ({
-            ...prev,
-            players: prev.players.map((p) => (p.userId === uid ? { ...p, speaking } : p)),
-          }));
-        }
-      } else if (evType === 'world:voice_signal') {
-        const fromId = String(evt.fromUserId || '');
-        if (fromId && fromId !== selfUserIdRef.current) {
-          void handleVoiceSignalMessage(fromId, evt.signalData);
-        }
-      }
-    };
+    const initialPeers = new Map<string, WorldRoomPlayerSnapshot>();
 
-    if (currentUser) {
-      selfUserIdRef.current = currentUser.id;
-      const unsub = subscribeSpyEvents(handleIncomingEvent);
-
-      const joinNow = () => {
-        sendWsEvent('world:join', {
-          worldId,
+    const syncHudFromPeers = () => {
+      const list = Array.from(initialPeers.values());
+      const fullList: WorldRoomPlayerSnapshot[] = [
+        {
+          userId: selfId,
           displayName,
           avatarConfig: avatarConfigRef.current,
-        });
-      };
-      joinNow();
-      const retryTimer = window.setTimeout(() => {
-        if (!serverCtxRef.current) joinNow();
-      }, 900);
+          x: 0,
+          y: 0,
+          z: 0,
+          yaw: 0,
+          speed: 0,
+          grounded: true,
+          actionActive: false,
+          inCar: false,
+          score: 0,
+          speaking: voiceActiveRef.current,
+        },
+        ...list,
+      ];
+      setServerHud({
+        serverNumber: 1,
+        playerCount: Math.max(1, fullList.length),
+        maxPlayers: worldId === 'horror_hospital' ? 8 : 25,
+        players: fullList,
+      });
+    };
 
+    serverCtxRef.current = {
+      phase: 'playing',
+      phaseTimer: 0,
+      phaseData: {},
+      playerCount: 1,
+      selfUserId: selfId,
+      selfScore: 0,
+    };
+    syncHudFromPeers();
+
+    if (typeof BroadcastChannel === 'undefined') {
       return () => {
-        window.clearTimeout(retryTimer);
-        unsub();
-        sendWsEvent('world:leave', {});
         serverCtxRef.current = null;
         remoteTargetsRef.current.clear();
       };
     }
 
-    // Fallback Guest WebSocket so non-logged-in users still join live 25-player Server #1 -> #2!
-    let closed = false;
-    let guestWs: WebSocket | null = null;
-    let pingTimer: number | null = null;
-    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const wsUrl = `${protocol}//${window.location.host}/ws?worldGuest=1&guestId=${encodeURIComponent(
-      guestIdRef.current
-    )}`;
+    const ch = new BroadcastChannel(`ml_serverless_world_${worldId}`);
+    broadcastRef.current = ch;
 
-    try {
-      guestWs = new WebSocket(wsUrl);
-      guestWsRef.current = guestWs;
-    } catch {
-      guestWs = null;
-    }
+    const handlePeerMsg = (ev: MessageEvent) => {
+      const data = ev.data as Record<string, any> | null;
+      if (!data) return;
+      const evType = data.type || data.event;
+      const uid = String(data.userId || '');
+      if (!evType || !uid || uid === selfId) return;
 
-    if (guestWs) {
-      guestWs.onopen = () => {
-        if (closed || !guestWs) return;
-        guestWs.send(
-          JSON.stringify({
-            event: 'world:join',
-            payload: {
-              worldId,
+      if (evType === 'world:join' || evType === 'world:move') {
+        const snap: WorldRoomPlayerSnapshot = {
+          userId: uid,
+          displayName: String(data.displayName || 'Player'),
+          avatarConfig: data.avatarConfig || avatarConfigRef.current,
+          x: Number(data.x || 0),
+          y: Number(data.y || 0),
+          z: Number(data.z || 0),
+          yaw: Number(data.yaw || 0),
+          speed: Number(data.speed || 0),
+          grounded: data.grounded !== false,
+          actionActive: Boolean(data.actionActive),
+          inCar: Boolean(data.inCar),
+          score: Number(data.score || 0),
+          speaking: Boolean(data.speaking),
+        };
+        initialPeers.set(uid, snap);
+        remoteTargetsRef.current.set(uid, snap);
+        if (evType === 'world:join') {
+          syncHudFromPeers();
+          try {
+            ch.postMessage({
+              event: 'world:move',
+              type: 'world:move',
+              userId: selfId,
               displayName,
               avatarConfig: avatarConfigRef.current,
-            },
-          })
-        );
-        pingTimer = window.setInterval(() => {
-          if (guestWs && guestWs.readyState === WebSocket.OPEN) {
-            try {
-              guestWs.send(JSON.stringify({ event: 'ping', payload: { ts: Date.now() } }));
-            } catch {
-              // ignore
-            }
-          }
-        }, 25000);
-      };
-
-      guestWs.onmessage = (msg) => {
-        try {
-          const parsed = JSON.parse(String(msg.data || '{}')) as Record<string, any>;
-          const eventType = parsed.event || parsed.type;
-          if (!eventType || eventType === 'pong') return;
-          const payload = parsed.payload && typeof parsed.payload === 'object' ? parsed.payload : parsed;
-          handleIncomingEvent({ ...payload, type: eventType });
-        } catch {
-          // ignore malformed messages
-        }
-      };
-    }
-
-    return () => {
-      closed = true;
-      if (pingTimer) window.clearInterval(pingTimer);
-      if (guestWs) {
-        if (guestWs.readyState === WebSocket.OPEN) {
-          try {
-            guestWs.send(JSON.stringify({ event: 'world:leave', payload: {} }));
+            });
           } catch {
             // ignore
           }
         }
-        try {
-          guestWs.close();
-        } catch {
-          // ignore
+      } else if (evType === 'world:player_left' || evType === 'world:leave') {
+        initialPeers.delete(uid);
+        remoteTargetsRef.current.delete(uid);
+        closeVoicePeer(uid);
+        syncHudFromPeers();
+      } else if (evType === 'world:chat') {
+        const msg: WorldChatEntry = {
+          id: `${data.ts || Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          userId: uid,
+          displayName: String(data.displayName || 'Player'),
+          text: String(data.text || ''),
+          ts: Number(data.ts || Date.now()),
+        };
+        if (msg.text) {
+          setChatMessages((prev) => [...prev.slice(-49), msg]);
+          if (!chatOpenRef.current) setUnreadChatCount((c) => c + 1);
+        }
+      } else if (evType === 'world:voice_state') {
+        const speaking = Boolean(data.speaking);
+        const existing = initialPeers.get(uid);
+        if (existing) existing.speaking = speaking;
+        const target = remoteTargetsRef.current.get(uid);
+        if (target) target.speaking = speaking;
+        syncHudFromPeers();
+      } else if (evType === 'world:voice_signal') {
+        if (data.targetUserId === selfId) {
+          void handleVoiceSignalMessage(uid, data.signalData);
         }
       }
-      if (guestWsRef.current === guestWs) guestWsRef.current = null;
+    };
+
+    ch.onmessage = handlePeerMsg;
+    try {
+      ch.postMessage({
+        event: 'world:join',
+        type: 'world:join',
+        userId: selfId,
+        displayName,
+        avatarConfig: avatarConfigRef.current,
+      });
+    } catch {
+      // ignore
+    }
+
+    return () => {
+      try {
+        ch.postMessage({ event: 'world:leave', type: 'world:leave', userId: selfId });
+        ch.close();
+      } catch {
+        // ignore
+      }
+      if (broadcastRef.current === ch) broadcastRef.current = null;
       serverCtxRef.current = null;
       remoteTargetsRef.current.clear();
     };
-  }, [
-    worldId,
-    currentUser,
-    sendWsEvent,
-    subscribeSpyEvents,
-    applyRoomStateSnapshot,
-    closeVoicePeer,
-    handleVoiceSignalMessage,
-  ]);
+  }, [worldId, currentUser, closeVoicePeer, handleVoiceSignalMessage]);
 
-  // Auto-scroll chat box when new messages arrive
-  useEffect(() => {
-    if (chatOpen && chatScrollRef.current) {
-      chatScrollRef.current.scrollTop = chatScrollRef.current.scrollHeight;
-    }
-  }, [chatMessages.length, chatOpen]);
+  const messengerGameId = customGameDef?.id || `roblox3d_${worldId}`;
+  const messengerGameTitle =
+    customGameDef?.title || worldMeta?.entry.name || hud.worldTitle || 'MOTHERLAND 3D';
 
-  const handleSendChat = (e?: React.FormEvent) => {
-    e?.preventDefault();
-    const clean = chatInput.trim();
-    if (!clean) return;
-    robloxAudio.unlock();
-    robloxAudio.playClick();
-    emitWorldWs('world:chat', { text: clean.slice(0, 140) });
-    setChatInput('');
-  };
+  const messengerExtraMessages = useMemo<GameChatMessageItem[]>(
+    () =>
+      chatMessages.map((m) => ({
+        id: m.id,
+        gameId: messengerGameId,
+        senderUid: m.userId,
+        senderName: m.displayName,
+        text: m.text,
+        createdAtMs: m.ts,
+        source: 'ws',
+      })),
+    [chatMessages, messengerGameId]
+  );
+
+  const messengerExtraPlayers = useMemo<GameChatPlayer[]>(
+    () =>
+      (serverHud.players || []).map((p) => ({
+        uid: p.userId,
+        displayName: p.displayName,
+        lastSeenMs: Date.now(),
+      })),
+    [serverHud.players]
+  );
 
   const triggerEmote = (label: string) => {
     robloxAudio.unlock();
@@ -1116,11 +1113,13 @@ export const RobloxGameStage: React.FC<RobloxGameStageProps> = ({
     };
   }, [worldId, customGameDef, initialSquidStage, clearAllMovementInputs]);
 
-  // Joystick Pointer Handlers with strict 0.16 radial deadband
+  // Joystick Pointer Handlers with strict 0.16 radial deadband + 90deg landscape mapping
   const updateJoyFromPointer = (clientX: number, clientY: number) => {
     const maxR = 44;
-    const dx = clientX - joyCenterRef.current.x;
-    const dy = clientY - joyCenterRef.current.y;
+    const rawDx = clientX - joyCenterRef.current.x;
+    const rawDy = clientY - joyCenterRef.current.y;
+    const dx = rotated90Ref.current ? rawDy : rawDx;
+    const dy = rotated90Ref.current ? -rawDx : rawDy;
     const dist = Math.hypot(dx, dy);
     const clamped = Math.min(maxR, dist);
     const ang = Math.atan2(dy, dx);
@@ -1183,15 +1182,19 @@ export const RobloxGameStage: React.FC<RobloxGameStageProps> = ({
   const hasNextSquidStage =
     worldId === 'squid_game' && currentSquidIdx >= 0 && currentSquidIdx < SQUID_STAGES.length - 1;
 
-  const recentToastChat = chatMessages.slice(-2);
   const selfName =
     currentUser?.displayName || `Player-${guestIdRef.current.slice(-4).toUpperCase()}`;
 
   return (
-    <div
-      data-testid="roblox-3d-stage"
-      className="fixed inset-0 z-50 h-[100dvh] w-full bg-[#070a12] text-slate-100 select-none overflow-hidden"
-    >
+    <div className="fixed inset-0 z-50 bg-black overflow-hidden">
+      <div
+        data-testid="roblox-3d-stage"
+        className={
+          applyCssRotate90
+            ? 'absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[100dvh] h-[100dvw] rotate-90 bg-[#070a12] text-slate-100 select-none overflow-hidden'
+            : 'absolute inset-0 h-full w-full bg-[#070a12] text-slate-100 select-none overflow-hidden'
+        }
+      >
       {/* Hidden Remote Room WebRTC Audio Playback Elements */}
       {remoteAudioStreams.map(({ userId, stream }) => (
         <RemoteAudioPlayer key={userId} stream={stream} />
@@ -1202,7 +1205,7 @@ export const RobloxGameStage: React.FC<RobloxGameStageProps> = ({
 
       {/* First-Person Crosshair Reticle */}
       {isFirstPerson && hud.phase === 'playing' && !hud.dalgona?.active && (
-        <div className="pointer-events-none fixed inset-0 z-10 flex items-center justify-center">
+        <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center">
           <div className="relative w-5 h-5 flex items-center justify-center">
             <div className="w-1.5 h-1.5 rounded-full bg-white shadow-[0_0_6px_rgba(0,0,0,0.9)]" />
             <div className="absolute inset-0 rounded-full border border-white/45" />
@@ -1211,7 +1214,7 @@ export const RobloxGameStage: React.FC<RobloxGameStageProps> = ({
       )}
 
       {/* ROBLOX COREGUI TOPBAR */}
-      <header className="pointer-events-none fixed top-0 inset-x-0 z-20 p-2.5 sm:p-3 flex flex-col gap-2">
+      <header className="pointer-events-none absolute top-0 inset-x-0 z-20 p-2.5 sm:p-3 flex flex-col gap-2">
         <div className="flex items-start justify-between gap-2">
           {/* TOP-LEFT ROBLOX COREGUI PILL BAR */}
           <div className="pointer-events-auto flex flex-col gap-2 min-w-0">
@@ -1288,77 +1291,6 @@ export const RobloxGameStage: React.FC<RobloxGameStageProps> = ({
             {voiceError && (
               <div className="px-3 py-1 rounded-lg bg-rose-950/95 border border-rose-500/40 text-[10px] font-bold text-rose-200 max-w-xs">
                 {voiceError}
-              </div>
-            )}
-
-            {/* Floating Chat Toasts when Chat Box is collapsed */}
-            {!chatOpen && recentToastChat.length > 0 && (
-              <div className="pointer-events-none flex flex-col gap-1 max-w-[260px]">
-                {recentToastChat.map((m) => (
-                  <div
-                    key={m.id}
-                    className="px-2.5 py-1 rounded-lg bg-[#12141a]/80 text-[11px] text-slate-100 truncate"
-                  >
-                    <span className="font-black text-amber-300">{m.displayName}: </span>
-                    <span>{m.text}</span>
-                  </div>
-                ))}
-              </div>
-            )}
-
-            {/* Roblox-Style Corner Chat Window */}
-            {chatOpen && (
-              <div
-                data-testid="roblox-chat-drawer"
-                className="w-[270px] sm:w-[320px] rounded-xl bg-[#12141a]/92 border border-white/15 shadow-2xl overflow-hidden flex flex-col"
-              >
-                <div className="px-3 py-2 border-b border-white/10 flex items-center justify-between text-[11px] font-bold text-slate-200 tabular-nums">
-                  <span>Server #{serverHud.serverNumber} · Chat ({serverHud.playerCount}/{serverHud.maxPlayers})</span>
-                  <button
-                    type="button"
-                    onClick={() => setChatOpen(false)}
-                    className="text-slate-400 hover:text-white"
-                    aria-label="Close Chat"
-                  >
-                    <X className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-
-                <div
-                  ref={chatScrollRef}
-                  className="h-36 overflow-y-auto px-3 py-2 space-y-1.5 text-xs"
-                >
-                  {chatMessages.length === 0 ? (
-                    <p className="text-[11px] text-slate-400">
-                      এই রুমের সবার সাথে কথা বলুন বা মেসেজ দিন...
-                    </p>
-                  ) : (
-                    chatMessages.map((m) => (
-                      <div key={m.id} className="leading-snug break-words">
-                        <span className="font-bold text-sky-300">{m.displayName}: </span>
-                        <span className="text-slate-100">{m.text}</span>
-                      </div>
-                    ))
-                  )}
-                </div>
-
-                <form onSubmit={handleSendChat} className="p-2 border-t border-white/10 flex items-center gap-1.5">
-                  <input
-                    type="text"
-                    value={chatInput}
-                    onChange={(e) => setChatInput(e.target.value)}
-                    placeholder="মেসেজ লিখুন..."
-                    maxLength={140}
-                    className="flex-1 bg-white/10 rounded-lg px-2.5 py-1.5 text-xs text-white placeholder-slate-400 focus:outline-none focus:ring-1 focus:ring-white/40"
-                  />
-                  <button
-                    type="submit"
-                    className="w-8 h-8 rounded-lg bg-[#00b06f] hover:bg-[#00c47c] text-white flex items-center justify-center shrink-0"
-                    aria-label="Send Message"
-                  >
-                    <Send className="w-3.5 h-3.5" />
-                  </button>
-                </form>
               </div>
             )}
           </div>
@@ -1478,6 +1410,21 @@ export const RobloxGameStage: React.FC<RobloxGameStageProps> = ({
 
               <button
                 type="button"
+                data-testid="roblox-rotate-toggle"
+                onClick={() => setPreferLandscape((v) => !v)}
+                className={`w-9 h-9 rounded-full border flex items-center justify-center transition-colors ${
+                  preferLandscape
+                    ? 'bg-[#00b06f]/90 border-[#00b06f] text-white'
+                    : 'bg-[#12141a]/90 border-white/15 text-slate-200 hover:border-white/35'
+                }`}
+                title="Rotate Screen (Landscape / Portrait)"
+                aria-label="Rotate Screen"
+              >
+                <RotateCw className="w-3.5 h-3.5" />
+              </button>
+
+              <button
+                type="button"
                 data-testid="roblox-camera-toggle"
                 onClick={handleToggleCamera}
                 className="h-9 px-2.5 rounded-full bg-[#12141a]/90 border border-white/15 hover:border-white/35 text-[11px] font-black text-slate-100 flex items-center gap-1"
@@ -1504,7 +1451,7 @@ export const RobloxGameStage: React.FC<RobloxGameStageProps> = ({
             {leaderboardOpen && (
               <div className="w-56 rounded-xl bg-[#12141a]/90 border border-white/15 shadow-2xl overflow-hidden text-[11px]">
                 <div className="px-3 py-1.5 border-b border-white/10 flex items-center justify-between text-slate-400 font-bold">
-                  <span>Players · S#{serverHud.serverNumber}</span>
+                  <span>Players · P2P</span>
                   <span>{hud.scoreLabel}</span>
                 </div>
                 <div className="max-h-52 overflow-y-auto divide-y divide-white/5">
@@ -1581,7 +1528,7 @@ export const RobloxGameStage: React.FC<RobloxGameStageProps> = ({
       {coreMenuOpen && (
         <div
           data-testid="roblox-core-menu-modal"
-          className="fixed inset-0 z-40 bg-black/75 flex items-center justify-center p-3"
+          className="absolute inset-0 z-40 bg-black/75 flex items-center justify-center p-3"
         >
           <div className="w-full max-w-lg max-h-[85dvh] rounded-2xl bg-[#191b1f] border border-white/15 shadow-2xl overflow-hidden flex flex-col">
             <div className="px-4 py-3 border-b border-white/10 flex items-center justify-between gap-2 bg-[#12141a]">
@@ -1590,7 +1537,7 @@ export const RobloxGameStage: React.FC<RobloxGameStageProps> = ({
                   {customGameDef?.title || worldMeta?.entry.name || hud.worldTitle}
                 </h2>
                 <p className="text-[11px] font-bold text-slate-400 tabular-nums">
-                  Server #{serverHud.serverNumber} · {serverHud.playerCount}/{serverHud.maxPlayers} Players
+                  P2P Room · {serverHud.playerCount}/{serverHud.maxPlayers} Players
                 </p>
               </div>
               <button
@@ -1656,7 +1603,7 @@ export const RobloxGameStage: React.FC<RobloxGameStageProps> = ({
                       <div className="min-w-0">
                         <p className="text-xs font-black text-white truncate">{selfName} (You)</p>
                         <p className="text-[10px] text-slate-300">
-                          {voiceActive ? 'Voice Active' : 'Server #' + serverHud.serverNumber}
+                          {voiceActive ? 'Voice Active' : 'Serverless P2P'}
                         </p>
                       </div>
                     </div>
@@ -1845,7 +1792,7 @@ export const RobloxGameStage: React.FC<RobloxGameStageProps> = ({
 
       {/* Squid Game SEASON 1 ONLY Stage Selector */}
       {showStagePicker && hud.canSwitchStage && (
-        <div className="fixed inset-0 z-40 bg-black/75 flex items-center justify-center p-3">
+        <div className="absolute inset-0 z-40 bg-black/75 flex items-center justify-center p-3">
           <div className="w-full max-w-xl max-h-[85dvh] overflow-y-auto rounded-3xl bg-[#0f1626] border border-rose-500/40 p-4 sm:p-5 space-y-3">
             <div className="flex items-center justify-between gap-2">
               <div>
@@ -1893,7 +1840,7 @@ export const RobloxGameStage: React.FC<RobloxGameStageProps> = ({
 
       {/* Context Lost Recovery Notice */}
       {contextLost && (
-        <div className="fixed inset-0 z-40 bg-black/85 flex items-center justify-center p-4">
+        <div className="absolute inset-0 z-40 bg-black/85 flex items-center justify-center p-4">
           <div className="rounded-2xl bg-slate-900 border border-amber-400/50 p-5 text-center space-y-3 max-w-xs">
             <p className="text-sm font-black text-amber-300">3D Graphics Context Paused</p>
             <button
@@ -1909,7 +1856,7 @@ export const RobloxGameStage: React.FC<RobloxGameStageProps> = ({
 
       {/* Stage Clear / Eliminated / Victory Overlay */}
       {hud.phase !== 'playing' && (
-        <div className="fixed inset-0 z-30 bg-black/70 flex items-center justify-center p-4">
+        <div className="absolute inset-0 z-30 bg-black/70 flex items-center justify-center p-4">
           <div className="w-full max-w-sm rounded-3xl bg-[#0e1525] border border-white/15 p-5 text-center space-y-4 shadow-2xl">
             <div className="space-y-1">
               <p
@@ -1933,9 +1880,9 @@ export const RobloxGameStage: React.FC<RobloxGameStageProps> = ({
                 <p className="text-base font-black text-amber-300">{hud.score}</p>
               </div>
               <div>
-                <p className="text-slate-400 font-semibold">Server</p>
+                <p className="text-slate-400 font-semibold">Mode</p>
                 <p className="text-base font-black text-teal-300">
-                  #{serverHud.serverNumber} ({serverHud.playerCount}/{serverHud.maxPlayers})
+                  Serverless ({serverHud.playerCount}/{serverHud.maxPlayers})
                 </p>
               </div>
             </div>
@@ -1980,7 +1927,7 @@ export const RobloxGameStage: React.FC<RobloxGameStageProps> = ({
 
       {/* Authentic Roblox Dynamic Touch Controls */}
       {hud.phase === 'playing' && !hud.dalgona?.active && (
-        <div className="pointer-events-none fixed bottom-0 inset-x-0 z-20 p-3 sm:p-5 flex items-end justify-between">
+        <div className="pointer-events-none absolute bottom-0 inset-x-0 z-20 p-3 sm:p-5 flex items-end justify-between">
           {/* Roblox Dynamic Frosted Thumbstick */}
           <div
             onPointerDown={handleJoyDown}
@@ -2147,6 +2094,27 @@ export const RobloxGameStage: React.FC<RobloxGameStageProps> = ({
           </div>
         </div>
       )}
+      {/* Unified In-Game MOTHERLAND Game Messenger (scoped exclusively to active players of this 3D world) */}
+      <GameMessengerOverlay
+        gameId={messengerGameId}
+        gameTitle={messengerGameTitle}
+        nativeChatZone="none"
+        defaultCorner="top-left"
+        offsetTopClass="top-14"
+        expanded={chatOpen}
+        hideCollapsedDock={true}
+        onExpandedChange={(open) => {
+          setChatOpen(open);
+          if (open) setUnreadChatCount(0);
+        }}
+        currentUser={currentUser}
+        sendWsEvent={sendWsEvent}
+        subscribeSpyEvents={subscribeSpyEvents}
+        extraMessages={messengerExtraMessages}
+        extraPlayers={messengerExtraPlayers}
+        onMirrorLocalMessage={(text) => emitWorldWs('world:chat', { text: text.slice(0, 140) })}
+      />
+      </div>
     </div>
   );
 };

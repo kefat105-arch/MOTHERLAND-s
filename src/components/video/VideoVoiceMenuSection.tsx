@@ -25,9 +25,9 @@ const LANGUAGE_META: Record<
   VideoVoiceLanguage,
   { label: string; sublabel: string }
 > = {
-  bn: { label: 'বাংলা', sublabel: 'অটো বাংলা (Bangla Default)' },
+  bn: { label: 'বাংলা', sublabel: 'বাংলা ভাষা (Bangla Voice)' },
   hi: { label: 'হিন্দি', sublabel: 'Hindi Voice' },
-  original: { label: 'Original', sublabel: 'অরিজিনাল সাউন্ড' },
+  original: { label: 'Original', sublabel: 'অরিজিনাল সাউন্ড (Default)' },
 };
 
 export const VideoVoiceLanguageMenuItem: React.FC<VideoVoiceLanguageMenuItemProps> = ({

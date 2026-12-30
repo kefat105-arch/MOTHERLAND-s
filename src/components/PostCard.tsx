@@ -18,7 +18,6 @@ import {
   Ban,
   Download,
   CheckCircle2,
-  WifiOff,
   Play,
   Camera,
   Music2,
@@ -33,7 +32,6 @@ import {
   useOfflineVaultState,
   resolveOfflineMediaUrl,
   useOfflineMediaSrc,
-  useOfflineConnectivity,
 } from '../services/offlineVideoEngine';
 import type { PlatformSource, Post, ReactionType, UserProfile } from '../types';
 import { useBackHandler } from '../hooks/useBackNavigation';
@@ -51,6 +49,7 @@ import {
   TranslatableText,
 } from './common/ExpandableTranslatableText';
 import { VideoBrandOverlay } from './common/VideoBrandOverlay';
+import { SupportButton } from './common/SupportButton';
 import { buildMotherlandPostShareUrl } from '../utils/videoShareLinks';
 import {
   buildYouTubeEmbedUrl,
@@ -79,8 +78,20 @@ import {
   VideoVoiceLanguageMenuItem,
   VideoDubbingSubtitleBar,
 } from './video/VideoVoiceMenuSection';
-import { warmVideoStreamFast } from '../utils/instantVideoPreloader';
+import { warmVideoStreamFast, yieldPrewarmForActivePlayback } from '../utils/instantVideoPreloader';
 import { markBrokenVideo } from '../services/brokenVideoGuard';
+import { prefetchCommentsForMedia } from '../services/comments/commentCacheEngine';
+import {
+  clearVideoStallRecovery,
+  handleVideoStallOrWait,
+  isVideoRecoveringStall,
+} from '../utils/videoStallRecovery';
+import {
+  getCommentsMediaLocked,
+  setCommentsMediaLock,
+  subscribeCommentsMediaLock,
+} from '../utils/commentsMediaLock';
+import { unwrapDirectMediaUrl } from '../services/standaloneSocialFeedService';
 
 interface PostCardProps {
   post: Post;
@@ -89,7 +100,19 @@ interface PostCardProps {
   onOpenComments: (
     postId: string,
     youtubeVideoId?: string,
-    meta?: { source?: PlatformSource; externalUrl?: string }
+    meta?: {
+      source?: PlatformSource;
+      externalUrl?: string;
+      originalUrl?: string;
+      creatorId?: string;
+      creatorName?: string;
+      creatorUsername?: string;
+      creatorAvatar?: string;
+      mediaType?: 'image' | 'video' | 'none' | 'text';
+      videoUrl?: string;
+      thumbnailUrl?: string;
+      startTime?: number;
+    }
   ) => void;
   onToggleSave: (postId: string) => void;
   onSharePost?: (postId: string) => Promise<void> | void;
@@ -139,12 +162,11 @@ export const PostCard: React.FC<PostCardProps> = ({
   const [ytEmbedSrc, setYtEmbedSrc] = useState<string>('');
   const [fallbackVideoUrl, setFallbackVideoUrl] = useState<string>('');
   const [playbackTime, setPlaybackTime] = useState(0);
-  const { isOnline } = useOfflineConnectivity();
   const resolvedVideoUrl = useOfflineMediaSrc(
     post.mediaType === 'video' ? post.mediaUrl : undefined,
     Boolean(post.mediaUrl)
   );
-  const resolvedThumbUrl = useOfflineMediaSrc(post.thumbnailUrl, !isOnline);
+  const resolvedThumbUrl = useOfflineMediaSrc(post.thumbnailUrl, false);
   const offlineVault = useOfflineVaultState();
   const isVideoPost = post.mediaType === 'video' || post.source === 'youtube';
   const dubKey = post.externalId || post.id;
@@ -161,6 +183,18 @@ export const PostCard: React.FC<PostCardProps> = ({
   const isNearViewportRef = useRef(false);
   const ytEmbedSrcRef = useRef('');
   ytEmbedSrcRef.current = ytEmbedSrc;
+  const lockedVideoSrcRef = useRef<string>('');
+  const releaseDecoderTimerRef = useRef<number | null>(null);
+  const nearViewportTimerRef = useRef<number | null>(null);
+  const userPausedRef = useRef(false);
+  const ytUserPausedRef = useRef(false);
+  const lastYtAutoResumeAtRef = useRef(0);
+  const lastNativePointerAtRef = useRef(0);
+  const programmaticPauseRef = useRef(false);
+  const ytCurrentTimeRef = useRef(0);
+  const commentsLockedRef = useRef(getCommentsMediaLocked());
+  const [isCommentsLocked, setIsCommentsLocked] = useState(() => getCommentsMediaLocked());
+  const wasPlayingBeforeCommentsRef = useRef(false);
   const inlineWatchedSecRef = useRef(0);
   const inlineSuppressedRef = useRef(false);
   const carouselStartXRef = useRef<number | null>(null);
@@ -168,9 +202,33 @@ export const PostCard: React.FC<PostCardProps> = ({
   const silenceOriginalRef = useRef(false);
   const hardMuteOriginalRef = useRef(false);
   const duckVolumeRef = useRef(100);
+  const voiceLangRef = useRef<string>('original');
+  const lastPlaybackTimeUiAtRef = useRef(0);
   const isMutedRef = useRef(isMuted);
   isMutedRef.current = isMuted;
   const autoplayCandidateId = `post_media_${post.id}`;
+  const postSnapshotRef = useRef({
+    id: post.id,
+    source: post.source,
+    externalId: post.externalId,
+    mediaType: post.mediaType,
+    mediaUrl: post.mediaUrl,
+    originalUrl: post.originalUrl,
+    content: post.content,
+    authorName: post.author.displayName,
+    dubKey,
+  });
+  postSnapshotRef.current = {
+    id: post.id,
+    source: post.source,
+    externalId: post.externalId,
+    mediaType: post.mediaType,
+    mediaUrl: post.mediaUrl,
+    originalUrl: post.originalUrl,
+    content: post.content,
+    authorName: post.author.displayName,
+    dubKey,
+  };
 
   useBackHandler(
     `post-lightbox-${post.id}`,
@@ -178,6 +236,79 @@ export const PostCard: React.FC<PostCardProps> = ({
     () => setLightboxIndex(null),
     75
   );
+
+  // Pause & mute Home feed inline videos whenever CommentsDrawer top video stage is active
+  useEffect(() => {
+    return subscribeCommentsMediaLock((lockState) => {
+      commentsLockedRef.current = lockState.locked;
+      setIsCommentsLocked(lockState.locked);
+      if (lockState.locked) {
+        const wasPlaying =
+          postSnapshotRef.current.source === 'youtube'
+            ? isFeedActiveRef.current && !ytUserPausedRef.current
+            : Boolean(inlineVideoRef.current && !inlineVideoRef.current.paused);
+        wasPlayingBeforeCommentsRef.current = wasPlaying;
+        if (inlineYtIframeRef.current) {
+          inlineYtPlayingRef.current = false;
+          sendYTCommand(inlineYtIframeRef.current, 'pauseVideo');
+          sendYTCommand(inlineYtIframeRef.current, 'mute');
+        }
+        if (inlineVideoRef.current) {
+          clearVideoStallRecovery(inlineVideoRef.current);
+          programmaticPauseRef.current = true;
+          inlineVideoRef.current.muted = true;
+          if (!inlineVideoRef.current.paused) {
+            inlineVideoRef.current.pause();
+          }
+        }
+        return;
+      }
+
+      const cur = postSnapshotRef.current;
+      const isTargetCard =
+        lockState.postId === cur.id ||
+        (cur.externalId && lockState.postId === `yt_${cur.externalId}`);
+      if (
+        isTargetCard &&
+        wasPlayingBeforeCommentsRef.current &&
+        typeof lockState.resumeTime === 'number' &&
+        Number.isFinite(lockState.resumeTime) &&
+        lockState.resumeTime > 0.5
+      ) {
+        if (cur.source === 'youtube' && inlineYtIframeRef.current) {
+          ytCurrentTimeRef.current = lockState.resumeTime;
+          sendYTCommand(inlineYtIframeRef.current, 'seekTo', [lockState.resumeTime, true]);
+        } else if (inlineVideoRef.current) {
+          try {
+            inlineVideoRef.current.currentTime = lockState.resumeTime;
+          } catch {
+            // ignore seek error before ready
+          }
+        }
+      }
+      wasPlayingBeforeCommentsRef.current = false;
+
+      // Restore mute state if user didn't mute feed globally
+      const currentMuted = getHomeFeedMuted();
+      if (inlineVideoRef.current) {
+        inlineVideoRef.current.muted = currentMuted || hardMuteOriginalRef.current;
+      }
+      if (isTargetCard && isFeedActiveRef.current) {
+        if (cur.source === 'youtube' && inlineYtIframeRef.current && !ytUserPausedRef.current) {
+          if (currentMuted || silenceOriginalRef.current) {
+            sendYTCommand(inlineYtIframeRef.current, 'setVolume', [0]);
+            sendYTCommand(inlineYtIframeRef.current, 'mute');
+          } else {
+            sendYTCommand(inlineYtIframeRef.current, 'setVolume', [duckVolumeRef.current]);
+            sendYTCommand(inlineYtIframeRef.current, 'unMute');
+          }
+          sendYTCommand(inlineYtIframeRef.current, 'playVideo');
+        } else if (inlineVideoRef.current && !userPausedRef.current && inlineVideoRef.current.getAttribute('src')) {
+          inlineVideoRef.current.play().catch(() => {});
+        }
+      }
+    });
+  }, []);
 
   // Sync mute state across Home feed cards without reloading YouTube iframes
   useEffect(() => {
@@ -206,8 +337,9 @@ export const PostCard: React.FC<PostCardProps> = ({
   // Register video container with global viewport-center autoplay & offscreen auto-pause coordinator
   useEffect(() => {
     const el = mediaContainerRef.current;
-    const canPlayYouTube = post.source === 'youtube' && Boolean(post.externalId) && isOnline;
-    const canPlayNative = post.mediaType === 'video' && post.source !== 'youtube' && Boolean(post.mediaUrl);
+    const snap = postSnapshotRef.current;
+    const canPlayYouTube = snap.source === 'youtube' && Boolean(snap.externalId);
+    const canPlayNative = snap.mediaType === 'video' && snap.source !== 'youtube' && Boolean(snap.mediaUrl);
     if (!el || (!canPlayYouTube && !canPlayNative)) {
       isFeedActiveRef.current = false;
       setIsFeedActive(false);
@@ -219,22 +351,23 @@ export const PostCard: React.FC<PostCardProps> = ({
       id: autoplayCandidateId,
       element: el,
       onActivate: () => {
-        if (isOnline) {
-          prefetchVideoDubbing({
-            dubKey,
-            videoId: post.id,
-            youtubeId: post.externalId,
-            mediaUrl: post.source !== 'youtube' ? post.mediaUrl : undefined,
-            title: post.content || post.author.displayName,
-            description: post.content,
-            creatorName: post.author.displayName,
-          });
-        }
+        if (commentsLockedRef.current || getCommentsMediaLocked()) return;
+        const cur = postSnapshotRef.current;
+        prefetchVideoDubbing({
+          dubKey: cur.dubKey,
+          videoId: cur.id,
+          youtubeId: cur.externalId,
+          mediaUrl: cur.source !== 'youtube' ? cur.mediaUrl : undefined,
+          title: cur.content || cur.authorName,
+          description: cur.content,
+          creatorName: cur.authorName,
+        });
         isFeedActiveRef.current = true;
         setIsFeedActive(true);
+        ytUserPausedRef.current = false;
         const currentMuted = getHomeFeedMuted();
         setIsMuted(currentMuted);
-        if (post.source === 'youtube' && post.externalId) {
+        if (cur.source === 'youtube' && cur.externalId) {
           if (ytRevealTimerRef.current !== null) {
             window.clearTimeout(ytRevealTimerRef.current);
             ytRevealTimerRef.current = null;
@@ -254,7 +387,7 @@ export const PostCard: React.FC<PostCardProps> = ({
           } else {
             setYtFrameReady(false);
             setYtEmbedSrc(
-              buildYouTubeEmbedUrl(post.externalId, {
+              buildYouTubeEmbedUrl(cur.externalId, {
                 autoplay: true,
                 controls: false,
                 loop: false,
@@ -263,7 +396,7 @@ export const PostCard: React.FC<PostCardProps> = ({
               })
             );
           }
-          markInlineVideoActive(post.id, post.externalId);
+          markInlineVideoActive(cur.id, cur.externalId);
         } else if (inlineVideoRef.current) {
           const vid = inlineVideoRef.current;
           vid.muted = currentMuted || hardMuteOriginalRef.current;
@@ -272,112 +405,202 @@ export const PostCard: React.FC<PostCardProps> = ({
             : hardMuteOriginalRef.current
             ? 0
             : duckVolumeRef.current / 100;
-          vid.play().catch(() => {
-            // Browser blocked unmuted autoplay before first gesture: mute only this card locally
-            // without silencing subsequent vertical Home feed videos globally.
-            if (inlineVideoRef.current) {
-              inlineVideoRef.current.muted = true;
-              setIsMuted(true);
-              inlineVideoRef.current.play().catch(() => {});
-            }
-          });
-          markInlineVideoActive(post.id, post.id);
+          if (vid.getAttribute('src') && !userPausedRef.current) {
+            vid.play().catch((err) => {
+              if (err?.name === 'NotAllowedError' && inlineVideoRef.current && isFeedActiveRef.current) {
+                inlineVideoRef.current.muted = true;
+                setIsMuted(true);
+                inlineVideoRef.current.play().catch(() => {});
+              }
+            });
+          }
+          markInlineVideoActive(cur.id, cur.id);
         }
       },
       onDeactivate: () => {
+        const cur = postSnapshotRef.current;
         if (ytRevealTimerRef.current !== null) {
           window.clearTimeout(ytRevealTimerRef.current);
           ytRevealTimerRef.current = null;
         }
         isFeedActiveRef.current = false;
         setIsFeedActive(false);
-        setYtFrameReady(false);
         setIsYtPaused(false);
+        ytUserPausedRef.current = false;
         inlineYtPlayingRef.current = false;
         if (inlineYtIframeRef.current) {
           sendYTCommand(inlineYtIframeRef.current, 'pauseVideo');
           sendYTCommand(inlineYtIframeRef.current, 'mute');
         }
         if (!isNearViewportRef.current) {
+          setYtFrameReady(false);
           setYtEmbedSrc('');
         }
         if (inlineVideoRef.current && !inlineVideoRef.current.paused) {
+          programmaticPauseRef.current = true;
           inlineVideoRef.current.pause();
         }
-        markInlineVideoInactive(post.id);
+        markInlineVideoInactive(cur.id);
       },
     });
-  }, [autoplayCandidateId, post.id, post.source, post.externalId, post.mediaType, post.mediaUrl, post.content, post.author.displayName, dubKey, isOnline]);
+  }, [autoplayCandidateId, isVideoPost, post.source, post.externalId, post.mediaType]);
 
-  // Near-viewport pre-warming & YouTube pre-cueing so every video starts instantaneously on scroll!
+  // Ensure native HTML5 video initiates playback after React commits src when feed card activates
+  useEffect(() => {
+    if (!isFeedActive || post.source === 'youtube' || post.mediaType !== 'video') return;
+    if (commentsLockedRef.current || getCommentsMediaLocked()) return;
+    const vid = inlineVideoRef.current;
+    if (!vid || userPausedRef.current) return;
+    const currentMuted = getHomeFeedMuted();
+    vid.muted = currentMuted || hardMuteOriginalRef.current;
+    if (vid.paused && vid.getAttribute('src')) {
+      vid.play().catch((err) => {
+        if (err?.name === 'NotAllowedError' && inlineVideoRef.current && isFeedActiveRef.current) {
+          inlineVideoRef.current.muted = true;
+          setIsMuted(true);
+          inlineVideoRef.current.play().catch(() => {});
+        }
+      });
+    }
+  }, [isFeedActive, post.source, post.mediaType]);
+
+  // Near-viewport pre-warming & tight decoder lifecycle so fast scroll skips transient cards and holds minimal resources
   useEffect(() => {
     const el = mediaContainerRef.current;
-    if (!el || !isVideoPost || !isOnline || typeof IntersectionObserver === 'undefined') return;
+    if (!el || !isVideoPost || typeof IntersectionObserver === 'undefined') return;
     let warmed = false;
+
+    const engageNearViewport = () => {
+      isNearViewportRef.current = true;
+      setIsNearViewport(true);
+      const cur = postSnapshotRef.current;
+      if (!warmed) {
+        warmed = true;
+        if (cur.source !== 'youtube' && cur.mediaUrl) {
+          warmVideoStreamFast(cur.mediaUrl, 'home');
+        }
+        prefetchVideoDubbing({
+          dubKey: cur.dubKey,
+          videoId: cur.id,
+          youtubeId: cur.externalId,
+          mediaUrl: cur.source !== 'youtube' ? cur.mediaUrl : undefined,
+          title: cur.content || cur.authorName,
+          description: cur.content,
+          creatorName: cur.authorName,
+        });
+        prefetchCommentsForMedia({
+          postId: cur.source === 'youtube' ? undefined : cur.id,
+          youtubeVideoId: cur.source === 'youtube' ? cur.externalId : undefined,
+          source: cur.source,
+          externalUrl: cur.mediaUrl,
+          originalUrl: cur.originalUrl,
+          delayMs: 220,
+        });
+      }
+      if (cur.source === 'youtube' && cur.externalId && !ytEmbedSrcRef.current) {
+        setYtEmbedSrc(
+          buildYouTubeEmbedUrl(cur.externalId, {
+            autoplay: false,
+            controls: false,
+            loop: false,
+            mute: true,
+            nocookie: false,
+          })
+        );
+      }
+    };
+
     const observer = new IntersectionObserver(
       (entries) => {
         const entry = entries[0];
         if (!entry) return;
         const near = entry.isIntersecting;
-        isNearViewportRef.current = near;
-        setIsNearViewport(near);
 
         if (near) {
-          if (!warmed) {
-            warmed = true;
-            if (post.source !== 'youtube' && post.mediaUrl) {
-              warmVideoStreamFast(post.mediaUrl);
-            }
-            prefetchVideoDubbing({
-              dubKey,
-              videoId: post.id,
-              youtubeId: post.externalId,
-              mediaUrl: post.source !== 'youtube' ? post.mediaUrl : undefined,
-              title: post.content || post.author.displayName,
-              description: post.content,
-              creatorName: post.author.displayName,
-            });
+          if (releaseDecoderTimerRef.current !== null) {
+            window.clearTimeout(releaseDecoderTimerRef.current);
+            releaseDecoderTimerRef.current = null;
           }
-          if (post.source === 'youtube' && post.externalId && !ytEmbedSrcRef.current) {
-            setYtEmbedSrc(
-              buildYouTubeEmbedUrl(post.externalId, {
-                autoplay: false,
-                controls: false,
-                loop: false,
-                mute: true,
-                nocookie: false,
-              })
-            );
-          }
-        } else if (!isFeedActiveRef.current) {
-          setYtFrameReady(false);
-          setYtEmbedSrc('');
-          // Release offscreen <video> decoder & HTTP range socket while keeping crisp poster image
-          const vidEl = inlineVideoRef.current;
-          if (vidEl && vidEl.getAttribute('src')) {
-            try {
-              vidEl.pause();
-              vidEl.removeAttribute('src');
-              vidEl.load();
-            } catch {
-              // ignore
+          if (isFeedActiveRef.current) {
+            if (nearViewportTimerRef.current !== null) {
+              window.clearTimeout(nearViewportTimerRef.current);
+              nearViewportTimerRef.current = null;
             }
+            engageNearViewport();
+          } else if (!isNearViewportRef.current && nearViewportTimerRef.current === null) {
+            // Brief dwell check skips decoder/iframe mounting on cards scrolled past quickly
+            nearViewportTimerRef.current = window.setTimeout(() => {
+              nearViewportTimerRef.current = null;
+              engageNearViewport();
+            }, 95);
+          }
+        } else {
+          if (nearViewportTimerRef.current !== null) {
+            window.clearTimeout(nearViewportTimerRef.current);
+            nearViewportTimerRef.current = null;
+          }
+          isNearViewportRef.current = false;
+          setIsNearViewport(false);
+          if (!isFeedActiveRef.current) {
+            if (releaseDecoderTimerRef.current !== null) {
+              window.clearTimeout(releaseDecoderTimerRef.current);
+            }
+            releaseDecoderTimerRef.current = window.setTimeout(() => {
+              releaseDecoderTimerRef.current = null;
+              if (isNearViewportRef.current || isFeedActiveRef.current) return;
+              const vidEl = inlineVideoRef.current;
+              if (vidEl && !vidEl.paused) return;
+              setYtFrameReady(false);
+              setYtEmbedSrc('');
+              if (vidEl && vidEl.paused && vidEl.getAttribute('src')) {
+                try {
+                  lockedVideoSrcRef.current = '';
+                  clearVideoStallRecovery(vidEl);
+                  programmaticPauseRef.current = true;
+                  vidEl.pause();
+                  vidEl.removeAttribute('src');
+                  vidEl.load();
+                } catch {
+                  // ignore
+                }
+              }
+            }, 12000);
           }
         }
       },
-      { rootMargin: '520px 0px' }
+      { rootMargin: '500px 0px' }
     );
     observer.observe(el);
-    return () => observer.disconnect();
-  }, [isVideoPost, isOnline, dubKey, post.id, post.source, post.externalId, post.mediaUrl, post.content, post.author.displayName]);
+    return () => {
+      if (nearViewportTimerRef.current !== null) {
+        window.clearTimeout(nearViewportTimerRef.current);
+        nearViewportTimerRef.current = null;
+      }
+      if (releaseDecoderTimerRef.current !== null) {
+        window.clearTimeout(releaseDecoderTimerRef.current);
+        releaseDecoderTimerRef.current = null;
+      }
+      observer.disconnect();
+    };
+  }, [isVideoPost, post.id, post.source, post.externalId]);
 
   // Reset fallback Blob URL and clean up inline video decoder & tracking on unmount
   useEffect(() => {
     setFallbackVideoUrl('');
+    lockedVideoSrcRef.current = '';
+    userPausedRef.current = false;
     return () => {
       if (ytRevealTimerRef.current !== null) {
         window.clearTimeout(ytRevealTimerRef.current);
         ytRevealTimerRef.current = null;
+      }
+      if (nearViewportTimerRef.current !== null) {
+        window.clearTimeout(nearViewportTimerRef.current);
+        nearViewportTimerRef.current = null;
+      }
+      if (releaseDecoderTimerRef.current !== null) {
+        window.clearTimeout(releaseDecoderTimerRef.current);
+        releaseDecoderTimerRef.current = null;
       }
       isFeedActiveRef.current = false;
       markInlineVideoInactive(post.id);
@@ -414,16 +637,26 @@ export const PostCard: React.FC<PostCardProps> = ({
         });
         return;
       }
-      if (typeof parsed.currentTime === 'number') {
-        setPlaybackTime(parsed.currentTime);
+      if (typeof parsed.currentTime === 'number' && Number.isFinite(parsed.currentTime)) {
+        ytCurrentTimeRef.current = parsed.currentTime;
+        if (voiceLangRef.current !== 'original') {
+          const now = performance.now();
+          if (now - lastPlaybackTimeUiAtRef.current >= 250) {
+            lastPlaybackTimeUiAtRef.current = now;
+            setPlaybackTime(parsed.currentTime);
+          }
+        }
       }
       if (typeof parsed.playerState === 'number') {
         if (parsed.playerState === 1 || parsed.playerState === 3) {
-          // Safety guard: never allow background/offscreen YouTube playback
-          if (!isFeedActiveRef.current) {
-            sendYTCommand(inlineYtIframeRef.current, 'pauseVideo');
-            inlineYtPlayingRef.current = false;
-            markInlineVideoInactive(post.id);
+          // Safety guard: enforce pause while offscreen OR while CommentsDrawer stage owns audio
+          if (!isFeedActiveRef.current || commentsLockedRef.current || getCommentsMediaLocked()) {
+            if (parsed.playerState === 1) {
+              sendYTCommand(inlineYtIframeRef.current, 'pauseVideo');
+              sendYTCommand(inlineYtIframeRef.current, 'mute');
+              inlineYtPlayingRef.current = false;
+              markInlineVideoInactive(post.id);
+            }
             return;
           }
           if (parsed.playerState === 1) {
@@ -441,9 +674,17 @@ export const PostCard: React.FC<PostCardProps> = ({
           markInlineVideoActive(post.id, ytId);
         } else if (parsed.playerState === 2) {
           inlineYtPlayingRef.current = false;
-          setIsYtPaused(true);
-          if (isFeedActiveRef.current) {
-            markInlineVideoActive(post.id, ytId);
+          if (ytUserPausedRef.current || commentsLockedRef.current || getCommentsMediaLocked()) {
+            setIsYtPaused(true);
+            if (isFeedActiveRef.current) {
+              markInlineVideoActive(post.id, ytId);
+            }
+          } else if (isFeedActiveRef.current) {
+            const now = Date.now();
+            if (now - lastYtAutoResumeAtRef.current > 800) {
+              lastYtAutoResumeAtRef.current = now;
+              sendYTCommand(inlineYtIframeRef.current, 'playVideo');
+            }
           }
         } else if (parsed.playerState === 0) {
           inlineYtPlayingRef.current = false;
@@ -516,7 +757,7 @@ export const PostCard: React.FC<PostCardProps> = ({
 
   const isInlineDubPlaying =
     post.source === 'youtube'
-      ? isFeedActive && !isYtPaused && isOnline
+      ? isFeedActive && !isYtPaused
       : isVideoPlaying;
 
   const { language: voiceLang, silenceOriginalAudio, hardMuteOriginalVideo, activeSubtitle } = useVideoVoiceDubbing({
@@ -527,7 +768,7 @@ export const PostCard: React.FC<PostCardProps> = ({
     title: post.content || post.author.displayName,
     description: post.content,
     creatorName: post.author.displayName,
-    isPlaying: isVideoPost && isInlineDubPlaying,
+    isPlaying: isVideoPost && isInlineDubPlaying && !isCommentsLocked,
     isMuted,
     currentTime: playbackTime,
     nativeVideoEl: post.source !== 'youtube' ? inlineVideoRef.current : null,
@@ -550,6 +791,7 @@ export const PostCard: React.FC<PostCardProps> = ({
       }
     },
   });
+  voiceLangRef.current = voiceLang;
   useEffect(() => {
     silenceOriginalRef.current = silenceOriginalAudio;
     hardMuteOriginalRef.current = hardMuteOriginalVideo;
@@ -606,43 +848,70 @@ export const PostCard: React.FC<PostCardProps> = ({
 
   return (
     <>
-      <article className="ml-glass rounded-2xl overflow-hidden transition-colors mb-4">
+      <article className="ml-glass ml-perf-card rounded-2xl overflow-hidden transition-colors mb-4">
         {/* Post Header */}
         <div className="p-3.5 flex items-center justify-between gap-2">
-          <button
-            type="button"
-            onClick={() =>
-              onOpenCreator?.({
-                id: post.author.id,
-                name: post.author.displayName,
-                username: post.author.username,
-                avatar: post.author.avatar,
-                source: post.source || 'motherland',
-              })
-            }
-            className="flex items-center gap-3 min-w-0 text-left hover:opacity-90 cursor-pointer"
-          >
-            {post.author.avatar ? (
-              <img
-                src={post.author.avatar}
-                alt={post.author.displayName}
-                referrerPolicy="no-referrer"
-                className="w-10 h-10 rounded-xl object-cover border border-[var(--border-subtle)] flex-shrink-0"
-              />
-            ) : (
-              <div className="w-10 h-10 rounded-xl bg-[var(--accent-primary-soft)] border border-[var(--border-subtle)] flex items-center justify-center text-xs font-bold text-[var(--accent-primary)] flex-shrink-0">
-                {post.author.displayName?.[0] || 'U'}
-              </div>
-            )}
+          <div className="flex items-center gap-3 min-w-0">
+            <button
+              type="button"
+              onClick={() =>
+                onOpenCreator?.({
+                  id: post.author.id,
+                  name: post.author.displayName,
+                  username: post.author.username,
+                  avatar: post.author.avatar,
+                  source: post.source || 'motherland',
+                })
+              }
+              className="flex-shrink-0 hover:opacity-90 cursor-pointer"
+              aria-label={`View ${post.author.displayName} profile`}
+            >
+              {post.author.avatar ? (
+                <img
+                  src={post.author.avatar}
+                  alt={post.author.displayName}
+                  referrerPolicy="no-referrer"
+                  loading="lazy"
+                  decoding="async"
+                  className="w-10 h-10 rounded-xl object-cover ml-glass-icon flex-shrink-0"
+                />
+              ) : (
+                <div className="w-10 h-10 rounded-xl ml-glass-icon flex items-center justify-center text-xs font-bold text-[var(--accent-primary)] flex-shrink-0">
+                  {post.author.displayName?.[0] || 'U'}
+                </div>
+              )}
+            </button>
             <div className="min-w-0">
               <div className="flex items-center gap-1.5 flex-wrap">
-                <span className="font-bold text-sm text-[var(--text-primary)] truncate hover:underline">
+                <button
+                  type="button"
+                  onClick={() =>
+                    onOpenCreator?.({
+                      id: post.author.id,
+                      name: post.author.displayName,
+                      username: post.author.username,
+                      avatar: post.author.avatar,
+                      source: post.source || 'motherland',
+                    })
+                  }
+                  className="font-bold text-sm text-[var(--text-primary)] truncate hover:underline text-left cursor-pointer"
+                >
                   {post.author.displayName}
-                </span>
+                </button>
                 {post.author.isVerified && (
                   <span className="w-3.5 h-3.5 rounded-full bg-[var(--accent-primary)] text-[var(--accent-primary-contrast)] flex items-center justify-center text-[8px] font-bold flex-shrink-0">
                     ✓
                   </span>
+                )}
+                {(!currentUser?.id || currentUser.id !== post.author.id) && (
+                  <SupportButton
+                    creatorId={post.author.id}
+                    source={post.source || 'motherland'}
+                    displayName={post.author.displayName}
+                    username={post.author.username}
+                    avatar={post.author.avatar}
+                    size="xs"
+                  />
                 )}
               </div>
               <div className="flex items-center gap-1.5 text-[11px] text-[var(--text-secondary)]">
@@ -688,7 +957,7 @@ export const PostCard: React.FC<PostCardProps> = ({
                 </span>
               </div>
             </div>
-          </button>
+          </div>
 
           {/* Options Menu */}
           <div className="relative">
@@ -698,7 +967,7 @@ export const PostCard: React.FC<PostCardProps> = ({
                 setMenuOpen((o) => !o);
                 setConfirmDeleteOpen(false);
               }}
-              className="w-9 h-9 rounded-xl text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface-alt)] flex items-center justify-center"
+              className="w-9 h-9 rounded-xl ml-glass-icon text-[var(--text-secondary)] hover:text-[var(--text-primary)] flex items-center justify-center cursor-pointer"
               aria-label="Post options"
             >
               <MoreHorizontal className="w-4 h-4" />
@@ -1014,33 +1283,11 @@ export const PostCard: React.FC<PostCardProps> = ({
 
         {/* Media Display: YouTube / Video / Multi-Image Swipe Carousel */}
         {post.source === 'youtube' && post.externalId ? (
-          !isOnline ? (
-            <div className="relative aspect-video w-full bg-black flex flex-col items-center justify-center text-center p-4 overflow-hidden">
-              {(resolvedThumbUrl || post.thumbnailUrl) && (
-                <img
-                  src={resolvedThumbUrl || post.thumbnailUrl}
-                  alt={post.content || 'YouTube preview'}
-                  className="absolute inset-0 w-full h-full object-cover opacity-35"
-                />
-              )}
-              <div className="relative z-10 max-w-xs space-y-1.5">
-                <div className="w-10 h-10 mx-auto rounded-full bg-amber-500/20 border border-amber-400/40 text-amber-300 flex items-center justify-center">
-                  <WifiOff className="w-5 h-5" />
-                </div>
-                <p className="text-xs font-bold text-white line-clamp-2">
-                  {post.content || 'YouTube Video'}
-                </p>
-                <p className="text-[11px] text-slate-200">
-                  অফলাইন প্রিভিউ · প্লে করতে ইন্টারনেট অন করুন (MOTHERLAND ভিডিও সরাসরি অফলাইনে চলবে)
-                </p>
-              </div>
-            </div>
-          ) : (
-            <div
-              ref={mediaContainerRef}
-              className="relative aspect-video w-full bg-black overflow-hidden group touch-pan-y"
-              onClick={() => claimManualFeedPlayback(autoplayCandidateId)}
-            >
+          <div
+            ref={mediaContainerRef}
+            className="relative aspect-video w-full bg-black overflow-hidden group touch-pan-y"
+            onClick={() => claimManualFeedPlayback(autoplayCandidateId)}
+          >
               {/* Crisp thumbnail poster shown when offscreen, buffering, or paused (keeps screen clean of YT title/avatar overlays) */}
               {(resolvedThumbUrl || post.thumbnailUrl || post.externalId) && (
                 <img
@@ -1080,7 +1327,7 @@ export const PostCard: React.FC<PostCardProps> = ({
                       ytRevealTimerRef.current = window.setTimeout(() => {
                         ytRevealTimerRef.current = null;
                         if (isFeedActiveRef.current) setYtFrameReady(true);
-                      }, 80);
+                      }, 2400);
                     } else if (post.externalId) {
                       sendYTCommand(inlineYtIframeRef.current, 'mute');
                       sendYTCommand(inlineYtIframeRef.current, 'cueVideoById', [
@@ -1104,6 +1351,7 @@ export const PostCard: React.FC<PostCardProps> = ({
                       e.stopPropagation();
                       claimManualFeedPlayback(autoplayCandidateId);
                       const nextPaused = !isYtPaused;
+                      ytUserPausedRef.current = nextPaused;
                       setIsYtPaused(nextPaused);
                       if (nextPaused) {
                         sendYTCommand(inlineYtIframeRef.current, 'pauseVideo');
@@ -1122,7 +1370,7 @@ export const PostCard: React.FC<PostCardProps> = ({
                     className="absolute inset-0 z-10 touch-pan-y bg-transparent flex items-center justify-center cursor-pointer"
                   >
                     {isYtPaused && (
-                      <span className="w-14 h-14 rounded-full bg-black/65 border border-white/25 backdrop-blur-md flex items-center justify-center text-white shadow-xl">
+                      <span className="w-14 h-14 rounded-full ml-glass-icon-dark flex items-center justify-center text-white shadow-xl">
                         <Play className="w-6 h-6 fill-white ml-0.5" />
                       </span>
                     )}
@@ -1143,7 +1391,7 @@ export const PostCard: React.FC<PostCardProps> = ({
                         sendYTCommand(inlineYtIframeRef.current, 'unMute');
                       }
                     }}
-                    className="absolute top-3 right-3 z-20 p-1.5 rounded-lg bg-black/65 hover:bg-black/80 text-white border border-white/15 backdrop-blur-sm transition-colors"
+                    className="absolute top-3 right-3 z-20 p-2 rounded-xl ml-glass-icon-dark text-white transition-transform cursor-pointer"
                     aria-label={isMuted ? 'Unmute video' : 'Mute video'}
                     title={isMuted ? 'Unmute' : 'Mute'}
                   >
@@ -1162,18 +1410,18 @@ export const PostCard: React.FC<PostCardProps> = ({
                     unlockVideoDubbingAudio();
                     setHomeFeedMuted(false);
                     setIsMuted(false);
+                    ytUserPausedRef.current = false;
                     claimManualFeedPlayback(autoplayCandidateId);
                   }}
                   aria-label="Play video with sound"
                   className="absolute inset-0 z-10 touch-pan-y flex items-center justify-center bg-black/20 hover:bg-black/30 transition-colors cursor-pointer"
                 >
-                  <span className="w-14 h-14 rounded-full bg-black/65 border border-white/25 backdrop-blur-md flex items-center justify-center text-white shadow-xl group-hover:scale-105 transition-transform">
+                  <span className="w-14 h-14 rounded-full ml-glass-icon-dark flex items-center justify-center text-white shadow-xl group-hover:scale-105 transition-transform">
                     <Play className="w-6 h-6 fill-white ml-0.5" />
                   </span>
                 </button>
               )}
             </div>
-          )
         ) : post.mediaType === 'video' && post.mediaUrl ? (
           <div className="w-full bg-black overflow-hidden">
             <div
@@ -1184,26 +1432,55 @@ export const PostCard: React.FC<PostCardProps> = ({
                   : 'aspect-video w-full'
               }`}
             >
-            <video
-              ref={inlineVideoRef}
-              src={
-                isFeedActive || isNearViewport
-                  ? fallbackVideoUrl || resolvedVideoUrl || post.mediaUrl
-                  : undefined
-              }
-              poster={resolvedThumbUrl || post.thumbnailUrl || undefined}
-              preload={isFeedActive ? 'auto' : 'metadata'}
+              {(resolvedThumbUrl || post.thumbnailUrl) && (
+                <img
+                  src={resolvedThumbUrl || post.thumbnailUrl}
+                  alt={post.content || 'Video thumbnail'}
+                  referrerPolicy="no-referrer"
+                  loading="lazy"
+                  decoding="async"
+                  className={`absolute inset-0 z-[4] w-full h-full object-contain bg-black pointer-events-none transition-opacity duration-200 ${
+                    hasVideoStarted ? 'opacity-0' : 'opacity-100'
+                  }`}
+                />
+              )}
+              <video
+                ref={inlineVideoRef}
+                src={(() => {
+                  if (fallbackVideoUrl) {
+                    lockedVideoSrcRef.current = fallbackVideoUrl;
+                    return fallbackVideoUrl;
+                  }
+                  if (lockedVideoSrcRef.current) {
+                    return lockedVideoSrcRef.current;
+                  }
+                  if (!(isFeedActive || isNearViewport)) return undefined;
+                  const rawSrc = resolvedVideoUrl || post.mediaUrl || '';
+                  const nextSrc = unwrapDirectMediaUrl(rawSrc) || rawSrc;
+                  if (nextSrc) lockedVideoSrcRef.current = nextSrc;
+                  return nextSrc || undefined;
+                })()}
+                poster={resolvedThumbUrl || post.thumbnailUrl || undefined}
+                preload={isFeedActive || isNearViewport ? 'auto' : 'metadata'}
               playsInline
               loop
               muted={isMuted || hardMuteOriginalVideo}
               controls
               onError={() => {
+                const activeSrc = fallbackVideoUrl || resolvedVideoUrl || post.mediaUrl || '';
+                const unwrapped = unwrapDirectMediaUrl(activeSrc);
+                if (unwrapped && unwrapped !== activeSrc && unwrapped !== fallbackVideoUrl) {
+                  lockedVideoSrcRef.current = unwrapped;
+                  setFallbackVideoUrl(unwrapped);
+                  return;
+                }
                 if (post.mediaUrl && !fallbackVideoUrl) {
                   void resolveOfflineMediaUrl(post.mediaUrl, true)
                     .then((u) => {
-                      const current = fallbackVideoUrl || resolvedVideoUrl || post.mediaUrl;
-                      if (u && u !== current) {
-                        setFallbackVideoUrl(u);
+                      const resolvedDirect = unwrapDirectMediaUrl(u) || u;
+                      if (resolvedDirect && resolvedDirect !== activeSrc) {
+                        lockedVideoSrcRef.current = resolvedDirect;
+                        setFallbackVideoUrl(resolvedDirect);
                       } else {
                         markInlineVideoInactive(post.id);
                         markBrokenVideo({
@@ -1236,7 +1513,89 @@ export const PostCard: React.FC<PostCardProps> = ({
                   });
                 }
               }}
-              onLoadedMetadata={(e) => {
+              onLoadedMetadata={() => {}}
+              onPlay={() => {
+                userPausedRef.current = false;
+                programmaticPauseRef.current = false;
+                clearVideoStallRecovery(inlineVideoRef.current);
+                setHasVideoStarted(true);
+                setIsVideoPlaying(true);
+                markInlineVideoActive(post.id, post.id);
+              }}
+              onPlaying={() => {
+                userPausedRef.current = false;
+                programmaticPauseRef.current = false;
+                clearVideoStallRecovery(inlineVideoRef.current);
+                setHasVideoStarted(true);
+                setIsVideoPlaying(true);
+                setIsVideoBuffering(false);
+                markInlineVideoActive(post.id, post.id);
+              }}
+              onWaiting={() => {
+                if (commentsLockedRef.current || getCommentsMediaLocked()) return;
+                if (isFeedActiveRef.current && !userPausedRef.current) {
+                  yieldPrewarmForActivePlayback(2500);
+                  setIsVideoBuffering(true);
+                  handleVideoStallOrWait(inlineVideoRef.current, {
+                    isExpectedPlaying: () => isFeedActiveRef.current && !userPausedRef.current && !commentsLockedRef.current,
+                  });
+                }
+              }}
+              onStalled={() => {
+                if (commentsLockedRef.current || getCommentsMediaLocked()) return;
+                if (isFeedActiveRef.current && !userPausedRef.current) {
+                  yieldPrewarmForActivePlayback(2500);
+                }
+                handleVideoStallOrWait(inlineVideoRef.current, {
+                  isExpectedPlaying: () => isFeedActiveRef.current && !userPausedRef.current && !commentsLockedRef.current,
+                });
+              }}
+              onPointerDown={() => {
+                lastNativePointerAtRef.current = Date.now();
+              }}
+              onPause={(e) => {
+                if (isVideoRecoveringStall(e.currentTarget)) return;
+                clearVideoStallRecovery(inlineVideoRef.current);
+                const wasProgrammatic = programmaticPauseRef.current;
+                programmaticPauseRef.current = false;
+                if (commentsLockedRef.current || getCommentsMediaLocked()) {
+                  setIsVideoPlaying(false);
+                  setIsVideoBuffering(false);
+                  return;
+                }
+                const recentUserTap = Date.now() - lastNativePointerAtRef.current < 1200;
+                if (
+                  !wasProgrammatic &&
+                  recentUserTap &&
+                  isFeedActiveRef.current &&
+                  !e.currentTarget.ended &&
+                  e.currentTarget.readyState >= 2
+                ) {
+                  userPausedRef.current = true;
+                  setIsVideoPlaying(false);
+                  setIsVideoBuffering(false);
+                  markInlineVideoInactive(post.id);
+                  return;
+                }
+                if (!wasProgrammatic && isFeedActiveRef.current && !e.currentTarget.ended && !userPausedRef.current) {
+                  // Browser/decode glitch paused an active feed video -> keep playing continuously
+                  handleVideoStallOrWait(e.currentTarget, {
+                    isExpectedPlaying: () => isFeedActiveRef.current && !userPausedRef.current && !commentsLockedRef.current,
+                  });
+                  return;
+                }
+                setIsVideoPlaying(false);
+                setIsVideoBuffering(false);
+                markInlineVideoInactive(post.id);
+              }}
+              onEnded={() => {
+                clearVideoStallRecovery(inlineVideoRef.current);
+                setIsVideoPlaying(false);
+                markInlineVideoInactive(post.id);
+              }}
+              onLoadedData={(e) => {
+                setHasVideoStarted(true);
+                setIsVideoBuffering(false);
                 if (e.currentTarget.videoWidth === 0 && e.currentTarget.videoHeight === 0) {
                   markInlineVideoInactive(post.id);
                   markBrokenVideo({
@@ -1248,41 +1607,39 @@ export const PostCard: React.FC<PostCardProps> = ({
                   });
                 }
               }}
-              onPlay={() => {
-                claimManualFeedPlayback(autoplayCandidateId);
-                setHasVideoStarted(true);
-                setIsVideoPlaying(true);
-                markInlineVideoActive(post.id, post.id);
-              }}
-              onPlaying={() => {
-                setHasVideoStarted(true);
-                setIsVideoPlaying(true);
+              onCanPlay={() => {
                 setIsVideoBuffering(false);
-                markInlineVideoActive(post.id, post.id);
+                if (commentsLockedRef.current || getCommentsMediaLocked()) return;
+                const vid = inlineVideoRef.current;
+                if (vid && isFeedActiveRef.current && !userPausedRef.current && vid.paused) {
+                  vid.play().catch((err) => {
+                    if (err?.name === 'NotAllowedError' && inlineVideoRef.current && isFeedActiveRef.current) {
+                      inlineVideoRef.current.muted = true;
+                      setIsMuted(true);
+                      inlineVideoRef.current.play().catch(() => {});
+                    }
+                  });
+                }
               }}
-              onPause={() => {
-                setIsVideoPlaying(false);
-                setIsVideoBuffering(false);
-                markInlineVideoInactive(post.id);
+              onTimeUpdate={(e) => {
+                clearVideoStallRecovery(e.currentTarget);
+                if (voiceLangRef.current !== 'original') {
+                  const now = performance.now();
+                  if (now - lastPlaybackTimeUiAtRef.current >= 250) {
+                    lastPlaybackTimeUiAtRef.current = now;
+                    setPlaybackTime(e.currentTarget.currentTime);
+                  }
+                }
               }}
-              onEnded={() => {
-                setIsVideoPlaying(false);
-                markInlineVideoInactive(post.id);
-              }}
-              onLoadedData={() => {
-                setHasVideoStarted(true);
-                setIsVideoBuffering(false);
-              }}
-              onCanPlay={() => setIsVideoBuffering(false)}
-              onTimeUpdate={(e) => setPlaybackTime(e.currentTarget.currentTime)}
               className="w-full h-full object-contain"
             />
             <VideoBrandOverlay
               compact
               mode="paused"
-              visible={hasVideoStarted && !isVideoPlaying}
-              interactive={!isVideoPlaying}
+              visible={hasVideoStarted && userPausedRef.current && !isVideoPlaying && !isVideoBuffering}
+              interactive={!isVideoPlaying && !isVideoBuffering}
               onResume={() => {
+                userPausedRef.current = false;
                 claimManualFeedPlayback(autoplayCandidateId);
                 inlineVideoRef.current?.play().catch(() => {});
               }}
@@ -1303,7 +1660,7 @@ export const PostCard: React.FC<PostCardProps> = ({
                   inlineVideoRef.current.volume = hardMuteOriginalRef.current ? 0 : 1;
                 }
               }}
-              className="absolute top-3 right-3 z-20 p-1.5 rounded-lg bg-black/60 text-white"
+              className="absolute top-3 right-3 z-20 p-2 rounded-xl ml-glass-icon-dark text-white cursor-pointer"
               aria-label={isMuted ? 'Unmute' : 'Mute'}
             >
               {isMuted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
@@ -1330,14 +1687,14 @@ export const PostCard: React.FC<PostCardProps> = ({
 
             {postImages.length > 1 && (
               <>
-                <span className="absolute top-3 right-3 px-2 py-0.5 rounded-lg bg-black/70 text-white text-[11px] font-mono tabular-nums">
+                <span className="absolute top-3 right-3 px-2 py-0.5 rounded-lg ml-glass-icon-dark text-white text-[11px] font-mono tabular-nums">
                   {activeImageIndex + 1}/{postImages.length}
                 </span>
                 {activeImageIndex > 0 && (
                   <button
                     type="button"
                     onClick={() => setActiveImageIndex((i) => i - 1)}
-                    className="absolute left-2 top-1/2 -translate-y-1/2 w-8 h-8 rounded-full bg-black/60 text-white flex items-center justify-center"
+                    className="absolute left-2 top-1/2 -translate-y-1/2 w-8 h-8 rounded-full ml-glass-icon-dark text-white flex items-center justify-center cursor-pointer"
                   >
                     <ChevronLeft className="w-4 h-4" />
                   </button>
@@ -1346,7 +1703,7 @@ export const PostCard: React.FC<PostCardProps> = ({
                   <button
                     type="button"
                     onClick={() => setActiveImageIndex((i) => i + 1)}
-                    className="absolute right-2 top-1/2 -translate-y-1/2 w-8 h-8 rounded-full bg-black/60 text-white flex items-center justify-center"
+                    className="absolute right-2 top-1/2 -translate-y-1/2 w-8 h-8 rounded-full ml-glass-icon-dark text-white flex items-center justify-center cursor-pointer"
                   >
                     <ChevronRight className="w-4 h-4" />
                   </button>
@@ -1384,12 +1741,44 @@ export const PostCard: React.FC<PostCardProps> = ({
             <button
               type="button"
               className="hover:underline"
-              onClick={() =>
+              onClick={() => {
+                const startSec =
+                  post.source === 'youtube'
+                    ? ytCurrentTimeRef.current
+                    : inlineVideoRef.current
+                    ? inlineVideoRef.current.currentTime
+                    : undefined;
+                if (isVideoPost) {
+                  wasPlayingBeforeCommentsRef.current =
+                    post.source === 'youtube'
+                      ? isFeedActiveRef.current && !ytUserPausedRef.current
+                      : Boolean(inlineVideoRef.current && !inlineVideoRef.current.paused);
+                  setCommentsMediaLock(true, post.id);
+                  if (inlineYtIframeRef.current) {
+                    sendYTCommand(inlineYtIframeRef.current, 'pauseVideo');
+                    sendYTCommand(inlineYtIframeRef.current, 'mute');
+                  }
+                  if (inlineVideoRef.current) {
+                    clearVideoStallRecovery(inlineVideoRef.current);
+                    programmaticPauseRef.current = true;
+                    inlineVideoRef.current.muted = true;
+                    if (!inlineVideoRef.current.paused) inlineVideoRef.current.pause();
+                  }
+                }
                 onOpenComments(post.id, post.source === 'youtube' ? post.externalId : undefined, {
                   source: post.source,
                   externalUrl: post.originalUrl || post.mediaUrl,
-                })
-              }
+                  originalUrl: post.originalUrl,
+                  creatorId: post.author?.id,
+                  creatorName: post.author?.displayName,
+                  creatorUsername: post.author?.username,
+                  creatorAvatar: post.author?.avatar,
+                  mediaType: post.mediaType,
+                  videoUrl: fallbackVideoUrl || resolvedVideoUrl || post.mediaUrl,
+                  thumbnailUrl: resolvedThumbUrl || post.thumbnailUrl,
+                  startTime: startSec,
+                });
+              }}
             >
               {post.stats.comments.toLocaleString()} comments
             </button>
@@ -1431,7 +1820,7 @@ export const PostCard: React.FC<PostCardProps> = ({
               onClick={() => setShowReactionsPicker((s) => !s)}
               aria-label="Choose fire reaction"
               title="Choose Fire Reaction"
-              className="min-h-[38px] px-1 rounded-xl text-[var(--text-muted)] hover:text-orange-400 text-[10px] font-bold shrink-0"
+              className="min-h-[38px] px-1.5 ml-1 rounded-xl ml-glass-icon text-[var(--text-muted)] hover:text-orange-400 text-[10px] font-bold shrink-0 cursor-pointer"
             >
               ▾
             </button>
@@ -1439,7 +1828,7 @@ export const PostCard: React.FC<PostCardProps> = ({
             {showReactionsPicker && (
               <div
                 onMouseLeave={() => setShowReactionsPicker(false)}
-                className="absolute bottom-11 left-0 z-30 flex items-center gap-1 p-1.5 bg-[var(--bg-elevated)] border border-orange-500/35 rounded-2xl shadow-xl max-w-[90vw] overflow-x-auto no-scrollbar"
+                className="absolute bottom-11 left-0 z-30 flex items-center gap-1 p-1.5 ml-glass-elevated rounded-2xl shadow-xl max-w-[90vw] overflow-x-auto no-scrollbar"
               >
                 {FIRE_REACTIONS.map((r) => (
                   <button
@@ -1464,12 +1853,44 @@ export const PostCard: React.FC<PostCardProps> = ({
           {/* Comment / Talk */}
           <button
             type="button"
-            onClick={() =>
+            onClick={() => {
+              const startSec =
+                post.source === 'youtube'
+                  ? ytCurrentTimeRef.current
+                  : inlineVideoRef.current
+                  ? inlineVideoRef.current.currentTime
+                  : undefined;
+              if (isVideoPost) {
+                wasPlayingBeforeCommentsRef.current =
+                  post.source === 'youtube'
+                    ? isFeedActiveRef.current && !ytUserPausedRef.current
+                    : Boolean(inlineVideoRef.current && !inlineVideoRef.current.paused);
+                setCommentsMediaLock(true, post.id);
+                if (inlineYtIframeRef.current) {
+                  sendYTCommand(inlineYtIframeRef.current, 'pauseVideo');
+                  sendYTCommand(inlineYtIframeRef.current, 'mute');
+                }
+                if (inlineVideoRef.current) {
+                  clearVideoStallRecovery(inlineVideoRef.current);
+                  programmaticPauseRef.current = true;
+                  inlineVideoRef.current.muted = true;
+                  if (!inlineVideoRef.current.paused) inlineVideoRef.current.pause();
+                }
+              }
               onOpenComments(post.id, post.source === 'youtube' ? post.externalId : undefined, {
                 source: post.source,
                 externalUrl: post.originalUrl || post.mediaUrl,
-              })
-            }
+                originalUrl: post.originalUrl,
+                creatorId: post.author?.id,
+                creatorName: post.author?.displayName,
+                creatorUsername: post.author?.username,
+                creatorAvatar: post.author?.avatar,
+                mediaType: post.mediaType,
+                videoUrl: fallbackVideoUrl || resolvedVideoUrl || post.mediaUrl,
+                thumbnailUrl: resolvedThumbUrl || post.thumbnailUrl,
+                startTime: startSec,
+              });
+            }}
             className="ml-flame-box min-h-[38px] w-full flex items-center justify-center gap-1 px-1.5 sm:px-2.5 py-1.5 rounded-xl text-[11px] sm:text-xs font-semibold min-w-0"
           >
             <TalkIcon size={16} className="shrink-0" />
@@ -1494,7 +1915,7 @@ export const PostCard: React.FC<PostCardProps> = ({
             </button>
 
             {shareMenuOpen && (
-              <div className="absolute right-0 bottom-11 z-30 w-44 bg-[var(--bg-elevated)] border border-[var(--border-subtle)] rounded-xl shadow-xl py-1 text-xs text-[var(--text-primary)]">
+              <div className="absolute right-0 bottom-11 z-30 w-44 ml-glass-elevated rounded-xl shadow-xl py-1 text-xs text-[var(--text-primary)]">
                 {onSharePost && (
                   <button
                     type="button"
@@ -1554,7 +1975,7 @@ export const PostCard: React.FC<PostCardProps> = ({
           <button
             type="button"
             onClick={() => setLightboxIndex(null)}
-            className="absolute top-4 right-4 w-10 h-10 rounded-full bg-white/15 text-white flex items-center justify-center"
+            className="absolute top-4 right-4 w-10 h-10 rounded-full ml-glass-icon-dark text-white flex items-center justify-center cursor-pointer"
             aria-label="Close image"
           >
             <X className="w-5 h-5" />

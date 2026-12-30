@@ -1,6 +1,7 @@
 const EXPENDABLE_CACHE_KEYS = [
   'motherland_instant_cache_v1',
   'motherland_boot_snapshot_v2',
+  'motherland_boot_snapshot_v3',
   'motherland_yt_direct_posts_cache_v1',
   'motherland_yt_direct_shorts_cache_v1',
   'motherland_yt_direct_live_cache_v1',
@@ -18,6 +19,8 @@ const PROTECTED_KEYS = new Set([
   'motherland_saved_accounts',
   'motherland_google_youtube_auth_v3',
   'motherland_theme',
+  'motherland_display_color_prefs_v1',
+  'motherland_glass_keyboard_settings_v1',
   'motherland_user_country',
   'motherland_translation_prefs',
   'motherland_sound_muted',

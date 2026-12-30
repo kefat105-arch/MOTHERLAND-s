@@ -389,15 +389,15 @@ export const VideoPublishFlow: React.FC<VideoPublishFlowProps> = ({
       }}
       className="fixed inset-0 z-50 bg-black/75 backdrop-blur-md flex items-end sm:items-center justify-center p-0 sm:p-4 overflow-y-auto"
     >
-      <div className="w-full max-w-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] rounded-t-3xl sm:rounded-3xl shadow-2xl max-h-[94dvh] flex flex-col overflow-hidden text-[var(--text-primary)] pb-[env(safe-area-inset-bottom)]">
+      <div className="w-full max-w-xl ml-glass-elevated border border-amber-400/25 rounded-t-3xl sm:rounded-3xl shadow-2xl max-h-[94dvh] flex flex-col overflow-hidden text-[var(--text-primary)] pb-[env(safe-area-inset-bottom)]">
         {/* Top Modal Header */}
-        <div className="p-4 border-b border-[var(--border-subtle)] flex items-center justify-between flex-shrink-0">
+        <div className="p-4 border-b border-amber-400/25 flex items-center justify-between flex-shrink-0">
           <div className="flex items-center gap-2.5 min-w-0">
             {step !== 'select' && (
               <button
                 type="button"
                 onClick={() => setStep('select')}
-                className="w-11 h-11 rounded-xl bg-[var(--bg-surface-alt)] border border-[var(--border-subtle)] hover:border-[var(--border-strong)] flex items-center justify-center text-[var(--text-primary)] flex-shrink-0"
+                className="w-11 h-11 rounded-xl ml-glass-icon flex items-center justify-center text-[var(--text-primary)] flex-shrink-0"
                 title="Choose another destination"
               >
                 <ArrowLeft className="w-4 h-4" />
@@ -424,7 +424,7 @@ export const VideoPublishFlow: React.FC<VideoPublishFlowProps> = ({
           <button
             type="button"
             onClick={onClose}
-            className="w-11 h-11 rounded-xl text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface-alt)] flex items-center justify-center flex-shrink-0"
+            className="w-11 h-11 rounded-xl ml-glass-icon text-[var(--text-secondary)] hover:text-[var(--text-primary)] flex items-center justify-center flex-shrink-0"
             aria-label="Close"
           >
             <X className="w-5 h-5" />
@@ -441,9 +441,9 @@ export const VideoPublishFlow: React.FC<VideoPublishFlowProps> = ({
               <button
                 type="button"
                 onClick={() => setStep('motherland')}
-                className="w-full text-left p-4 rounded-2xl border border-[var(--border-subtle)] hover:border-[var(--accent-primary-border)] bg-[var(--bg-surface-alt)] hover:bg-[var(--accent-primary-soft)] transition-all flex items-start gap-4 group"
+                className="w-full text-left p-4 rounded-2xl ml-floating-tile hover:border-amber-400/50 transition-all flex items-start gap-4 group"
               >
-                <div className="w-12 h-12 rounded-2xl bg-[var(--accent-primary-soft)] border border-[var(--accent-primary-border)] flex items-center justify-center flex-shrink-0 text-[var(--accent-primary)]">
+                <div className="w-12 h-12 rounded-2xl ml-glass-icon flex items-center justify-center flex-shrink-0 text-[var(--accent-primary)]">
                   <Shield className="w-6 h-6" />
                 </div>
                 <div className="flex-1">
@@ -464,9 +464,9 @@ export const VideoPublishFlow: React.FC<VideoPublishFlowProps> = ({
               <button
                 type="button"
                 onClick={() => setStep('youtube')}
-                className="w-full text-left p-4 rounded-2xl border border-[var(--border-subtle)] hover:border-[#FF0000]/50 bg-[var(--bg-surface-alt)] hover:bg-red-500/[0.06] transition-all flex items-start gap-4 group"
+                className="w-full text-left p-4 rounded-2xl ml-floating-tile hover:border-[#FF0000]/55 transition-all flex items-start gap-4 group"
               >
-                <div className="w-12 h-12 rounded-2xl bg-red-500/15 border border-red-500/30 flex items-center justify-center flex-shrink-0 text-[#FF0000]">
+                <div className="w-12 h-12 rounded-2xl ml-glass-icon flex items-center justify-center flex-shrink-0 text-[#FF0000]">
                   <Youtube className="w-6 h-6" />
                 </div>
                 <div className="flex-1">
@@ -565,8 +565,8 @@ export const VideoPublishFlow: React.FC<VideoPublishFlowProps> = ({
                       onClick={() => setMlFormat('long')}
                       className={`min-h-[42px] p-2.5 rounded-xl border font-semibold flex items-center justify-center gap-1.5 ${
                         mlFormat === 'long'
-                          ? 'border-[var(--accent-primary-border)] bg-[var(--accent-primary-soft)] text-[var(--accent-primary)]'
-                          : 'border-[var(--border-subtle)] text-[var(--text-secondary)]'
+                          ? 'border-amber-400/50 bg-[var(--accent-primary-soft)] text-[var(--accent-primary)]'
+                          : 'ml-glass-chip text-[var(--text-secondary)]'
                       }`}
                     >
                       <Film className="w-4 h-4" />
@@ -577,8 +577,8 @@ export const VideoPublishFlow: React.FC<VideoPublishFlowProps> = ({
                       onClick={() => setMlFormat('post')}
                       className={`min-h-[42px] p-2.5 rounded-xl border font-semibold flex items-center justify-center gap-1.5 ${
                         mlFormat === 'post'
-                          ? 'border-[var(--accent-primary-border)] bg-[var(--accent-primary-soft)] text-[var(--accent-primary)]'
-                          : 'border-[var(--border-subtle)] text-[var(--text-secondary)]'
+                          ? 'border-amber-400/50 bg-[var(--accent-primary-soft)] text-[var(--accent-primary)]'
+                          : 'ml-glass-chip text-[var(--text-secondary)]'
                       }`}
                     >
                       <Shield className="w-4 h-4" />
@@ -631,7 +631,7 @@ export const VideoPublishFlow: React.FC<VideoPublishFlowProps> = ({
                       <button
                         type="button"
                         onClick={() => mlThumbInputRef.current?.click()}
-                        className="w-full h-11 px-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-alt)] text-xs text-[var(--text-primary)] flex items-center gap-2 hover:border-[var(--accent-primary-border)]"
+                        className="w-full h-11 px-3 rounded-xl ml-glass-chip text-xs text-[var(--text-primary)] flex items-center gap-2 hover:border-amber-400/50"
                       >
                         <ImageIcon className="w-4 h-4 text-[var(--accent-primary)]" />
                         <span className="truncate">{mlThumbFile ? mlThumbFile.name : 'Choose Thumbnail'}</span>
@@ -716,7 +716,7 @@ export const VideoPublishFlow: React.FC<VideoPublishFlowProps> = ({
                     <button
                       type="button"
                       onClick={onClose}
-                      className="min-h-[44px] px-4 py-2.5 rounded-xl text-xs font-semibold text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                      className="min-h-[44px] px-4 py-2.5 rounded-xl ml-glass-chip text-xs font-semibold text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
                     >
                       Cancel
                     </button>
@@ -817,7 +817,7 @@ export const VideoPublishFlow: React.FC<VideoPublishFlowProps> = ({
                               setCopiedCallback('origin');
                               setTimeout(() => setCopiedCallback(null), 1800);
                             }}
-                            className="p-1 text-[var(--text-secondary)] hover:text-[var(--accent-primary)] flex-shrink-0"
+                            className="w-7 h-7 rounded-lg ml-glass-icon flex items-center justify-center text-[var(--text-secondary)] hover:text-[var(--accent-primary)] flex-shrink-0"
                             title="Copy Origin URL"
                           >
                             {copiedCallback === 'origin' ? <Check className="w-3.5 h-3.5 text-[var(--accent-primary)]" /> : <Copy className="w-3.5 h-3.5" />}
@@ -838,7 +838,7 @@ export const VideoPublishFlow: React.FC<VideoPublishFlowProps> = ({
                               setCopiedCallback('callback');
                               setTimeout(() => setCopiedCallback(null), 1800);
                             }}
-                            className="p-1 text-[var(--text-secondary)] hover:text-[var(--accent-primary)] flex-shrink-0"
+                            className="w-7 h-7 rounded-lg ml-glass-icon flex items-center justify-center text-[var(--text-secondary)] hover:text-[var(--accent-primary)] flex-shrink-0"
                             title="Copy Callback URI"
                           >
                             {copiedCallback === 'callback' ? <Check className="w-3.5 h-3.5 text-[var(--accent-primary)]" /> : <Copy className="w-3.5 h-3.5" />}
@@ -896,7 +896,7 @@ export const VideoPublishFlow: React.FC<VideoPublishFlowProps> = ({
                 <form onSubmit={handleYouTubeSubmit} className="space-y-4">
                   {/* Connected Channel Bar */}
                   {(ytStatus?.channel || googleAuth) && (
-                    <div className="p-3 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface-alt)] flex items-center justify-between gap-3">
+                    <div className="p-3 rounded-2xl ml-floating-tile flex items-center justify-between gap-3">
                       <div className="flex items-center gap-2.5 min-w-0">
                         {(ytStatus?.channel?.avatar || googleAuth?.avatarUrl) ? (
                           <img
@@ -924,7 +924,7 @@ export const VideoPublishFlow: React.FC<VideoPublishFlowProps> = ({
                           onClick={() =>
                             ytStatus?.oauthConfigured ? handleOpenGoogleOAuth() : setYtAccountModalOpen(true)
                           }
-                          className="min-h-[38px] px-2.5 py-1.5 rounded-lg text-[11px] font-semibold bg-[var(--bg-surface)] border border-[var(--border-subtle)] text-[var(--text-primary)] hover:border-[var(--border-strong)] flex items-center gap-1"
+                          className="min-h-[38px] px-2.5 py-1.5 rounded-lg text-[11px] font-semibold ml-glass-chip text-[var(--text-primary)] hover:border-amber-400/50 flex items-center gap-1"
                           title="Switch Google Account"
                         >
                           <RefreshCw className="w-3 h-3" />
@@ -1032,7 +1032,7 @@ export const VideoPublishFlow: React.FC<VideoPublishFlowProps> = ({
                       <button
                         type="button"
                         onClick={() => ytThumbInputRef.current?.click()}
-                        className="w-full h-11 px-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-alt)] text-xs text-[var(--text-primary)] flex items-center gap-2"
+                        className="w-full h-11 px-3 rounded-xl ml-glass-chip text-xs text-[var(--text-primary)] flex items-center gap-2"
                       >
                         <ImageIcon className="w-4 h-4 text-[#FF0000]" />
                         <span className="truncate">{ytThumbFile ? ytThumbFile.name : 'Choose Image'}</span>

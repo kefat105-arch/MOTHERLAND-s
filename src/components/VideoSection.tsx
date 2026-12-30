@@ -27,7 +27,6 @@ import {
   MoreVertical,
   Download,
   CheckCircle2,
-  WifiOff,
   Music2,
   Camera,
   Globe,
@@ -42,7 +41,7 @@ import {
   useOfflineConnectivity,
   useOfflineMediaSrc,
   normalizeMediaKey,
-  getOfflineLongVideos,
+  SERVER_AWAKE_EVENT,
 } from '../services/offlineVideoEngine';
 import { VideoVoiceLanguageMenuItem } from './video/VideoVoiceMenuSection';
 
@@ -54,9 +53,10 @@ const OfflineMediaImage: React.FC<{
 }> = ({ src, alt, className, loading = 'lazy' }) => {
   const resolved = useOfflineMediaSrc(src, false);
   if (!resolved) return null;
-  return <img src={resolved} alt={alt} referrerPolicy="no-referrer" className={className} loading={loading} />;
+  return <img src={resolved} alt={alt} referrerPolicy="no-referrer" className={className} loading={loading} decoding="async" />;
 };
 import { api } from '../api';
+import { warmVideoStreamFast, yieldPrewarmForActivePlayback } from '../utils/instantVideoPreloader';
 import type { PlatformSource, ShortVideo, LongVideo, Post, UserProfile } from '../types';
 import { useBackHandler } from '../hooks/useBackNavigation';
 import {
@@ -80,6 +80,8 @@ import {
   WATCH_SUPPRESSED_EVENT,
 } from '../services/watchSuppression';
 import { recordFeedSignal } from '../services/feedIntelligence';
+import { prefetchCommentsForMedia } from '../services/comments/commentCacheEngine';
+import { subscribeUserCountryChange } from '../services/countryCatalog';
 import type { CreatorProfileTarget } from './CreatorProfileModal';
 import {
   CollapsibleDescription,
@@ -92,6 +94,8 @@ import {
   filterPlayableVideos,
   matchesBrokenVideoDetail,
 } from '../services/brokenVideoGuard';
+import { interleaveStrictFivePlatforms } from '../services/platformOrder';
+import { SupportButton } from './common/SupportButton';
 
 interface VideoSectionProps {
   currentUser: UserProfile | null;
@@ -111,6 +115,11 @@ interface VideoSectionProps {
     title?: string;
     source?: PlatformSource;
     externalUrl?: string;
+    creatorId?: string;
+    creatorName?: string;
+    creatorUsername?: string;
+    creatorAvatar?: string;
+    hasLiveTopStage?: boolean;
   }) => void;
   onOpenPlatformHub: () => void;
   onOpenShortsPlayer: (shortsList: ShortVideo[], startIndex: number) => void;
@@ -198,48 +207,17 @@ function interleaveAllPlatformVideos(
         ]
       : rawNative;
 
-  const result: LongVideo[] = [];
-  const seen = new Set<string>();
-  const pushUnique = (item: LongVideo | undefined) => {
-    if (!item) return;
-    const key = item.youtubeId || item.id;
-    if (!key || seen.has(key)) return;
-    seen.add(key);
-    result.push(item);
-  };
-
-  let yi = 0;
-  let bi = 0;
-  let ti = 0;
-  let ii = 0;
-  let fi = 0;
-  let ni = 0;
-  const socialRounds = Math.max(
-    bbBucket.length,
-    tkBucket.length,
-    igBucket.length,
-    fbBucket.length,
-    0
-  );
-  const maxRounds =
-    socialRounds > 0
-      ? Math.min(Math.max(ytBucket.length, socialRounds), socialRounds + 1)
-      : Math.max(ytBucket.length, nativeBucket.length, 1);
-
   // Strict sequence: YouTube -> Bilibili -> TikTok -> Instagram -> Facebook (+ intermittent MOTHERLAND)
-  for (let r = 0; r < maxRounds; r++) {
-    if (yi < ytBucket.length) pushUnique(ytBucket[yi++]);
-    if (bi < bbBucket.length) pushUnique(bbBucket[bi++]);
-    if (ti < tkBucket.length) pushUnique(tkBucket[ti++]);
-    if (ii < igBucket.length) pushUnique(igBucket[ii++]);
-    if (fi < fbBucket.length) pushUnique(fbBucket[fi++]);
-    if ((r % 2 === 1 || (maxRounds === 1 && r === 0)) && ni < nativeBucket.length) {
-      pushUnique(nativeBucket[ni++]);
-    }
-  }
-  while (ni < nativeBucket.length) {
-    pushUnique(nativeBucket[ni++]);
-  }
+  const result = interleaveStrictFivePlatforms<LongVideo>({
+    youtube: ytBucket,
+    bilibili: bbBucket,
+    tiktok: tkBucket,
+    instagram: igBucket,
+    facebook: fbBucket,
+    motherland: nativeBucket,
+    getKey: (item) => item.youtubeId || item.id,
+    motherlandInterval: 5,
+  });
   return filterStrictLongVideos(result);
 }
 
@@ -289,6 +267,7 @@ const CATEGORIES = [
 ];
 
 export const VideoSection: React.FC<VideoSectionProps> = ({
+  currentUser,
   isVisible,
   initialShorts,
   initialLongVideos,
@@ -475,13 +454,22 @@ export const VideoSection: React.FC<VideoSectionProps> = ({
     };
   }, [watchingVideo]);
 
-  // Reset & hydrate per-video persistent MOTHERLAND interactions when switching watching video
+  // Reset & hydrate per-video persistent MOTHERLAND interactions + prefetch comments when switching watching video
   useEffect(() => {
     setMoreMenuOpen(false);
     setWatchActionNotice(null);
     if (!watchingVideo) return;
     let active = true;
     const canonicalId = watchingVideo.youtubeId ? `yt_${watchingVideo.youtubeId}` : watchingVideo.id;
+
+    prefetchCommentsForMedia({
+      postId: watchingVideo.youtubeId ? undefined : watchingVideo.id,
+      youtubeVideoId: watchingVideo.youtubeId,
+      source: watchingVideo.source,
+      externalUrl: watchingVideo.videoUrl,
+      originalUrl: watchingVideo.videoUrl,
+      delayMs: 120,
+    });
 
     api
       .getVideoInteractions([canonicalId, watchingVideo.id])
@@ -583,28 +571,63 @@ export const VideoSection: React.FC<VideoSectionProps> = ({
     }
   }, [initialLongVideos, selectedCategory, watchingVideo]);
 
-  // Smart Staleness Auto-Refresh: quietly updates unseen recommendations without disturbing active player
+  const hasLoadedHomepageRef = useRef(false);
+  const pendingBackgroundRefreshRef = useRef(false);
+
+  // Smart Staleness Auto-Refresh: quietly updates unseen recommendations without disturbing active player or other tabs
   useEffect(() => {
     if (refreshSignal <= 0 || !isOnline) return;
+    if (!isVisible) {
+      pendingBackgroundRefreshRef.current = true;
+      return;
+    }
+    pendingBackgroundRefreshRef.current = false;
     void refreshRecommendationsOnly();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [refreshSignal, isOnline]);
+  }, [refreshSignal, isOnline, isVisible]);
 
-  // Immediate swap to downloaded playable offline MP4 library when internet disconnects
+  // Instant Feed Country Switch Refresh: update Video Section when active (or mark pending while hidden)
   useEffect(() => {
-    if (isOnline) return;
-    let active = true;
-    void getOfflineLongVideos().then((offLong) => {
-      if (!active) return;
-      if (offLong.length > 0) setLongVideosList(offLong);
+    return subscribeUserCountryChange(() => {
+      if (!isOnline) return;
+      if (!isVisible) {
+        pendingBackgroundRefreshRef.current = true;
+        return;
+      }
+      pendingBackgroundRefreshRef.current = false;
+      void refreshRecommendationsOnly();
     });
-    return () => {
-      active = false;
-    };
-  }, [isOnline, offlineVault.playableFullCount]);
+  }, [isOnline, isVisible, refreshRecommendationsOnly]);
 
-  // Load initial Video Homepage data cleanly (NO autoplay)
+  // Self-heal Video Section if initial load ran while server was waking up (only when visible)
   useEffect(() => {
+    const onAwake = () => {
+      if (!isOnline) return;
+      const srcs = new Set(longVideosList.map((v) => v.source));
+      if (!srcs.has('bilibili') || !srcs.has('instagram') || !srcs.has('facebook')) {
+        if (!isVisible) {
+          pendingBackgroundRefreshRef.current = true;
+          return;
+        }
+        pendingBackgroundRefreshRef.current = false;
+        void refreshRecommendationsOnly();
+      }
+    };
+    window.addEventListener(SERVER_AWAKE_EVENT, onAwake);
+    return () => window.removeEventListener(SERVER_AWAKE_EVENT, onAwake);
+  }, [isOnline, isVisible, longVideosList, refreshRecommendationsOnly]);
+
+  // Load initial Video Homepage data strictly when Video section is first visited (saves bandwidth on Home/Movies/Books)
+  useEffect(() => {
+    if (!isVisible) return;
+    if (hasLoadedHomepageRef.current) {
+      if (pendingBackgroundRefreshRef.current && isOnline) {
+        pendingBackgroundRefreshRef.current = false;
+        void refreshRecommendationsOnly();
+      }
+      return;
+    }
+    hasLoadedHomepageRef.current = true;
     let mounted = true;
 
     async function loadHomepage() {
@@ -654,6 +677,13 @@ export const VideoSection: React.FC<VideoSectionProps> = ({
             const filteredLong = filterStrictLongVideos(combined);
             setLongVideosList(filteredLong);
             recordShownFeedIds('video', filteredLong.map((v) => v.youtubeId || v.id));
+            const nonYt = filteredLong.filter((v) => v.source !== 'youtube' && v.videoUrl);
+            [
+              ...nonYt.filter((v) => v.source === 'bilibili'),
+              ...nonYt.filter((v) => v.source !== 'bilibili'),
+            ]
+              .slice(0, 3)
+              .forEach((v) => warmVideoStreamFast(v.videoUrl, 'video'));
             setNextPageToken(longRes.nextPageToken || null);
             setHasMoreVideos(
               Boolean(longRes.nextPageToken) || (longRes as any).hasMore !== false || Boolean(socialRes.hasMore)
@@ -676,7 +706,7 @@ export const VideoSection: React.FC<VideoSectionProps> = ({
     return () => {
       mounted = false;
     };
-  }, [youtubeConnected]);
+  }, [isVisible, youtubeConnected, isOnline]);
 
   const handleSearch = async (q: string) => {
     const clean = q.trim();
@@ -922,13 +952,81 @@ export const VideoSection: React.FC<VideoSectionProps> = ({
 
           if (batch.length > 0) {
             setLongVideosList((prev) => {
-              const seen = new Set(prev.map((x) => x.youtubeId || x.id));
-              let unique = batch.filter((x: LongVideo) => !seen.has(x.youtubeId || x.id));
-              // Endless scroll safety: if all items in this page were previously visited in this view, create rotated-cycle entries so feed never dead-ends
-              if (unique.length === 0 && attempt === 1) {
-                const cycle = Math.max(1, Math.floor(prev.length / Math.max(1, batch.length)));
-                unique = batch.map((x) => ({ ...x, id: `${x.id}__c${cycle}` }));
+              const seenIds = new Set(prev.map((x) => x.id));
+              const seenExt = new Set(prev.map((x) => x.youtubeId || x.id));
+              const uniqueBySource: Record<'youtube' | 'bilibili' | 'tiktok' | 'instagram' | 'facebook' | 'motherland', LongVideo[]> = {
+                youtube: [],
+                bilibili: [],
+                tiktok: [],
+                instagram: [],
+                facebook: [],
+                motherland: [],
+              };
+              const fallbackBySource: Record<'youtube' | 'bilibili' | 'tiktok' | 'instagram' | 'facebook' | 'motherland', LongVideo[]> = {
+                youtube: [],
+                bilibili: [],
+                tiktok: [],
+                instagram: [],
+                facebook: [],
+                motherland: [],
+              };
+              for (const x of batch) {
+                const srcKey: 'youtube' | 'bilibili' | 'tiktok' | 'instagram' | 'facebook' | 'motherland' =
+                  x.source === 'youtube' || x.source === 'bilibili' || x.source === 'tiktok' || x.source === 'instagram' || x.source === 'facebook'
+                    ? x.source
+                    : 'motherland';
+                const key = x.youtubeId || x.id;
+                if (!seenIds.has(x.id) && !seenExt.has(key)) {
+                  seenIds.add(x.id);
+                  seenExt.add(key);
+                  uniqueBySource[srcKey].push(x);
+                } else {
+                  fallbackBySource[srcKey].push(x);
+                }
               }
+              const coreKeys: Array<'youtube' | 'bilibili' | 'tiktok' | 'instagram' | 'facebook'> = [
+                'youtube',
+                'bilibili',
+                'tiktok',
+                'instagram',
+                'facebook',
+              ];
+              const freshMax = Math.max(...coreKeys.map((k) => uniqueBySource[k].length), 0);
+              if (freshMax > 0) {
+                const targetDepth = Math.min(4, Math.max(2, freshMax));
+                for (const k of coreKeys) {
+                  if (uniqueBySource[k].length < targetDepth && fallbackBySource[k].length > 0) {
+                    for (let idx = 0; idx < fallbackBySource[k].length && uniqueBySource[k].length < targetDepth; idx++) {
+                      const base = fallbackBySource[k][idx];
+                      const rotId = `${base.id}__c${targetPage}_${idx}`;
+                      if (!seenIds.has(rotId)) {
+                        seenIds.add(rotId);
+                        uniqueBySource[k].push({ ...base, id: rotId });
+                      }
+                    }
+                  }
+                }
+              } else if (attempt === 1) {
+                const cycle = Math.max(1, Math.floor(prev.length / Math.max(1, batch.length)));
+                for (const x of batch) {
+                  const srcKey: 'youtube' | 'bilibili' | 'tiktok' | 'instagram' | 'facebook' | 'motherland' =
+                    x.source === 'youtube' || x.source === 'bilibili' || x.source === 'tiktok' || x.source === 'instagram' || x.source === 'facebook'
+                      ? x.source
+                      : 'motherland';
+                  uniqueBySource[srcKey].push({ ...x, id: `${x.id}__c${cycle}` });
+                }
+              }
+
+              const unique = interleaveStrictFivePlatforms<LongVideo>({
+                youtube: uniqueBySource.youtube,
+                bilibili: uniqueBySource.bilibili,
+                tiktok: uniqueBySource.tiktok,
+                instagram: uniqueBySource.instagram,
+                facebook: uniqueBySource.facebook,
+                motherland: uniqueBySource.motherland,
+                getKey: (v) => v.id,
+                motherlandInterval: 5,
+              });
               if (unique.length > 0) {
                 appendedAny = true;
                 recordShownFeedIds('video', unique.map((v: LongVideo) => v.youtubeId || v.id));
@@ -966,13 +1064,17 @@ export const VideoSection: React.FC<VideoSectionProps> = ({
           loadMoreVideos();
         }
       },
-      { threshold: 0.05, rootMargin: '1400px' }
+      { threshold: 0.05, rootMargin: '1100px' }
     );
     observer.observe(sentinel);
     return () => observer.disconnect();
   }, [isVisible, isWatchPageOpen, isLiveViewOpen, isLoadingMore, loadMoreVideos]);
 
   const openWatchView = (video: LongVideo) => {
+    if (video.source !== 'youtube' && video.videoUrl) {
+      yieldPrewarmForActivePlayback(2500);
+      warmVideoStreamFast(video.videoUrl, 'video');
+    }
     if (!isWatchPageOpen) {
       savedScrollYRef.current = window.scrollY;
     }
@@ -984,41 +1086,6 @@ export const VideoSection: React.FC<VideoSectionProps> = ({
     requestAnimationFrame(() => {
       window.scrollTo({ top: savedScrollYRef.current, behavior: 'auto' });
     });
-  };
-
-  const handleToggleWatchSupport = async (video: LongVideo, currentlySubscribed: boolean) => {
-    setWatchActionNotice(null);
-    if (!api.getToken()) {
-      setWatchActionNotice({ text: 'Sign in to Support creators on MOTHERLAND.' });
-      return;
-    }
-    try {
-      if (video.source === 'motherland') {
-        const res = await api.toggleFollow(video.channel.id);
-        setSubscribedMap((m) => ({ ...m, [video.channel.id]: Boolean(res.isFollowing) }));
-        onSupportChanged?.();
-      } else {
-        const res = await api.toggleFollowCreator({
-          creatorId: video.channel.id,
-          source: video.source,
-          displayName: video.channel.title,
-          avatar: video.channel.avatar,
-          channelId: video.source === 'youtube' ? video.channel.id : undefined,
-        });
-        setSubscribedMap((m) => ({ ...m, [video.channel.id]: Boolean(res.isFollowing) }));
-        onSupportChanged?.();
-        if (video.source === 'youtube') {
-          api
-            .subscribeYouTubeChannel(
-              video.channel.id,
-              res.isFollowing ? 'subscribe' : 'unsubscribe'
-            )
-            .catch(() => {});
-        }
-      }
-    } catch (err: any) {
-      setWatchActionNotice({ text: err?.message || 'Unable to update Support status.' });
-    }
   };
 
   const handleToggleWatchLike = async (video: LongVideo, currentlyLiked: boolean, currentlyDisliked: boolean) => {
@@ -1082,8 +1149,14 @@ export const VideoSection: React.FC<VideoSectionProps> = ({
     <article
       key={video.id}
       data-testid={`long-video-card-${video.id}`}
+      onPointerEnter={() => {
+        if (video.source !== 'youtube' && video.videoUrl) warmVideoStreamFast(video.videoUrl, 'video');
+      }}
+      onTouchStart={() => {
+        if (video.source !== 'youtube' && video.videoUrl) warmVideoStreamFast(video.videoUrl, 'video');
+      }}
       onClick={() => openWatchView(video)}
-      className="cursor-pointer rounded-2xl overflow-hidden ml-glass hover:border-[var(--accent-primary)] transition-all group"
+      className="cursor-pointer rounded-2xl overflow-hidden ml-glass ml-floating-tile ml-perf-card hover:border-[var(--accent-primary)] transition-all group"
     >
       <div className="relative aspect-video bg-black overflow-hidden">
         {video.thumbnailUrl ? (
@@ -1103,7 +1176,7 @@ export const VideoSection: React.FC<VideoSectionProps> = ({
             <span>অফলাইনে প্লেযোগ্য ✓</span>
           </span>
         )}
-        <span className="absolute top-2 left-2 px-2 py-0.5 rounded-lg bg-black/65 backdrop-blur-md border border-white/15 text-white text-[10px] font-semibold flex items-center gap-1">
+        <span className="absolute top-2 left-2 px-2 py-0.5 rounded-lg ml-glass-icon-dark text-white text-[10px] font-semibold flex items-center gap-1">
           {video.source === 'youtube' ? (
             <>
               <Youtube className="w-3 h-3 text-red-400" /> YouTube
@@ -1174,23 +1247,33 @@ export const VideoSection: React.FC<VideoSectionProps> = ({
           <h3 className="text-xs sm:text-sm font-bold text-[var(--text-primary)] line-clamp-2 leading-snug group-hover:text-[var(--accent-primary)] transition-colors">
             <TranslatableText text={video.title} showToggle={false} />
           </h3>
-          <button
-            type="button"
-            onClick={(e) => {
-              e.stopPropagation();
-              onOpenCreator?.({
-                userId: video.channel.id,
-                displayName: video.channel.title,
-                avatar: video.channel.avatar,
-                source: video.source,
-                channelId: video.channel.id,
-                subscriberCount: video.channel.subscriberCount,
-              });
-            }}
-            className="text-[11px] text-[var(--text-secondary)] hover:text-[var(--accent-primary)] mt-1 truncate block text-left"
-          >
-            {video.channel.title}
-          </button>
+          <div className="flex items-center gap-1.5 mt-1 min-w-0 flex-wrap">
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onOpenCreator?.({
+                  userId: video.channel.id,
+                  displayName: video.channel.title,
+                  avatar: video.channel.avatar,
+                  source: video.source,
+                  channelId: video.channel.id,
+                  subscriberCount: video.channel.subscriberCount,
+                });
+              }}
+              className="text-[11px] text-[var(--text-secondary)] hover:text-[var(--accent-primary)] truncate text-left max-w-[140px]"
+            >
+              {video.channel.title}
+            </button>
+            <SupportButton
+              creatorId={video.channel.id}
+              source={video.source}
+              displayName={video.channel.title}
+              avatar={video.channel.avatar}
+              channelId={video.source === 'youtube' ? video.channel.id : undefined}
+              size="xs"
+            />
+          </div>
           <div className="text-[11px] text-[var(--text-muted)] tabular-nums flex items-center gap-1.5">
             <span className="truncate">{video.stats.views.toLocaleString()} views · {video.publishedAt}</span>
             {isSavedOffline(video) && (
@@ -1208,14 +1291,14 @@ export const VideoSection: React.FC<VideoSectionProps> = ({
             type="button"
             data-testid={`video-card-menu-${video.id}`}
             onClick={() => setOpenCardMenuId((prev) => (prev === video.id ? null : video.id))}
-            className="w-8 h-8 rounded-xl text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface-alt)] flex items-center justify-center"
+            className="w-8 h-8 rounded-xl ml-glass-icon text-[var(--text-secondary)] hover:text-[var(--text-primary)] flex items-center justify-center"
             aria-label="Video options"
           >
             <MoreVertical className="w-4 h-4" />
           </button>
 
           {openCardMenuId === video.id && (
-            <div className="absolute right-0 bottom-9 z-30 w-48 ml-glass-elevated rounded-xl shadow-xl py-1 text-xs text-[var(--text-primary)] border border-[var(--border-subtle)]">
+            <div className="absolute right-0 bottom-9 z-30 w-48 ml-glass-elevated rounded-xl shadow-xl py-1 text-xs text-[var(--text-primary)] border border-amber-400/25">
               <VideoVoiceLanguageMenuItem
                 dubKey={video.youtubeId || video.id}
                 title={video.title}
@@ -1295,24 +1378,39 @@ export const VideoSection: React.FC<VideoSectionProps> = ({
         {/* Pinned Video Player Header + Anchor (NEVER scrolls away on mobile or desktop!) */}
         <div className="flex-shrink-0 lg:col-span-8 lg:flex lg:flex-col lg:overflow-hidden lg:pt-3 lg:pl-4">
           <div className="flex-shrink-0">
-            <div className="ml-glass border-b px-3 py-2 flex items-center justify-between gap-2 sm:rounded-t-2xl">
+            <div className="ml-glass border-b border-amber-400/25 px-3 py-2 flex items-center justify-between gap-2 sm:rounded-t-2xl">
               <button
                 type="button"
                 onClick={handleBackToVideos}
-                className="min-h-[38px] px-3 rounded-xl bg-[var(--bg-surface-alt)] hover:opacity-90 border border-[var(--border-subtle)] text-[var(--text-primary)] text-xs font-bold flex items-center gap-1.5"
+                className="min-h-[38px] px-3 rounded-xl ml-glass-chip text-[var(--text-primary)] text-xs font-bold flex items-center gap-1.5"
               >
                 <ArrowLeft className="w-4 h-4 text-[var(--accent-primary)]" />
                 <span>Videos</span>
               </button>
 
-              <span className="text-xs font-semibold text-[var(--text-secondary)] truncate flex-1 text-center">
-                {watchingVideo.channel.title}
-              </span>
+              <div className="flex items-center justify-center gap-1.5 flex-1 min-w-0">
+                <span className="text-xs font-semibold text-[var(--text-secondary)] truncate">
+                  {watchingVideo.channel.title}
+                </span>
+                <SupportButton
+                  creatorId={watchingVideo.channel.id}
+                  source={watchingVideo.source}
+                  displayName={watchingVideo.channel.title}
+                  avatar={watchingVideo.channel.avatar}
+                  channelId={watchingVideo.source === 'youtube' ? watchingVideo.channel.id : undefined}
+                  externalSupported={isSubscribed}
+                  onAfterToggle={(next) => {
+                    setSubscribedMap((m) => ({ ...m, [watchingVideo.channel.id]: next }));
+                    onSupportChanged?.();
+                  }}
+                  size="xs"
+                />
+              </div>
 
               <button
                 type="button"
                 onClick={handleBackToVideos}
-                className="min-h-[38px] px-3 rounded-xl bg-[var(--accent-primary-soft)] text-[var(--accent-primary)] border border-[var(--accent-primary-border)] text-xs font-bold flex items-center gap-1"
+                className="min-h-[38px] px-3 rounded-xl ml-glass-chip border-amber-400/35 text-[var(--accent-primary)] text-xs font-bold flex items-center gap-1"
                 aria-label="Minimize player"
                 title="Minimize to persistent Mini-Player"
               >
@@ -1345,46 +1443,47 @@ export const VideoSection: React.FC<VideoSectionProps> = ({
                     subscriberCount: watchingVideo.channel.subscriberCount,
                   })
                 }
-                className="flex items-center gap-3 min-w-0 text-left group cursor-pointer"
+                className="flex items-center gap-3 min-w-0 flex-1 text-left group cursor-pointer"
               >
                 {watchingVideo.channel.avatar ? (
                   <img
                     src={watchingVideo.channel.avatar}
                     alt={watchingVideo.channel.title}
                     referrerPolicy="no-referrer"
-                    className="w-10 h-10 rounded-full object-cover border border-[var(--border-subtle)] group-hover:ring-2 group-hover:ring-[var(--accent-primary)] transition"
+                    className="w-10 h-10 rounded-full object-cover border border-[var(--border-subtle)] group-hover:ring-2 group-hover:ring-[var(--accent-primary)] transition shrink-0"
                   />
                 ) : (
-                  <div className="w-10 h-10 rounded-full bg-[var(--bg-surface-alt)] border border-[var(--border-subtle)] flex items-center justify-center text-sm font-bold text-[var(--text-primary)]">
+                  <div className="w-10 h-10 rounded-full bg-[var(--bg-surface-alt)] border border-[var(--border-subtle)] flex items-center justify-center text-sm font-bold text-[var(--text-primary)] shrink-0">
                     {(watchingVideo.channel.title || 'M').slice(0, 1).toUpperCase()}
                   </div>
                 )}
                 <div className="min-w-0">
-                  <div className="flex items-center gap-1.5 font-bold text-sm text-[var(--text-primary)] group-hover:text-[var(--accent-primary)] truncate">
-                    <span>{watchingVideo.channel.title}</span>
+                  <div className="flex items-center gap-1.5 font-bold text-sm text-[var(--text-primary)] group-hover:text-[var(--accent-primary)]">
+                    <span className="truncate">{watchingVideo.channel.title}</span>
                     {watchingVideo.channel.isVerified && (
-                      <span className="w-3.5 h-3.5 rounded-full bg-[var(--accent-primary)] text-[var(--accent-primary-contrast)] flex items-center justify-center text-[8px] font-bold">
+                      <span className="w-3.5 h-3.5 rounded-full bg-[var(--accent-primary)] text-[var(--accent-primary-contrast)] flex items-center justify-center text-[8px] font-bold shrink-0">
                         ✓
                       </span>
                     )}
                   </div>
-                  <span className="text-[11px] text-[var(--text-secondary)]">
+                  <span className="text-[11px] text-[var(--text-secondary)] block truncate">
                     {watchingVideo.channel.subscriberCount || 'Creator Channel'}
                   </span>
                 </div>
               </button>
-              <button
-                type="button"
-                onClick={() => void handleToggleWatchSupport(watchingVideo, isSubscribed)}
-                className={`min-h-[40px] px-4 rounded-xl text-xs font-bold flex items-center gap-1.5 transition-colors flex-shrink-0 ${
-                  isSubscribed
-                    ? 'ml-flame-box-active'
-                    : 'bg-[var(--accent-primary)] hover:bg-[var(--accent-primary-hover)] text-[var(--accent-primary-contrast)]'
-                }`}
-              >
-                {isSubscribed && <Bell className="w-3.5 h-3.5 text-orange-400" />}
-                <span>{isSubscribed ? 'Supporting ✓' : 'Support'}</span>
-              </button>
+              <SupportButton
+                creatorId={watchingVideo.channel.id}
+                source={watchingVideo.source}
+                displayName={watchingVideo.channel.title}
+                avatar={watchingVideo.channel.avatar}
+                channelId={watchingVideo.source === 'youtube' ? watchingVideo.channel.id : undefined}
+                externalSupported={isSubscribed}
+                onAfterToggle={(next) => {
+                  setSubscribedMap((m) => ({ ...m, [watchingVideo.channel.id]: next }));
+                  onSupportChanged?.();
+                }}
+                size="sm"
+              />
             </div>
             {watchActionNotice && (
               <div className="p-2.5 rounded-xl bg-[var(--accent-gold-soft)] border border-[var(--accent-gold-border)] text-xs text-[var(--accent-gold)] flex items-center justify-between gap-2">
@@ -1505,6 +1604,10 @@ export const VideoSection: React.FC<VideoSectionProps> = ({
                     title: watchingVideo.title,
                     source: watchingVideo.source,
                     externalUrl: watchingVideo.videoUrl,
+                    creatorId: watchingVideo.channel?.id,
+                    creatorName: watchingVideo.channel?.title,
+                    creatorAvatar: watchingVideo.channel?.avatar,
+                    hasLiveTopStage: true,
                   })
                 }
                 className={`min-h-[40px] px-4 rounded-xl text-xs font-bold flex items-center gap-1.5 flex-shrink-0 ${FIRE_ACTION_BOX_CLASS}`}
@@ -1553,7 +1656,7 @@ export const VideoSection: React.FC<VideoSectionProps> = ({
               <button
                 type="button"
                 onClick={() => setMoreMenuOpen((o) => !o)}
-                className="min-h-[40px] w-10 rounded-xl ml-glass text-[var(--text-primary)] flex items-center justify-center flex-shrink-0"
+                className="min-h-[40px] w-10 rounded-xl ml-glass-icon border-amber-400/30 text-[var(--text-primary)] flex items-center justify-center flex-shrink-0"
                 aria-label="More video options"
               >
                 <MoreHorizontal className="w-4 h-4" />
@@ -1561,7 +1664,7 @@ export const VideoSection: React.FC<VideoSectionProps> = ({
             </div>
 
             {moreMenuOpen && (
-              <div className="p-2 rounded-2xl ml-glass-elevated flex flex-wrap items-center gap-2 text-xs">
+              <div className="p-2 rounded-2xl ml-glass-elevated border border-amber-400/25 flex flex-wrap items-center gap-2 text-xs">
                 <div className="w-full rounded-xl bg-[var(--bg-surface-alt)] overflow-hidden">
                   <VideoVoiceLanguageMenuItem
                     dubKey={watchingVideo.youtubeId || watchingVideo.id}
@@ -1603,7 +1706,7 @@ export const VideoSection: React.FC<VideoSectionProps> = ({
                     handleShareVideo(watchingVideo);
                     setMoreMenuOpen(false);
                   }}
-                  className="px-3 py-2 rounded-xl bg-[var(--bg-surface-alt)] text-[var(--text-primary)] font-semibold flex items-center gap-1.5"
+                  className="px-3 py-2 rounded-xl ml-glass-chip text-[var(--text-primary)] font-semibold flex items-center gap-1.5"
                 >
                   <Copy className="w-3.5 h-3.5 text-[var(--accent-gold)]" />
                   <span>Copy Link</span>
@@ -1614,7 +1717,7 @@ export const VideoSection: React.FC<VideoSectionProps> = ({
                     target="_blank"
                     rel="noopener noreferrer"
                     onClick={() => setMoreMenuOpen(false)}
-                    className="px-3 py-2 rounded-xl bg-[var(--bg-surface-alt)] text-[var(--text-primary)] font-semibold flex items-center gap-1.5"
+                    className="px-3 py-2 rounded-xl ml-glass-chip text-[var(--text-primary)] font-semibold flex items-center gap-1.5"
                   >
                     <ExternalLink className="w-3.5 h-3.5 text-red-500" />
                     <span>Open on YouTube</span>
@@ -1646,47 +1749,47 @@ export const VideoSection: React.FC<VideoSectionProps> = ({
                     subscriberCount: watchingVideo.channel.subscriberCount,
                   })
                 }
-                className="flex items-center gap-3 min-w-0 text-left group cursor-pointer"
+                className="flex items-center gap-3 min-w-0 flex-1 text-left group cursor-pointer"
               >
                 {watchingVideo.channel.avatar ? (
                   <img
                     src={watchingVideo.channel.avatar}
                     alt={watchingVideo.channel.title}
                     referrerPolicy="no-referrer"
-                    className="w-10 h-10 rounded-full object-cover border border-[var(--border-subtle)]"
+                    className="w-10 h-10 rounded-full object-cover border border-[var(--border-subtle)] shrink-0"
                   />
                 ) : (
-                  <div className="w-10 h-10 rounded-full bg-[var(--bg-surface-alt)] border border-[var(--border-subtle)] flex items-center justify-center text-sm font-bold text-[var(--text-primary)]">
+                  <div className="w-10 h-10 rounded-full bg-[var(--bg-surface-alt)] border border-[var(--border-subtle)] flex items-center justify-center text-sm font-bold text-[var(--text-primary)] shrink-0">
                     {(watchingVideo.channel.title || 'M').slice(0, 1).toUpperCase()}
                   </div>
                 )}
                 <div className="min-w-0">
-                  <div className="flex items-center gap-1.5 font-bold text-sm text-[var(--text-primary)] truncate">
-                    <span>{watchingVideo.channel.title}</span>
+                  <div className="flex items-center gap-1.5 font-bold text-sm text-[var(--text-primary)]">
+                    <span className="truncate">{watchingVideo.channel.title}</span>
                     {watchingVideo.channel.isVerified && (
-                      <span className="w-3.5 h-3.5 rounded-full bg-[var(--accent-primary)] text-[var(--accent-primary-contrast)] flex items-center justify-center text-[8px] font-bold">
+                      <span className="w-3.5 h-3.5 rounded-full bg-[var(--accent-primary)] text-[var(--accent-primary-contrast)] flex items-center justify-center text-[8px] font-bold shrink-0">
                         ✓
                       </span>
                     )}
                   </div>
-                  <span className="text-[11px] text-[var(--text-secondary)]">
+                  <span className="text-[11px] text-[var(--text-secondary)] block truncate">
                     {watchingVideo.channel.subscriberCount || 'Creator Channel'}
                   </span>
                 </div>
               </button>
-
-              <button
-                type="button"
-                onClick={() => void handleToggleWatchSupport(watchingVideo, isSubscribed)}
-                className={`min-h-[40px] px-4 rounded-xl text-xs font-bold flex items-center gap-1.5 transition-colors flex-shrink-0 ${
-                  isSubscribed
-                    ? 'ml-flame-box-active'
-                    : 'bg-[var(--accent-primary)] hover:bg-[var(--accent-primary-hover)] text-[var(--accent-primary-contrast)]'
-                }`}
-              >
-                {isSubscribed && <Bell className="w-3.5 h-3.5 text-orange-400" />}
-                <span>{isSubscribed ? 'Supporting ✓' : 'Support'}</span>
-              </button>
+              <SupportButton
+                creatorId={watchingVideo.channel.id}
+                source={watchingVideo.source}
+                displayName={watchingVideo.channel.title}
+                avatar={watchingVideo.channel.avatar}
+                channelId={watchingVideo.source === 'youtube' ? watchingVideo.channel.id : undefined}
+                externalSupported={isSubscribed}
+                onAfterToggle={(next) => {
+                  setSubscribedMap((m) => ({ ...m, [watchingVideo.channel.id]: next }));
+                  onSupportChanged?.();
+                }}
+                size="sm"
+              />
             </div>
             {watchActionNotice && (
               <div className="p-2.5 rounded-xl bg-[var(--accent-gold-soft)] border border-[var(--accent-gold-border)] text-xs text-[var(--accent-gold)] flex items-center justify-between gap-2">
@@ -1807,6 +1910,10 @@ export const VideoSection: React.FC<VideoSectionProps> = ({
                     title: watchingVideo.title,
                     source: watchingVideo.source,
                     externalUrl: watchingVideo.videoUrl,
+                    creatorId: watchingVideo.channel?.id,
+                    creatorName: watchingVideo.channel?.title,
+                    creatorAvatar: watchingVideo.channel?.avatar,
+                    hasLiveTopStage: true,
                   })
                 }
                 className={`min-h-[40px] px-4 rounded-xl text-xs font-bold flex items-center gap-1.5 flex-shrink-0 ${FIRE_ACTION_BOX_CLASS}`}
@@ -1855,7 +1962,7 @@ export const VideoSection: React.FC<VideoSectionProps> = ({
               <button
                 type="button"
                 onClick={() => setMoreMenuOpen((o) => !o)}
-                className="min-h-[40px] w-10 rounded-xl ml-glass text-[var(--text-primary)] flex items-center justify-center flex-shrink-0"
+                className="min-h-[40px] w-10 rounded-xl ml-glass-icon border-amber-400/30 text-[var(--text-primary)] flex items-center justify-center flex-shrink-0"
                 aria-label="More video options"
               >
                 <MoreVertical className="w-4 h-4" />
@@ -1863,7 +1970,7 @@ export const VideoSection: React.FC<VideoSectionProps> = ({
             </div>
 
             {moreMenuOpen && (
-              <div className="p-2 rounded-2xl ml-glass-elevated space-y-2 text-xs">
+              <div className="p-2 rounded-2xl ml-glass-elevated border border-amber-400/25 space-y-2 text-xs">
                 <div className="rounded-xl bg-[var(--bg-surface-alt)] overflow-hidden">
                   <VideoVoiceLanguageMenuItem
                     dubKey={watchingVideo.youtubeId || watchingVideo.id}
@@ -1906,7 +2013,7 @@ export const VideoSection: React.FC<VideoSectionProps> = ({
                       handleShareVideo(watchingVideo);
                       setMoreMenuOpen(false);
                     }}
-                    className="px-3 py-2 rounded-xl bg-[var(--bg-surface-alt)] text-[var(--text-primary)] font-semibold flex items-center gap-1.5"
+                    className="px-3 py-2 rounded-xl ml-glass-chip text-[var(--text-primary)] font-semibold flex items-center gap-1.5"
                   >
                     <Copy className="w-3.5 h-3.5 text-[var(--accent-gold)]" />
                     <span>Copy Link</span>
@@ -1926,7 +2033,7 @@ export const VideoSection: React.FC<VideoSectionProps> = ({
                 <div
                   key={video.id}
                   onClick={() => openWatchView(video)}
-                  className="flex gap-3 cursor-pointer group p-2 rounded-2xl border border-transparent hover:border-[var(--border-subtle)] hover:bg-[var(--bg-surface)] transition-all"
+                  className="flex gap-3 cursor-pointer group p-2 rounded-2xl ml-floating-tile border-transparent hover:border-amber-400/45 transition-all"
                 >
                   <div className="relative w-40 aspect-video rounded-xl overflow-hidden bg-black flex-shrink-0">
                     {video.thumbnailUrl ? (
@@ -1967,7 +2074,7 @@ export const VideoSection: React.FC<VideoSectionProps> = ({
             <button
               type="button"
               onClick={handleCloseLiveView}
-              className="w-10 h-10 rounded-xl bg-[var(--bg-surface-alt)] border border-[var(--border-subtle)] text-[var(--text-primary)] flex items-center justify-center"
+              className="w-10 h-10 rounded-xl ml-glass-icon text-[var(--text-primary)] flex items-center justify-center"
               aria-label="Back to Videos"
             >
               <ArrowLeft className="w-4 h-4" />
@@ -2021,7 +2128,7 @@ export const VideoSection: React.FC<VideoSectionProps> = ({
             <p className="text-xs text-[var(--text-secondary)] max-w-md mx-auto">
               {liveMessage || 'Check your YouTube Data API v3 key configuration or try another search topic.'}
             </p>
-            {!youtubeConnected && (
+            {!youtubeConnected && currentUser?.role === 'owner' && (
               <button
                 type="button"
                 onClick={onOpenPlatformHub}
@@ -2038,11 +2145,11 @@ export const VideoSection: React.FC<VideoSectionProps> = ({
                 <article
                   key={live.id}
                   onClick={() => openWatchView(live)}
-                  className="cursor-pointer rounded-2xl overflow-hidden ml-glass hover:border-[var(--accent-primary)] transition-all group"
+                  className="cursor-pointer rounded-2xl overflow-hidden ml-floating-tile ml-perf-card border border-amber-400/25 hover:border-amber-400/50 transition-all group"
                 >
                   <div className="relative aspect-video bg-black overflow-hidden">
                     {live.thumbnailUrl ? (
-                      <img src={live.thumbnailUrl} alt={live.title} className="w-full h-full object-cover" />
+                      <img src={live.thumbnailUrl} alt={live.title} loading="lazy" decoding="async" className="w-full h-full object-cover" />
                     ) : null}
                     <span className="absolute top-2 left-2 px-2 py-0.5 rounded bg-red-600 text-white text-[10px] font-bold">
                       LIVE
@@ -2055,7 +2162,7 @@ export const VideoSection: React.FC<VideoSectionProps> = ({
                   </div>
                   <div className="p-3">
                     <h3 className="text-xs sm:text-sm font-bold text-[var(--text-primary)] line-clamp-2">
-                      {live.title}
+                      <TranslatableText text={live.title} showToggle={false} />
                     </h3>
                     <p className="text-[11px] text-[var(--text-secondary)] mt-1 truncate">
                       {live.channel.title}
@@ -2071,7 +2178,7 @@ export const VideoSection: React.FC<VideoSectionProps> = ({
                   type="button"
                   onClick={() => handleSearchLive(liveSearchQuery, liveNextPageToken)}
                   disabled={isLoadingMoreLive}
-                  className="px-4 py-2 rounded-xl ml-glass text-xs font-bold text-[var(--text-primary)] inline-flex items-center gap-2"
+                  className="px-4 py-2 rounded-xl ml-glass-chip text-xs font-bold text-[var(--text-primary)] inline-flex items-center gap-2"
                 >
                   {isLoadingMoreLive ? <Loader2 className="w-4 h-4 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}
                   <span>Load More Live Streams</span>
@@ -2085,12 +2192,7 @@ export const VideoSection: React.FC<VideoSectionProps> = ({
   }
 
   // Split Recommended Videos cleanly — strictly large >120s widescreen cards across all platforms
-  const offlinePlayableLong = longVideosList.filter(isPlayableOffline);
-  const displayedLongVideos = !isOnline
-    ? offlinePlayableLong.length > 0
-      ? offlinePlayableLong
-      : longVideosList.filter((v) => v.source !== 'youtube' && Boolean(v.videoUrl))
-    : longVideosList;
+  const displayedLongVideos = longVideosList;
   const topRecommended = displayedLongVideos.slice(0, 6);
   const moreRecommended = displayedLongVideos.slice(6);
 
@@ -2099,16 +2201,8 @@ export const VideoSection: React.FC<VideoSectionProps> = ({
   // =========================================================================
   return (
     <div className="max-w-6xl mx-auto px-3 sm:px-4 py-3 pb-28 space-y-5">
-      {!isOnline && (
-        <div className="p-3 rounded-2xl bg-amber-500/15 border border-amber-500/35 flex items-center gap-2.5 text-xs text-amber-200">
-          <WifiOff className="w-4 h-4 text-amber-400 shrink-0" />
-          <span>
-            অফলাইন মোড চালু — ডাউনলোড করা পূর্ণ MOTHERLAND ভিডিও ({offlineVault.playableFullCount}টি) সবার উপরে দেখানো হচ্ছে এবং সরাসরি অফলাইনে চলবে।
-          </span>
-        </div>
-      )}
       {/* SECTION 1: Sticky Top Search Bar, Upload Button & Swipeable Categories */}
-      <section className="sticky top-[57px] z-20 ml-canvas-bg/95 backdrop-blur-md -mx-3 sm:-mx-4 px-3 sm:px-4 pt-2 pb-2.5 border-b border-[var(--border-subtle)] space-y-2.5">
+      <section className="sticky top-[57px] z-20 ml-canvas-bg/95 backdrop-blur-md -mx-3 sm:-mx-4 px-3 sm:px-4 pt-2 pb-2.5 border-b border-amber-400/25 space-y-2.5">
         <div className="flex items-center gap-2">
           <div className="relative flex-1">
             <div className="flex items-center gap-2 ml-glass rounded-xl px-3 h-11 focus-within:border-[var(--accent-primary)] transition-colors">
@@ -2138,9 +2232,9 @@ export const VideoSection: React.FC<VideoSectionProps> = ({
                     setSearchQuery('');
                     handleSelectCategory(CATEGORIES[0]);
                   }}
-                  className="text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                  className="w-7 h-7 rounded-lg ml-glass-icon text-[var(--text-muted)] hover:text-[var(--text-primary)] flex items-center justify-center"
                 >
-                  <X className="w-4 h-4" />
+                  <X className="w-3.5 h-3.5" />
                 </button>
               )}
               <button
@@ -2177,7 +2271,7 @@ export const VideoSection: React.FC<VideoSectionProps> = ({
                         setSearchQuery(item);
                         handleSearch(item);
                       }}
-                      className="px-2.5 py-1 rounded-lg bg-[var(--bg-surface-alt)] text-xs text-[var(--text-primary)]"
+                      className="px-2.5 py-1 rounded-lg ml-glass-chip text-xs text-[var(--text-primary)]"
                     >
                       {item}
                     </button>
@@ -2233,7 +2327,7 @@ export const VideoSection: React.FC<VideoSectionProps> = ({
               className={`min-h-[36px] px-3.5 py-1 rounded-xl text-xs font-semibold whitespace-nowrap border transition-colors ${
                 selectedCategory === cat.id
                   ? 'bg-[var(--accent-primary)] text-[var(--accent-primary-contrast)] border-transparent shadow-sm'
-                  : 'ml-glass text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                  : 'ml-glass-chip text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
               }`}
             >
               {cat.label}
@@ -2256,7 +2350,7 @@ export const VideoSection: React.FC<VideoSectionProps> = ({
           </button>
 
           <div className="flex items-center gap-3">
-            {!youtubeConnected && (
+            {!youtubeConnected && currentUser?.role === 'owner' && (
               <button
                 type="button"
                 onClick={onOpenPlatformHub}
@@ -2287,7 +2381,7 @@ export const VideoSection: React.FC<VideoSectionProps> = ({
               <div
                 key={live.id}
                 onClick={() => openWatchView(live)}
-                className="w-64 flex-shrink-0 cursor-pointer rounded-2xl ml-glass overflow-hidden hover:border-[var(--accent-primary)] transition-colors"
+                className="w-64 flex-shrink-0 cursor-pointer rounded-2xl ml-glass ml-floating-tile overflow-hidden hover:border-[var(--accent-primary)] transition-colors"
               >
                 <div className="relative aspect-video bg-black">
                   {live.thumbnailUrl ? (
@@ -2303,7 +2397,9 @@ export const VideoSection: React.FC<VideoSectionProps> = ({
                   )}
                 </div>
                 <div className="p-2.5">
-                  <h3 className="text-xs font-bold text-[var(--text-primary)] line-clamp-2">{live.title}</h3>
+                  <h3 className="text-xs font-bold text-[var(--text-primary)] line-clamp-2">
+                    <TranslatableText text={live.title} showToggle={false} />
+                  </h3>
                   <p className="text-[11px] text-[var(--text-secondary)] mt-1 truncate">{live.channel.title}</p>
                 </div>
               </div>
@@ -2312,15 +2408,17 @@ export const VideoSection: React.FC<VideoSectionProps> = ({
         ) : (
           <div className="p-3.5 rounded-2xl ml-glass flex items-center justify-between gap-3 text-xs">
             <span className="text-[var(--text-secondary)]">
-              {liveMessage || 'No active live YouTube broadcasts returned. Connect a YouTube Data API v3 key to load live streams.'}
+              {liveMessage || 'No active live YouTube broadcasts available right now.'}
             </span>
-            <button
-              type="button"
-              onClick={onOpenPlatformHub}
-              className="px-3 py-1.5 rounded-xl bg-[var(--accent-primary-soft)] text-[var(--accent-primary)] border border-[var(--accent-primary-border)] font-bold flex-shrink-0"
-            >
-              API Settings
-            </button>
+            {currentUser?.role === 'owner' && (
+              <button
+                type="button"
+                onClick={onOpenPlatformHub}
+                className="px-3 py-1.5 rounded-xl ml-glass-chip border-amber-400/35 text-[var(--accent-primary)] font-bold flex-shrink-0"
+              >
+                API Settings
+              </button>
+            )}
           </div>
         )}
       </section>
@@ -2331,7 +2429,7 @@ export const VideoSection: React.FC<VideoSectionProps> = ({
           <h2 className="text-sm font-extrabold text-[var(--text-primary)]">
             Recommended Videos
           </h2>
-          {youtubeFeedNotice && !youtubeConnected && (
+          {youtubeFeedNotice && !youtubeConnected && currentUser?.role === 'owner' && (
             <button
               type="button"
               onClick={onOpenPlatformHub}
@@ -2365,7 +2463,7 @@ export const VideoSection: React.FC<VideoSectionProps> = ({
               className={`p-2.5 rounded-xl border text-left transition-all ${
                 selectedCategory === cat.id
                   ? 'bg-[var(--accent-primary)] text-[var(--accent-primary-contrast)] border-transparent shadow-sm'
-                  : 'bg-[var(--bg-surface-alt)] border-[var(--border-subtle)] text-[var(--text-primary)] hover:border-[var(--accent-primary-border)]'
+                  : 'ml-floating-tile border-amber-400/20 text-[var(--text-primary)] hover:border-amber-400/50'
               }`}
             >
               <span className="text-xs font-bold block">{cat.label}</span>

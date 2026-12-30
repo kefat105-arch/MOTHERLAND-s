@@ -213,8 +213,8 @@ export const TasksWalletModal: React.FC<TasksWalletModalProps> = ({
   balance,
   tasks,
   transactions,
-  isSignedIn,
-  onRequireAuth,
+  isSignedIn: _isSignedIn,
+  onRequireAuth: _onRequireAuth,
   onUpdated,
   onClose,
 }) => {
@@ -223,16 +223,12 @@ export const TasksWalletModal: React.FC<TasksWalletModalProps> = ({
   const [statusMsg, setStatusMsg] = useState('');
 
   const handleClaim = async (taskId: string) => {
-    if (!isSignedIn) {
-      onRequireAuth();
-      return;
-    }
     setClaimingId(taskId);
     setStatusMsg('');
     try {
       const res = await api.claimGameCenterTask(taskId);
       if (res.ok) {
-        setStatusMsg(`Claimed +${res.awarded} real Coins!`);
+        setStatusMsg(`Claimed +${res.awarded} Coins!`);
         const fresh = await api.getGameCenterOverview();
         onUpdated(
           fresh.walletBalance,
@@ -307,21 +303,7 @@ export const TasksWalletModal: React.FC<TasksWalletModalProps> = ({
           )}
 
           {tab === 'tasks' ? (
-            !isSignedIn ? (
-              <div className="p-6 text-center rounded-2xl bg-slate-50 border border-slate-200 space-y-3">
-                <p className="text-sm font-bold text-slate-700">
-                  Sign in to track your real tasks and claim Coins!
-                </p>
-                <button
-                  type="button"
-                  onClick={onRequireAuth}
-                  className="min-h-[44px] px-5 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-white text-xs font-black"
-                >
-                  Sign In Now
-                </button>
-              </div>
-            ) : (
-              tasks.map((t) => (
+            tasks.map((t) => (
                 <div
                   key={t.id}
                   className="p-3.5 rounded-2xl border border-slate-200 bg-white flex items-center justify-between gap-3"
@@ -364,7 +346,6 @@ export const TasksWalletModal: React.FC<TasksWalletModalProps> = ({
                   </button>
                 </div>
               ))
-            )
           ) : (
             <div className="space-y-4">
               <div className="p-4 rounded-2xl bg-gradient-to-br from-amber-500 to-orange-500 text-white space-y-2 shadow-md">

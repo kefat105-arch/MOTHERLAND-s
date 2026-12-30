@@ -1,12 +1,12 @@
 // MOTHERLAND Lightweight Offline Service Worker (handles instant app shell, sleeping-server / offline feeds, and offline media playback)
-const SHELL_CACHE = 'motherland-app-shell-v3';
+const SHELL_CACHE = 'motherland-app-shell-v4';
 const MEDIA_CACHE = 'motherland-offline-media-v1';
-const API_CACHE = 'motherland-api-feed-v3';
+const API_CACHE = 'motherland-api-feed-v4';
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
     caches.open(SHELL_CACHE).then((cache) => {
-      return cache.addAll(['/', '/index.html', '/icon.svg', '/pwa-192x192.png']).catch(() => {});
+      return cache.addAll(['/icon.svg', '/pwa-192x192.png']).catch(() => {});
     })
   );
   self.skipWaiting();
@@ -22,7 +22,8 @@ self.addEventListener('activate', (event) => {
             .filter(
               (k) =>
                 (k.startsWith('motherland-app-shell-') && k !== SHELL_CACHE) ||
-                (k.startsWith('motherland-api-feed-') && k !== API_CACHE)
+                (k.startsWith('motherland-api-feed-') && k !== API_CACHE) ||
+                k.startsWith('workbox-')
             )
             .map((k) => caches.delete(k))
         )
@@ -31,7 +32,7 @@ self.addEventListener('activate', (event) => {
   );
 });
 
-async function fetchWithTimeout(request, timeoutMs = 4000) {
+async function fetchWithTimeout(request, timeoutMs = 12000) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
@@ -79,15 +80,31 @@ async function buildRangeResponse(request, cachedResponse) {
   }
 }
 
+function isViteOrDevRequest(url) {
+  const p = url.pathname;
+  return (
+    p.startsWith('/src/') ||
+    p.startsWith('/@') ||
+    p.startsWith('/node_modules/') ||
+    p.endsWith('.ts') ||
+    p.endsWith('.tsx') ||
+    p.endsWith('.jsx') ||
+    p === '/registerSW.js' ||
+    p === '/sw.js' ||
+    p === '/offline-sw.js' ||
+    (url.searchParams.has('t') && p.includes('@vite'))
+  );
+}
+
 self.addEventListener('fetch', (event) => {
   const req = event.request;
   if (req.method !== 'GET') return;
 
   const url = new URL(req.url);
 
-  // Skip WebSockets, Vite HMR pings, and Chrome extensions
+  // Skip WebSockets, Vite dev modules, HMR pings, and Chrome extensions
   if (url.protocol !== 'http:' && url.protocol !== 'https:') return;
-  if (url.pathname.startsWith('/ws') || (url.searchParams.has('t') && url.pathname.includes('@vite'))) return;
+  if (url.pathname.startsWith('/ws') || isViteOrDevRequest(url)) return;
 
   // 1. Uploaded & Offline Media Video Files: Serve from MediaCache immediately if already saved, else fetch & pass through
   if (
@@ -104,7 +121,6 @@ self.addEventListener('fetch', (event) => {
           (await mediaCache.match(url.pathname)) ||
           (await mediaCache.match(req));
 
-        // If navigator is explicitly offline or range-request hits already cached asset, serve straight from disk at 0ms
         if (preCached && self.navigator && self.navigator.onLine === false) {
           return buildRangeResponse(req, preCached);
         }
@@ -126,7 +142,7 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // 2. Read-only Feed APIs: fast network timeout + seamless cached fallback when sleeping/offline
+  // 2. Read-only Feed & Hub APIs: network timeout + seamless cached fallback when sleeping/offline
   if (
     url.origin === self.location.origin &&
     (url.pathname === '/api/posts' ||
@@ -135,18 +151,24 @@ self.addEventListener('fetch', (event) => {
       url.pathname === '/api/youtube/live' ||
       url.pathname === '/api/live/streams' ||
       url.pathname.startsWith('/api/videos/') ||
+      url.pathname.startsWith('/api/books') ||
+      url.pathname.startsWith('/api/movies/catalog') ||
+      url.pathname.startsWith('/api/quran/') ||
+      url.pathname === '/api/creators/following' ||
+      url.pathname === '/api/notifications' ||
+      url.pathname === '/api/friends' ||
+      url.pathname === '/api/messages/conversations' ||
       url.pathname === '/api/auth/me')
   ) {
     event.respondWith(
       (async () => {
         const apiCache = await caches.open(API_CACHE);
         try {
-          const res = await fetchWithTimeout(req, 5500);
+          const res = await fetchWithTimeout(req, 8000);
           if (res && res.ok) {
             apiCache.put(req, res.clone()).catch(() => {});
             return res;
           }
-          // If server is waking up (502/503/504), serve cached feed immediately if available
           if (res && res.status >= 500) {
             const cached = await apiCache.match(req);
             if (cached) return cached;
@@ -170,15 +192,23 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // 3. App Shell & Static Assets: Fast timeout NetworkFirst with cached app-shell instant fallback
+  // 3. App Shell & Static Production Assets: Generous timeout NetworkFirst with safe offline fallback
   if (url.origin === self.location.origin) {
     event.respondWith(
       (async () => {
         const shellCache = await caches.open(SHELL_CACHE);
         try {
-          const res = await fetchWithTimeout(req, req.mode === 'navigate' ? 3000 : 4500);
+          const res = await fetchWithTimeout(req, req.mode === 'navigate' ? 15000 : 20000);
           if (res && res.status === 200) {
-            shellCache.put(req, res.clone()).catch(() => {});
+            if (req.mode === 'navigate') {
+              const htmlPreview = await res.clone().text().catch(() => '');
+              // Never cache Vite dev HTML into production shell cache
+              if (!htmlPreview.includes('/@vite/client')) {
+                shellCache.put(req, res.clone()).catch(() => {});
+              }
+            } else {
+              shellCache.put(req, res.clone()).catch(() => {});
+            }
             return res;
           }
           if (res && res.status >= 500) {
@@ -199,7 +229,7 @@ self.addEventListener('fetch', (event) => {
               new Response('Offline', { status: 503 })
             );
           }
-          return new Response('', { status: 503 });
+          return fetch(req);
         }
       })()
     );

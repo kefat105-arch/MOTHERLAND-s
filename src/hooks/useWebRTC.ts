@@ -8,6 +8,7 @@ import {
   playCallConnectedChime,
   playCallEndedChime,
 } from '../utils/motherlandSoundEngine';
+import { ensureOneTimeMicrophone, isPermissionDeniedError } from '../utils/permissionManager';
 
 export type CallPhase =
   | 'idle'
@@ -272,50 +273,39 @@ export function useWebRTC({ currentUser, sendWsEvent, onCallEnded }: UseWebRTCPa
           });
           return { stream, actualVideo: true, actualAudio: true };
         } catch (err: any) {
-          // Graceful fallback to audio-only if camera denied or missing
-          try {
-            const audioStream = await navigator.mediaDevices.getUserMedia({
-              audio: { echoCancellation: true, noiseSuppression: true },
-              video: false,
-            });
-            return {
-              stream: audioStream,
-              actualVideo: false,
-              actualAudio: true,
-              fallbackNote: 'Camera unavailable — continuing as voice call.',
-            };
-          } catch (audioErr: any) {
-            const name = audioErr?.name || err?.name || '';
-            if (name === 'NotAllowedError' || name === 'PermissionDeniedError' || name === 'SecurityError') {
-              throw new Error('Microphone & camera permission denied. Please allow access in browser settings.');
+          // Graceful fallback to audio-only ONLY if permission was not explicitly denied
+          if (!isPermissionDeniedError(err)) {
+            const audioStream = await ensureOneTimeMicrophone({ explicit: true });
+            if (audioStream) {
+              return {
+                stream: audioStream,
+                actualVideo: false,
+                actualAudio: true,
+                fallbackNote: 'Camera unavailable — continuing as voice call.',
+              };
             }
-            return {
-              stream: new MediaStream(),
-              actualVideo: false,
-              actualAudio: false,
-              fallbackNote: 'No camera/microphone detected — joined in listen-only mode.',
-            };
           }
+          if (isPermissionDeniedError(err)) {
+            throw new Error('Microphone & camera permission denied. Please allow access in browser settings.');
+          }
+          return {
+            stream: new MediaStream(),
+            actualVideo: false,
+            actualAudio: false,
+            fallbackNote: 'No camera/microphone detected — joined in listen-only mode.',
+          };
         }
       }
-      try {
-        const stream = await navigator.mediaDevices.getUserMedia({
-          audio: { echoCancellation: true, noiseSuppression: true },
-          video: false,
-        });
-        return { stream, actualVideo: false, actualAudio: true };
-      } catch (audioErr: any) {
-        const name = audioErr?.name || '';
-        if (name === 'NotAllowedError' || name === 'PermissionDeniedError' || name === 'SecurityError') {
-          throw new Error('Microphone permission denied. Please allow microphone access in browser settings.');
-        }
-        return {
-          stream: new MediaStream(),
-          actualVideo: false,
-          actualAudio: false,
-          fallbackNote: 'No microphone detected — joined in listen-only mode.',
-        };
+      const audioStream = await ensureOneTimeMicrophone({ explicit: true });
+      if (audioStream) {
+        return { stream: audioStream, actualVideo: false, actualAudio: true };
       }
+      return {
+        stream: new MediaStream(),
+        actualVideo: false,
+        actualAudio: false,
+        fallbackNote: 'No microphone detected — joined in listen-only mode.',
+      };
     },
     []
   );

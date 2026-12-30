@@ -26,7 +26,24 @@ import {
   Play,
   ChevronDown,
   ChevronUp,
+  Globe,
+  Keyboard,
+  Palette,
+  Sparkles,
+  Clock,
+  Check,
 } from 'lucide-react';
+import { useGlobalGlassKeyboard } from './keyboard/GlobalKeyboardProvider';
+import { getKeyboardLanguageById } from '../services/keyboard/keyboardLanguages';
+import {
+  getAllUnifiedColorThemes,
+  loadDisplayColorPrefs,
+  resolveDisplayPaletteAtTime,
+  saveDisplayColorPrefs,
+  subscribeDisplayColorPrefs,
+  UNIFIED_COLOR_PALETTES,
+  type DisplayColorPreferences,
+} from '../services/theme/unifiedColorSystem';
 import {
   OFFLINE_TIER_OPTIONS,
   prepareOfflinePack,
@@ -46,9 +63,19 @@ import { FirebaseConsoleCard } from './FirebaseConsoleCard';
 import {
   SUPPORTED_TRANSLATION_LANGUAGES,
   setTranslationPrefs,
+  syncTranslationLangWithCountry,
   useTranslationPrefs,
   getLanguageShortLabel,
+  markExplicitMenuLanguagePreference,
 } from '../services/translationService';
+import {
+  COUNTRY_OPTIONS,
+  getCountryOption,
+  getStoredUserCountry,
+  normalizeCountryCode,
+  setStoredUserCountry,
+  subscribeUserCountryChange,
+} from '../services/countryCatalog';
 
 interface MenuViewProps {
   currentUser: UserProfile | null;
@@ -125,9 +152,41 @@ export const MenuView: React.FC<MenuViewProps> = ({
   const [isLoadingOAuth, setIsLoadingOAuth] = useState(true);
   const [oauthMessage, setOauthMessage] = useState('');
   const translationPrefs = useTranslationPrefs();
+  const { openStudio, settings: keyboardSettings } = useGlobalGlassKeyboard();
+  const activeKeyboardLang = getKeyboardLanguageById(keyboardSettings.activeLanguageId);
   const { isOnline, isOfflineModeActive } = useOfflineConnectivity();
   const offlineVault = useOfflineVaultState();
   const [showOfflineList, setShowOfflineList] = useState(false);
+  const [selectedCountry, setSelectedCountry] = useState<string>(() =>
+    normalizeCountryCode(currentUser?.country || getStoredUserCountry())
+  );
+  const [countrySavedNotice, setCountrySavedNotice] = useState('');
+  const [displayColorPrefs, setDisplayColorPrefs] = useState<DisplayColorPreferences>(() =>
+    loadDisplayColorPrefs()
+  );
+  const [isColorPickerOpen, setIsColorPickerOpen] = useState(false);
+
+  useEffect(() => {
+    setSelectedCountry(normalizeCountryCode(currentUser?.country || getStoredUserCountry()));
+  }, [currentUser?.country]);
+
+  useEffect(() => {
+    return subscribeUserCountryChange((code) => {
+      setSelectedCountry(code);
+    });
+  }, []);
+
+  useEffect(() => {
+    return subscribeDisplayColorPrefs((prefs) => {
+      setDisplayColorPrefs(prefs);
+    });
+  }, []);
+
+  const allUnifiedColors = getAllUnifiedColorThemes();
+  const activeManualPalette =
+    UNIFIED_COLOR_PALETTES[displayColorPrefs.manualThemeId] ||
+    UNIFIED_COLOR_PALETTES['smoked-obsidian'];
+  const liveResolvedPalette = resolveDisplayPaletteAtTime(displayColorPrefs, Date.now());
 
   const handleOpenSavedOfflineItem = (item: OfflinePlayableItem) => {
     if (item.kind === 'short' && onPlayOfflineShort) {
@@ -277,37 +336,296 @@ export const MenuView: React.FC<MenuViewProps> = ({
         </div>
       )}
 
-      {/* 2. Theme Appearance Switch */}
-      <div className="ml-glass rounded-2xl p-4 flex items-center justify-between">
-        <div className="flex items-center gap-3">
-          <div className="w-10 h-10 rounded-xl bg-[var(--bg-surface-alt)] flex items-center justify-center text-[var(--accent-gold)]">
-            {theme === 'dark' ? <Moon className="w-5 h-5" /> : <Sun className="w-5 h-5" />}
+      {/* 2. Unified Display Color & Keyboard Skin Switch (Manual All Colors + 5-min Gradual Auto) */}
+      <div className="ml-glass rounded-2xl p-4 space-y-3">
+        <div
+          role="button"
+          tabIndex={0}
+          onClick={() => setIsColorPickerOpen((open) => !open)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              setIsColorPickerOpen((open) => !open);
+            }
+          }}
+          className="flex items-center justify-between gap-3 cursor-pointer"
+        >
+          <div className="flex items-center gap-3 min-w-0">
+            <div
+              className="w-10 h-10 rounded-xl ml-glass-icon flex items-center justify-center shrink-0 overflow-hidden border border-white/40"
+              style={{
+                background:
+                  displayColorPrefs.mode === 'auto'
+                    ? 'linear-gradient(135deg, rgba(255,255,255,0.9), rgba(56,189,248,0.65), rgba(16,185,129,0.7), rgba(245,158,11,0.75))'
+                    : activeManualPalette.previewGradient,
+              }}
+            >
+              {displayColorPrefs.mode === 'auto' ? (
+                <Sparkles className="w-4 h-4 text-slate-900 drop-shadow" />
+              ) : theme === 'dark' ? (
+                <Moon className="w-4 h-4 text-white drop-shadow" />
+              ) : (
+                <Sun className="w-4 h-4 text-slate-900 drop-shadow" />
+              )}
+            </div>
+            <div className="min-w-0">
+              <p className="text-sm font-bold text-[var(--text-primary)] truncate">
+                Display Color (ডিসপ্লে ও কিবোর্ড কালার)
+              </p>
+              <p className="text-xs text-[var(--text-secondary)] truncate">
+                {displayColorPrefs.mode === 'auto'
+                  ? `অটো মোড · প্রতি ${displayColorPrefs.autoIntervalMinutes} মিনিটে ধীরে ধীরে পরিবর্তন (${liveResolvedPalette.fromTheme.titleBn} → ${liveResolvedPalette.nextTheme.titleBn})`
+                  : `${activeManualPalette.titleBn} · App + Keyboard`}
+              </p>
+            </div>
           </div>
-          <div>
-            <p className="text-sm font-bold text-[var(--text-primary)]">Appearance Theme</p>
-            <p className="text-xs text-[var(--text-secondary)]">
-              {theme === 'dark' ? 'Deep Charcoal Glass (Dark)' : 'Frosted Daylight Glass (Light)'}
+
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              setIsColorPickerOpen((open) => !open);
+            }}
+            data-testid="theme-toggle-btn"
+            aria-expanded={isColorPickerOpen}
+            aria-label="Open Display Color Selector"
+            className="min-h-[42px] px-3.5 py-2 rounded-xl ml-glass-chip text-[var(--accent-primary)] text-xs font-bold transition-colors flex items-center gap-1.5 cursor-pointer shrink-0"
+          >
+            <Palette className="w-3.5 h-3.5" />
+            <span>{isColorPickerOpen ? 'বন্ধ করুন' : 'কালার'}</span>
+            {isColorPickerOpen ? (
+              <ChevronUp className="w-3.5 h-3.5" />
+            ) : (
+              <ChevronDown className="w-3.5 h-3.5" />
+            )}
+          </button>
+        </div>
+
+        {isColorPickerOpen && (
+          <div className="pt-3 border-t border-[var(--border-subtle)] space-y-3">
+            {/* Two Clear Options: 1) Manual Select  2) Auto 5-min Gradual */}
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                data-testid="display-color-mode-manual"
+                onClick={() => {
+                  const saved = saveDisplayColorPrefs({ mode: 'manual' });
+                  setDisplayColorPrefs(saved);
+                }}
+                className={`p-3 rounded-xl border text-left transition-all cursor-pointer ${
+                  displayColorPrefs.mode === 'manual'
+                    ? 'border-[var(--accent-primary)] bg-[var(--accent-primary-soft)] ring-1 ring-[var(--accent-primary)]/40'
+                    : 'ml-glass-chip opacity-85 hover:opacity-100'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-1.5 mb-1">
+                  <span className="inline-flex items-center gap-1.5 text-xs font-extrabold text-[var(--text-primary)]">
+                    <Palette className="w-3.5 h-3.5 text-[var(--accent-primary)]" />
+                    <span>নিজে পছন্দ</span>
+                  </span>
+                  {displayColorPrefs.mode === 'manual' && (
+                    <Check className="w-3.5 h-3.5 text-[var(--accent-primary)]" />
+                  )}
+                </div>
+                <p className="text-[10px] text-[var(--text-secondary)]">
+                  সব কালার থেকে যেকোনো একটি বেছে নিন
+                </p>
+              </button>
+
+              <button
+                type="button"
+                data-testid="display-color-mode-auto"
+                onClick={() => {
+                  const saved = saveDisplayColorPrefs(
+                    {
+                      mode: 'auto',
+                      cycleStartMs: Date.now(),
+                    },
+                    { syncKeyboardSkin: false }
+                  );
+                  setDisplayColorPrefs(saved);
+                }}
+                className={`p-3 rounded-xl border text-left transition-all cursor-pointer ${
+                  displayColorPrefs.mode === 'auto'
+                    ? 'border-[var(--accent-primary)] bg-[var(--accent-primary-soft)] ring-1 ring-[var(--accent-primary)]/40'
+                    : 'ml-glass-chip opacity-85 hover:opacity-100'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-1.5 mb-1">
+                  <span className="inline-flex items-center gap-1.5 text-xs font-extrabold text-[var(--text-primary)]">
+                    <Sparkles className="w-3.5 h-3.5 text-[var(--accent-gold)]" />
+                    <span>অটো (Auto)</span>
+                  </span>
+                  {displayColorPrefs.mode === 'auto' && (
+                    <Check className="w-3.5 h-3.5 text-[var(--accent-primary)]" />
+                  )}
+                </div>
+                <p className="text-[10px] text-[var(--text-secondary)]">
+                  ৫ মিনিট পরপর ধীরে ধীরে সব কালার বদলাবে
+                </p>
+              </button>
+            </div>
+
+            {displayColorPrefs.mode === 'manual' ? (
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                {allUnifiedColors.map((palette) => {
+                  const isSelected = displayColorPrefs.manualThemeId === palette.id;
+                  return (
+                    <button
+                      key={palette.id}
+                      type="button"
+                      data-testid={`display-color-swatch-${palette.id}`}
+                      onClick={() => {
+                        const saved = saveDisplayColorPrefs({
+                          mode: 'manual',
+                          manualThemeId: palette.id,
+                        });
+                        setDisplayColorPrefs(saved);
+                        if ((palette.isDark ? 'dark' : 'light') !== theme) {
+                          onToggleTheme();
+                        }
+                      }}
+                      className={`p-2.5 rounded-xl border text-left transition-all cursor-pointer ${
+                        isSelected
+                          ? 'border-[var(--accent-primary)] ring-2 ring-[var(--accent-primary)]/40 bg-[var(--bg-surface-alt)]'
+                          : 'bg-[var(--bg-surface-alt)] border-[var(--border-subtle)] hover:border-[var(--accent-primary-border)]'
+                      }`}
+                    >
+                      <div
+                        className="h-10 rounded-lg mb-2 border border-white/50 flex items-center justify-between px-2 shadow-inner"
+                        style={{ background: palette.previewGradient }}
+                      >
+                        <span
+                          className={`text-[9px] font-extrabold px-1.5 py-0.5 rounded ${
+                            palette.isDark
+                              ? 'bg-black/40 text-white'
+                              : 'bg-white/70 text-slate-900'
+                          }`}
+                        >
+                          {palette.badgeText}
+                        </span>
+                        {isSelected && (
+                          <span className="w-4 h-4 rounded-full bg-[var(--accent-primary)] text-[var(--accent-primary-contrast)] flex items-center justify-center">
+                            <Check className="w-2.5 h-2.5" />
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-xs font-extrabold text-[var(--text-primary)] truncate">
+                        {palette.titleBn}
+                      </p>
+                      <p className="text-[10px] text-[var(--text-secondary)] truncate">
+                        {palette.titleEn}
+                      </p>
+                    </button>
+                  );
+                })}
+              </div>
+            ) : (
+              <div className="p-3 rounded-xl bg-[var(--bg-surface-alt)] border border-[var(--border-subtle)] space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <Clock className="w-4 h-4 text-[var(--accent-primary)] shrink-0" />
+                    <div className="min-w-0">
+                      <p className="text-xs font-bold text-[var(--text-primary)] truncate">
+                        ধীরে ধীরে অটো কালার পরিবর্তন চালু আছে
+                      </p>
+                      <p className="text-[10px] text-[var(--text-secondary)] truncate">
+                        এখন: {liveResolvedPalette.fromTheme.titleBn} → পরবর্তী:{' '}
+                        {liveResolvedPalette.nextTheme.titleBn}
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1 shrink-0">
+                    {([5, 10] as const).map((mins) => (
+                      <button
+                        key={mins}
+                        type="button"
+                        onClick={() => {
+                          const saved = saveDisplayColorPrefs(
+                            {
+                              mode: 'auto',
+                              autoIntervalMinutes: mins,
+                              cycleStartMs: Date.now(),
+                            },
+                            { syncKeyboardSkin: false }
+                          );
+                          setDisplayColorPrefs(saved);
+                        }}
+                        className={`px-2.5 py-1 rounded-lg text-[10px] font-bold cursor-pointer ${
+                          displayColorPrefs.autoIntervalMinutes === mins
+                            ? 'bg-[var(--accent-primary)] text-[var(--accent-primary-contrast)]'
+                            : 'ml-glass-chip text-[var(--text-secondary)]'
+                        }`}
+                      >
+                        {mins === 5 ? '৫ মিনিট' : '১০ মিনিট'}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {/* Spectrum Preview showing all display colors cycling smoothly */}
+                <div className="flex items-center gap-1.5">
+                  {allUnifiedColors.map((c) => {
+                    const isCurrent = c.id === liveResolvedPalette.fromTheme.id;
+                    const isNext = c.id === liveResolvedPalette.nextTheme.id;
+                    return (
+                      <div
+                        key={c.id}
+                        title={c.titleBn}
+                        className={`flex-1 h-2.5 rounded-full transition-all border ${
+                          isCurrent
+                            ? 'border-[var(--accent-primary)] scale-y-125 shadow'
+                            : isNext
+                            ? 'border-white/70 opacity-90'
+                            : 'border-white/25 opacity-60'
+                        }`}
+                        style={{ background: c.previewGradient }}
+                      />
+                    );
+                  })}
+                </div>
+                <p className="text-[10px] text-[var(--text-muted)]">
+                  অ্যাপ ডিসপ্লে ও কিবোর্ড একসাথে চোখের পলক ছাড়াই ধীরে ধীরে সব কালারে পরিবর্তিত হবে।
+                </p>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* 2a. MOTHERLAND Glass-Skin Universal Keyboard */}
+      <button
+        type="button"
+        data-testid="menu-glass-keyboard-btn"
+        onClick={openStudio}
+        className="w-full text-left ml-glass rounded-2xl p-4 flex items-center justify-between gap-3 hover:border-[var(--accent-primary-border)] transition-all cursor-pointer"
+      >
+        <div className="flex items-center gap-3 min-w-0">
+          <div className="w-10 h-10 rounded-xl ml-glass-icon flex items-center justify-center text-[var(--accent-primary)] shrink-0">
+            <Keyboard className="w-5 h-5" />
+          </div>
+          <div className="min-w-0">
+            <p className="text-sm font-bold text-[var(--text-primary)] truncate">
+              MOTHERLAND Glass-Skin Keyboard (কিবোর্ড)
+            </p>
+            <p className="text-xs text-[var(--text-secondary)] truncate">
+              {activeKeyboardLang.flag} {activeKeyboardLang.nativeName} · সব দেশের ভাষা · ২২৯টি Fire ইমোজি · গ্লাস স্কিন
             </p>
           </div>
         </div>
-
-        <button
-          type="button"
-          onClick={onToggleTheme}
-          data-testid="theme-toggle-btn"
-          aria-label={theme === 'dark' ? 'Switch to Light theme' : 'Switch to Dark theme'}
-          className="min-h-[44px] px-4 py-2 rounded-xl bg-[var(--accent-primary-soft)] hover:bg-[var(--accent-primary)] text-[var(--accent-primary)] hover:text-[var(--accent-primary-contrast)] border border-[var(--accent-primary-border)] text-xs font-bold transition-colors flex items-center gap-1.5 cursor-pointer"
-        >
-          {theme === 'dark' ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
-          <span>{theme === 'dark' ? 'Light (সাদা)' : 'Dark (কালো)'}</span>
-        </button>
-      </div>
+        <div className="flex items-center gap-2 shrink-0">
+          <span className="text-[11px] font-bold text-[var(--accent-primary)]">
+            {keyboardSettings.inAppKeyboardEnabled ? 'Active' : 'Open'}
+          </span>
+          <ChevronRight className="w-5 h-5 text-[var(--text-muted)]" />
+        </div>
+      </button>
 
       {/* 2b. Data Saver Switch */}
       {currentUser && (
         <div className="ml-glass rounded-2xl p-4 flex items-center justify-between gap-3">
           <div className="flex items-center gap-3 min-w-0">
-            <div className="w-10 h-10 rounded-xl bg-[var(--bg-surface-alt)] flex items-center justify-center text-[var(--accent-primary)] shrink-0">
+            <div className="w-10 h-10 rounded-xl ml-glass-icon flex items-center justify-center text-[var(--accent-primary)] shrink-0">
               <WifiOff className="w-5 h-5" />
             </div>
             <div className="min-w-0">
@@ -329,10 +647,10 @@ export const MenuView: React.FC<MenuViewProps> = ({
                 // ignore
               }
             }}
-            className={`min-h-[40px] px-4 py-1.5 rounded-xl text-xs font-bold border transition-colors cursor-pointer shrink-0 ${
+            className={`min-h-[40px] px-4 py-1.5 rounded-xl text-xs font-bold transition-colors cursor-pointer shrink-0 ${
               currentUser.dataSaver
-                ? 'bg-[var(--accent-primary)] text-white border-transparent'
-                : 'bg-[var(--bg-surface-alt)] text-[var(--text-secondary)] border-[var(--border-subtle)]'
+                ? 'bg-[var(--accent-primary)] text-white border border-amber-300/50'
+                : 'ml-glass-chip text-[var(--text-secondary)]'
             }`}
           >
             {currentUser.dataSaver ? 'On' : 'Off'}
@@ -344,7 +662,7 @@ export const MenuView: React.FC<MenuViewProps> = ({
       <div className="ml-glass rounded-2xl p-4 space-y-3">
         <div className="flex items-center justify-between gap-3">
           <div className="flex items-center gap-3 min-w-0">
-            <div className="w-10 h-10 rounded-xl bg-[var(--bg-surface-alt)] flex items-center justify-center text-[var(--accent-primary)] shrink-0">
+            <div className="w-10 h-10 rounded-xl ml-glass-icon flex items-center justify-center text-[var(--accent-primary)] shrink-0">
               <Languages className="w-5 h-5" />
             </div>
             <div className="min-w-0">
@@ -360,6 +678,7 @@ export const MenuView: React.FC<MenuViewProps> = ({
             type="button"
             data-testid="auto-translate-toggle-btn"
             onClick={async () => {
+              markExplicitMenuLanguagePreference();
               const next = setTranslationPrefs({ enabled: !translationPrefs.enabled });
               if (currentUser) {
                 try {
@@ -370,10 +689,10 @@ export const MenuView: React.FC<MenuViewProps> = ({
                 }
               }
             }}
-            className={`min-h-[40px] px-4 py-1.5 rounded-xl text-xs font-bold border transition-colors cursor-pointer shrink-0 ${
+            className={`min-h-[40px] px-4 py-1.5 rounded-xl text-xs font-bold transition-colors cursor-pointer shrink-0 ${
               translationPrefs.enabled
-                ? 'bg-[var(--accent-primary)] text-[var(--accent-primary-contrast)] border-transparent'
-                : 'bg-[var(--bg-surface-alt)] text-[var(--text-secondary)] border-[var(--border-subtle)]'
+                ? 'bg-[var(--accent-primary)] text-[var(--accent-primary-contrast)] border border-amber-300/50'
+                : 'ml-glass-chip text-[var(--text-secondary)]'
             }`}
           >
             {translationPrefs.enabled ? 'On' : 'Off'}
@@ -392,6 +711,7 @@ export const MenuView: React.FC<MenuViewProps> = ({
             data-testid="translation-lang-select"
             value={translationPrefs.targetLang}
             onChange={async (e) => {
+              markExplicitMenuLanguagePreference();
               const next = setTranslationPrefs({ targetLang: e.target.value });
               if (currentUser) {
                 try {
@@ -413,11 +733,78 @@ export const MenuView: React.FC<MenuViewProps> = ({
         </div>
       </div>
 
+      {/* 2d. Feed Country & Region Switcher */}
+      <div className="ml-glass rounded-2xl p-4 space-y-2.5">
+        <div className="flex items-center justify-between gap-3">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="w-10 h-10 rounded-xl ml-glass-icon flex items-center justify-center text-lg shrink-0">
+              {getCountryOption(selectedCountry).flag}
+            </div>
+            <div className="min-w-0">
+              <p className="text-sm font-bold text-[var(--text-primary)] flex items-center gap-1.5">
+                <Globe className="w-3.5 h-3.5 text-[var(--accent-primary)] shrink-0" />
+                <span>Feed Country (দেশ পরিবর্তন)</span>
+              </p>
+              <p className="text-xs text-[var(--text-secondary)]">
+                নির্বাচিত দেশের ভিডিও ও অটো-ট্রান্সলেট ভাষা সাথে সাথে পরিবর্তিত হবে
+              </p>
+            </div>
+          </div>
+          {countrySavedNotice && (
+            <span className="text-[11px] font-bold text-emerald-500 shrink-0">
+              {countrySavedNotice}
+            </span>
+          )}
+        </div>
+
+        <div className="flex items-center justify-between gap-3 pt-2 border-t border-[var(--border-subtle)]">
+          <label
+            htmlFor="menu-country-select"
+            className="text-xs font-semibold text-[var(--text-secondary)]"
+          >
+            Selected Country
+          </label>
+          <select
+            id="menu-country-select"
+            data-testid="menu-country-select"
+            value={selectedCountry}
+            onChange={async (e) => {
+              markExplicitMenuLanguagePreference();
+              const nextCode = setStoredUserCountry(e.target.value);
+              setSelectedCountry(nextCode);
+              const syncedPrefs = syncTranslationLangWithCountry(nextCode, true);
+              setCountrySavedNotice(
+                `${getCountryOption(nextCode).flag} Updated · ${getLanguageShortLabel(syncedPrefs.targetLang)}`
+              );
+              window.setTimeout(() => setCountrySavedNotice(''), 2500);
+              if (currentUser) {
+                try {
+                  const res = await api.updateProfile({
+                    country: nextCode,
+                    translationPrefs: syncedPrefs,
+                  });
+                  if (res?.user) onUserUpdated?.(res.user);
+                } catch {
+                  // Local country & translation preferences already saved
+                }
+              }
+            }}
+            className="min-h-[40px] max-w-[210px] px-3 py-1.5 rounded-xl bg-[var(--bg-surface-alt)] border border-[var(--border-subtle)] text-xs font-semibold text-[var(--text-primary)] focus:outline-none focus:border-[var(--accent-primary)]"
+          >
+            {COUNTRY_OPTIONS.map((c) => (
+              <option key={c.code} value={c.code}>
+                {c.flag} {c.name}
+              </option>
+            ))}
+          </select>
+        </div>
+      </div>
+
       {/* 3. Official YouTube Account Connection Card */}
       <div className="ml-glass rounded-2xl p-4 space-y-3">
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2.5">
-            <div className="w-9 h-9 rounded-xl bg-[#FF0000] flex items-center justify-center text-white">
+            <div className="w-9 h-9 rounded-xl ml-glass-icon flex items-center justify-center text-red-500">
               <Youtube className="w-5 h-5" />
             </div>
             <div>
@@ -510,10 +897,10 @@ export const MenuView: React.FC<MenuViewProps> = ({
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2.5 min-w-0">
             <div
-              className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 ${
+              className={`w-9 h-9 rounded-xl ml-glass-icon flex items-center justify-center shrink-0 ${
                 isOfflineModeActive
-                  ? 'bg-amber-500/20 text-amber-400'
-                  : 'bg-[var(--accent-primary-soft)] text-[var(--accent-primary)]'
+                  ? 'text-amber-400'
+                  : 'text-[var(--accent-primary)]'
               }`}
             >
               {isOfflineModeActive ? <WifiOff className="w-5 h-5" /> : <Wifi className="w-5 h-5" />}
@@ -525,7 +912,7 @@ export const MenuView: React.FC<MenuViewProps> = ({
                   className={`px-2 py-0.5 rounded-md text-[10px] font-bold ${
                     isOfflineModeActive
                       ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
-                      : 'bg-[var(--bg-surface-alt)] text-[var(--text-secondary)] border border-[var(--border-subtle)]'
+                      : 'ml-glass-chip text-[var(--text-secondary)]'
                   }`}
                 >
                   {isOfflineModeActive ? 'অফলাইন মোড চালু' : 'অনলাইনে অটো বন্ধ'}
@@ -543,7 +930,7 @@ export const MenuView: React.FC<MenuViewProps> = ({
             type="button"
             data-testid="offline-clear-all-btn"
             onClick={() => void clearAllOfflineCache()}
-            className="min-h-[36px] px-3 py-1.5 rounded-xl bg-[var(--danger-soft)] hover:opacity-90 border border-[var(--danger)]/30 text-[var(--danger)] text-xs font-bold flex items-center gap-1.5 shrink-0 cursor-pointer"
+            className="min-h-[36px] px-3 py-1.5 rounded-xl ml-glass-chip text-[var(--danger)] text-xs font-bold flex items-center gap-1.5 shrink-0 cursor-pointer"
           >
             <Trash2 className="w-3.5 h-3.5" />
             <span>সব ক্লিয়ার</span>
@@ -606,10 +993,10 @@ export const MenuView: React.FC<MenuViewProps> = ({
                 data-testid={`offline-pack-${tier}`}
                 disabled={offlineVault.isSyncing || !isOnline}
                 onClick={() => void prepareOfflinePack(tier)}
-                className={`min-h-[48px] px-3 py-2.5 rounded-xl border flex items-center justify-between gap-2 text-left transition-all cursor-pointer disabled:opacity-55 ${
+                className={`min-h-[48px] px-3 py-2.5 rounded-xl flex items-center justify-between gap-2 text-left transition-all cursor-pointer disabled:opacity-55 ${
                   isSelected
-                    ? 'bg-[var(--accent-primary-soft)] border-[var(--accent-primary)] text-[var(--text-primary)]'
-                    : 'bg-[var(--bg-surface-alt)] border-[var(--border-subtle)] text-[var(--text-primary)] hover:border-[var(--accent-primary-border)]'
+                    ? 'bg-[var(--accent-primary-soft)] border border-amber-400/50 text-[var(--text-primary)]'
+                    : 'ml-glass-chip text-[var(--text-primary)]'
                 }`}
               >
                 <div className="flex items-center gap-2 min-w-0">
@@ -640,7 +1027,7 @@ export const MenuView: React.FC<MenuViewProps> = ({
               type="button"
               data-testid="toggle-offline-library-btn"
               onClick={() => setShowOfflineList((v) => !v)}
-              className="w-full py-2 px-3 rounded-xl bg-[var(--bg-surface-alt)] hover:border-[var(--accent-primary-border)] border border-[var(--border-subtle)] flex items-center justify-between text-xs font-bold text-[var(--text-primary)] cursor-pointer"
+              className="w-full py-2 px-3 rounded-xl ml-glass-chip flex items-center justify-between text-xs font-bold text-[var(--text-primary)] cursor-pointer"
             >
               <span>
                 সেভ করা অফলাইন ভিডিও দেখুন ({offlineVault.playableFullCount}টি প্লেযোগ্য ✓ / {offlineVault.playableItems.length}টি)
@@ -700,7 +1087,9 @@ export const MenuView: React.FC<MenuViewProps> = ({
           onClick={currentUser ? onOpenSavedPosts : onOpenAuth}
           className="ml-glass rounded-2xl p-3.5 text-left hover:border-[var(--accent-primary-border)] transition-all min-h-[78px]"
         >
-          <Bookmark className="w-5 h-5 text-[var(--accent-primary)] mb-2" />
+          <div className="w-9 h-9 rounded-xl ml-glass-icon flex items-center justify-center mb-2">
+            <Bookmark className="w-4 h-4 text-[var(--accent-primary)]" />
+          </div>
           <p className="text-xs font-bold text-[var(--text-primary)]">Saved Collection</p>
           <p className="text-[10px] text-[var(--text-secondary)]">Posts &amp; saved videos</p>
         </button>
@@ -710,7 +1099,9 @@ export const MenuView: React.FC<MenuViewProps> = ({
           onClick={onOpenFriends}
           className="ml-glass rounded-2xl p-3.5 text-left hover:border-[var(--accent-primary-border)] transition-all min-h-[78px]"
         >
-          <Users className="w-5 h-5 text-[var(--accent-primary)] mb-2" />
+          <div className="w-9 h-9 rounded-xl ml-glass-icon flex items-center justify-center mb-2">
+            <Users className="w-4 h-4 text-[var(--accent-primary)]" />
+          </div>
           <p className="text-xs font-bold text-[var(--text-primary)]">Friends &amp; Requests</p>
           <p className="text-[10px] text-[var(--text-secondary)]">
             {currentUser ? `${currentUser.friendsCount} friends · Inside Messenger` : 'Sign in to connect'}
@@ -722,7 +1113,9 @@ export const MenuView: React.FC<MenuViewProps> = ({
           onClick={currentUser ? onOpenNotifications : onOpenAuth}
           className="ml-glass rounded-2xl p-3.5 text-left hover:border-[var(--accent-gold-border)] transition-all min-h-[78px] relative"
         >
-          <Bell className="w-5 h-5 text-[var(--accent-gold)] mb-2" />
+          <div className="w-9 h-9 rounded-xl ml-glass-icon flex items-center justify-center mb-2">
+            <Bell className="w-4 h-4 text-[var(--accent-gold)]" />
+          </div>
           <p className="text-xs font-bold text-[var(--text-primary)]">Notifications</p>
           <p className="text-[10px] text-[var(--text-secondary)]">
             {currentUser ? (unreadNotifications > 0 ? `${unreadNotifications} unread` : 'All caught up') : 'Sign in required'}
@@ -734,8 +1127,8 @@ export const MenuView: React.FC<MenuViewProps> = ({
           onClick={currentUser ? onOpenMessages : onOpenAuth}
           className="ml-glass rounded-2xl p-3.5 text-left hover:border-[var(--accent-primary-border)] transition-all min-h-[78px]"
         >
-          <div className="mb-2">
-            <WaveLogo size={22} />
+          <div className="w-9 h-9 rounded-xl ml-glass-icon flex items-center justify-center mb-2">
+            <WaveLogo size={20} />
           </div>
           <p className="text-xs font-bold text-[var(--text-primary)]">MOTHERLAND Messenger</p>
           <p className="text-[10px] text-[var(--text-secondary)]">
@@ -751,7 +1144,9 @@ export const MenuView: React.FC<MenuViewProps> = ({
             className="col-span-2 ml-glass rounded-2xl p-3.5 flex items-center justify-between text-left hover:border-rose-500/40 transition-all"
           >
             <div className="flex items-center gap-3">
-              <MotherlandLiveIcon className="w-5 h-5" />
+              <div className="w-9 h-9 rounded-xl ml-glass-icon flex items-center justify-center shrink-0">
+                <MotherlandLiveIcon className="w-5 h-5" />
+              </div>
               <div>
                 <p className="text-xs font-bold text-[var(--text-primary)]">
                   Motherland live
@@ -772,7 +1167,9 @@ export const MenuView: React.FC<MenuViewProps> = ({
             className="col-span-2 ml-glass rounded-2xl p-3.5 flex items-center justify-between text-left hover:border-[var(--accent-primary-border)] transition-all"
           >
             <div className="flex items-center gap-3">
-              <History className="w-5 h-5 text-[var(--accent-primary)]" />
+              <div className="w-9 h-9 rounded-xl ml-glass-icon flex items-center justify-center shrink-0">
+                <History className="w-4 h-4 text-[var(--accent-primary)]" />
+              </div>
               <div>
                 <p className="text-xs font-bold text-[var(--text-primary)]">Watch History</p>
                 <p className="text-[10px] text-[var(--text-secondary)]">
@@ -794,7 +1191,9 @@ export const MenuView: React.FC<MenuViewProps> = ({
           className="w-full p-4 flex items-center justify-between text-left hover:bg-[var(--bg-surface-alt)] transition-colors min-h-[56px]"
         >
           <div className="flex items-center gap-3">
-            <Compass className="w-5 h-5 text-[var(--accent-primary)]" />
+            <div className="w-9 h-9 rounded-xl ml-glass-icon flex items-center justify-center shrink-0">
+              <Compass className="w-4 h-4 text-[var(--accent-primary)]" />
+            </div>
             <div>
               <p className="text-sm font-bold text-[var(--text-primary)]">Marketplace · Social Apps</p>
               <p className="text-[11px] text-[var(--text-secondary)]">
@@ -805,24 +1204,28 @@ export const MenuView: React.FC<MenuViewProps> = ({
           <ChevronRight className="w-4 h-4 text-[var(--text-muted)]" />
         </button>
 
-        <button
-          type="button"
-          onClick={onOpenPlatformHub}
-          className="w-full p-4 flex items-center justify-between text-left hover:bg-[var(--bg-surface-alt)] transition-colors min-h-[56px]"
-        >
-          <div className="flex items-center gap-3">
-            <SlidersHorizontal className="w-5 h-5 text-[var(--accent-gold)]" />
-            <div>
-              <p className="text-sm font-bold text-[var(--text-primary)]">YouTube API &amp; Platform Hub</p>
-              <p className="text-[11px] text-[var(--text-secondary)]">
-                {youtubeKeyConnected ? 'YouTube Data API connected' : 'Configure YouTube Data API key'}
-              </p>
+        {currentUser?.role === 'owner' && (
+          <button
+            type="button"
+            onClick={onOpenPlatformHub}
+            className="w-full p-4 flex items-center justify-between text-left hover:bg-[var(--bg-surface-alt)] transition-colors min-h-[56px]"
+          >
+            <div className="flex items-center gap-3">
+              <div className="w-9 h-9 rounded-xl ml-glass-icon flex items-center justify-center shrink-0">
+                <SlidersHorizontal className="w-4 h-4 text-[var(--accent-gold)]" />
+              </div>
+              <div>
+                <p className="text-sm font-bold text-[var(--text-primary)]">YouTube API &amp; Platform Hub</p>
+                <p className="text-[11px] text-[var(--text-secondary)]">
+                  {youtubeKeyConnected ? 'YouTube Data API locked in Owner Vault' : 'Configure YouTube Data API key'}
+                </p>
+              </div>
             </div>
-          </div>
-          <ChevronRight className="w-4 h-4 text-[var(--text-muted)]" />
-        </button>
+            <ChevronRight className="w-4 h-4 text-[var(--text-muted)]" />
+          </button>
+        )}
 
-        {onOpenServerManagement && (
+        {onOpenServerManagement && currentUser?.role === 'owner' && (
           <button
             type="button"
             onClick={onOpenServerManagement}
@@ -830,15 +1233,15 @@ export const MenuView: React.FC<MenuViewProps> = ({
             className="w-full p-4 flex items-center justify-between text-left hover:bg-[var(--bg-surface-alt)] transition-colors min-h-[56px]"
           >
             <div className="flex items-center gap-3">
-              <Server className="w-5 h-5 text-[var(--accent-primary)]" />
+              <div className="w-9 h-9 rounded-xl ml-glass-icon flex items-center justify-center shrink-0">
+                <Server className="w-4 h-4 text-[var(--accent-primary)]" />
+              </div>
               <div>
                 <p className="text-sm font-bold text-[var(--text-primary)]">
-                  {currentUser?.role === 'owner' ? 'Multi-Server Registry & Config Chat' : 'Server Infrastructure Status'}
+                  Owner Lock Vault &amp; Server Hub
                 </p>
                 <p className="text-[11px] text-[var(--text-secondary)]">
-                  {currentUser?.role === 'owner'
-                    ? 'Primary server routing, health checks, Dream World & Owner chat'
-                    : 'View active server health & Dream World status'}
+                  Encrypted API keys, private credentials, multi-server routing &amp; Owner chat
                 </p>
               </div>
             </div>
@@ -852,7 +1255,9 @@ export const MenuView: React.FC<MenuViewProps> = ({
           className="w-full p-4 flex items-center justify-between text-left hover:bg-[var(--bg-surface-alt)] transition-colors min-h-[56px]"
         >
           <div className="flex items-center gap-3">
-            <UserPlus className="w-5 h-5 text-[var(--accent-primary)]" />
+            <div className="w-9 h-9 rounded-xl ml-glass-icon flex items-center justify-center shrink-0">
+              <UserPlus className="w-4 h-4 text-[var(--accent-primary)]" />
+            </div>
             <div>
               <p className="text-sm font-bold text-[var(--text-primary)]">
                 {currentUser ? 'Switch or Add Account' : 'Sign In / Create Account'}

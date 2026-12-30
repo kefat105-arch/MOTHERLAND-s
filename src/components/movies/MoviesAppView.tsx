@@ -2,23 +2,23 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowLeft,
   Bookmark,
+  ChevronDown,
+  ChevronLeft,
   ChevronRight,
-  Clapperboard,
   Film,
-  Flame,
+  Heart,
   Loader2,
   Maximize2,
+  MessageSquare,
   Minimize2,
-  Pause,
   Play,
-  RefreshCw,
-  RotateCcw,
+  Reply,
   RotateCw,
   Search,
-  Sparkles,
-  Tv,
-  Volume2,
-  VolumeX,
+  Send,
+  Server,
+  Star,
+  Trash2,
   X,
 } from 'lucide-react';
 import {
@@ -27,326 +27,166 @@ import {
   type MovieDetailResult,
   type MovieFormatType,
   type MovieGenre,
+  type MovieLanguageOption,
   type MovieRegion,
+  type MovieServerStream,
+  type MovieStoryboardData,
+  type MovieSubtitleTrack,
 } from '../../api';
-import { useBackHandler } from '../../hooks/useBackNavigation';
+import type { PostComment, ReactionType, UserProfile } from '../../types';
+import { useBackHandler, useHorizontalSwipeDismiss } from '../../hooks/useBackNavigation';
+import { useFirebase } from '../../contexts/FirebaseContext';
 import {
-  buildYouTubeEmbedUrl,
-  parseYTInfoMessage,
-  registerYTListeningHandshake,
-  sendYTCommand,
-} from '../../utils/youtubePlayerBridge';
+  addFirestoreMovieComment,
+  fetchFirestoreMovieCommentsOnce,
+  fetchFirestoreMovieState,
+  toggleFirestoreMovieLike,
+} from '../../services/firebase/firebaseMoviesService';
+import {
+  hasExplicitMenuLanguagePreference,
+  queueTranslation,
+  useTranslationPrefs,
+} from '../../services/translationService';
+import { FIRE_REACTIONS } from '../../data/fireEmojiCatalog';
+import {
+  BoostIcon,
+  FireLikeIcon,
+  TalkIcon,
+  VaultIcon,
+} from '../fire/MotherlandIcons';
+import { CinemaProPlayer, type CinemaLanguageOption } from './CinemaProPlayer';
 
 interface MoviesAppViewProps {
   onBack: () => void;
+  currentUser?: UserProfile | null;
+  onOpenAuth?: () => void;
 }
 
 const WATCHLIST_STORAGE_KEY = 'motherland_movie_house_watchlist_v2';
+const PROGRESS_STORAGE_KEY = 'motherland_movie_progress_v1';
 
-const REGION_TABS: Array<{ key: MovieRegion; label: string }> = [
-  { key: 'all', label: 'সব' },
-  { key: 'bangla_bd', label: 'বাংলাদেশ' },
-  { key: 'india', label: 'ভারত' },
-  { key: 'pakistan', label: 'পাকিস্তান' },
-  { key: 'nepal', label: 'নেপাল' },
-  { key: 'china', label: 'চায়না' },
-  { key: 'korea', label: 'কোরিয়ান' },
-  { key: 'japan', label: 'জাপানি' },
-  { key: 'hollywood', label: 'হলিউড' },
-];
-
-const GENRE_TABS: Array<{ key: MovieGenre; label: string }> = [
-  { key: 'all', label: 'সব ধরন' },
-  { key: 'adventure', label: 'অ্যাডভেঞ্চার' },
-  { key: 'action', label: 'অ্যাকশন' },
-  { key: 'comedy', label: 'কমেডি' },
-  { key: 'drama', label: 'ড্রামা' },
-  { key: 'scifi', label: 'সাই-ফাই' },
-  { key: 'romance', label: 'রোমান্স' },
-  { key: 'thriller', label: 'থ্রিলার' },
-];
-
-const FORMAT_TABS: Array<{ key: MovieFormatType; label: string }> = [
-  { key: 'all', label: 'সব' },
-  { key: 'movie', label: 'মুভি' },
-  { key: 'drama_series', label: 'ড্রামা / সিরিজ' },
-];
-
-function formatPlaybackSec(sec: number): string {
-  const s = Math.max(0, Math.floor(sec || 0));
-  const h = Math.floor(s / 3600);
-  const m = Math.floor((s % 3600) / 60);
-  const r = s % 60;
-  const pad = (n: number) => String(n).padStart(2, '0');
-  return h > 0 ? `${h}:${pad(m)}:${pad(r)}` : `${m}:${pad(r)}`;
+interface SavedMovieProgress {
+  movie: MovieCatalogItem;
+  seconds: number;
+  duration: number;
+  updatedAt: number;
 }
 
-// Custom Spotless Cinema Player for YouTube sources:
-// Disables native controls (`controls: false`), blocks hover chrome (`pointer-events-none`),
-// hides startup/pause profile+title bar behind clean cover artwork, and provides crisp custom controls
-// with ZERO profile pic, ZERO title overlay, ZERO settings gear icon inside the screen!
-const SpotlessYouTubeCinemaPlayer: React.FC<{
-  youtubeId: string;
-  thumbnailUrl?: string;
-}> = ({ youtubeId, thumbnailUrl }) => {
-  const stageRef = useRef<HTMLDivElement | null>(null);
-  const iframeRef = useRef<HTMLIFrameElement | null>(null);
+const COUNTRY_OPTIONS: Array<{ key: MovieRegion; label: string }> = [
+  { key: 'all', label: 'All Countries' },
+  { key: 'bangla_bd', label: 'Bangladesh' },
+  { key: 'india', label: 'India' },
+  { key: 'hollywood', label: 'Hollywood' },
+  { key: 'korea', label: 'Korea' },
+  { key: 'china', label: 'China' },
+  { key: 'japan', label: 'Japan' },
+  { key: 'pakistan', label: 'Pakistan' },
+  { key: 'nepal', label: 'Nepal' },
+  { key: 'turkey', label: 'Turkey' },
+  { key: 'uk', label: 'United Kingdom' },
+];
 
-  const [playerState, setPlayerState] = useState<number>(-1);
-  const [hasSettledPlaying, setHasSettledPlaying] = useState<boolean>(false);
-  const [currentTime, setCurrentTime] = useState<number>(0);
-  const [duration, setDuration] = useState<number>(0);
-  const [isMuted, setIsMuted] = useState<boolean>(false);
-  const [showHud, setShowHud] = useState<boolean>(false);
-  const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
+const FORMAT_LIST: Array<{ key: MovieFormatType; label: string }> = [
+  { key: 'all', label: 'All' },
+  { key: 'movie', label: 'Movie' },
+  { key: 'drama_series', label: 'Drama' },
+  { key: 'natok', label: 'Natok' },
+  { key: 'web_series', label: 'Web Series' },
+  { key: 'cartoon_anime', label: 'Anime & Cartoon' },
+  { key: 'documentary', label: 'Documentary' },
+  { key: 'short_film', label: 'Short Film' },
+];
 
-  const settleTimerRef = useRef<number | null>(null);
-  const hudTimerRef = useRef<number | null>(null);
+const GENRE_LIST: Array<{ key: MovieGenre; label: string }> = [
+  { key: 'all', label: 'All Genres' },
+  { key: 'adventure', label: 'Adventure' },
+  { key: 'comedy', label: 'Comedy' },
+  { key: 'action', label: 'Action' },
+  { key: 'drama', label: 'Drama' },
+  { key: 'thriller', label: 'Thriller' },
+  { key: 'romance', label: 'Romance' },
+  { key: 'scifi', label: 'Sci-Fi' },
+  { key: 'horror', label: 'Horror' },
+  { key: 'mystery', label: 'Mystery' },
+  { key: 'fantasy', label: 'Fantasy' },
+  { key: 'cartoon', label: 'Animation' },
+  { key: 'family', label: 'Family' },
+  { key: 'crime', label: 'Crime' },
+  { key: 'history', label: 'History' },
+];
 
-  const embedSrc = useMemo(
-    () =>
-      buildYouTubeEmbedUrl(youtubeId, {
-        autoplay: true,
-        controls: false,
-        mute: false,
-        nocookie: true,
-      }),
-    [youtubeId]
-  );
+const DEFAULT_UI_STRINGS = [
+  'Movie House',
+  'Search movies, dramas, natoks, web series, anime...',
+  'Saved',
+  'Save',
+  'Like',
+  'Comment',
+  'Share',
+  'Copied',
+  'Audio Language',
+  'Original',
+  'Servers',
+  'Browse More Movies & Series',
+  'No movies found matching your filters',
+  'Try another search or switch country/genre',
+  'Write a comment on this movie...',
+  'Post',
+  'No comments yet. Be the first to share your thoughts.',
+  'Reply',
+  'Cancel',
+  'Replying to',
+  'Sign in to like & comment',
+  'Episodes',
+  'Season',
+  'Cast',
+  'Director',
+  'Trending Top 10',
+  'Popular Series & Dramas',
+  'Hollywood & Global',
+  'Bangladesh & India',
+  'Korean & Chinese',
+  'Anime & Animation',
+  'Loading...',
+  'Loading direct cinema stream...',
+  'Stream unavailable. Switch server or select another movie below.',
+  'Close Player',
+  'Play Now',
+  'Continue Watching',
+  'Top 10 Today',
+  'Featured Cinema',
+  'Resume',
+  'Previous',
+  'Next',
+] as const;
 
-  useEffect(() => {
-    setPlayerState(-1);
-    setHasSettledPlaying(false);
-    setCurrentTime(0);
-    setDuration(0);
-    setShowHud(false);
-    if (settleTimerRef.current) window.clearTimeout(settleTimerRef.current);
-  }, [youtubeId]);
+type UiKey = (typeof DEFAULT_UI_STRINGS)[number];
 
-  useEffect(() => {
-    const onMessage = (event: MessageEvent) => {
-      const info = parseYTInfoMessage(event, iframeRef.current);
-      if (!info) return;
-      if (typeof info.currentTime === 'number') setCurrentTime(info.currentTime);
-      if (typeof info.duration === 'number' && info.duration > 0) setDuration(info.duration);
-      if (typeof info.muted === 'boolean') setIsMuted(info.muted);
-      if (typeof info.playerState === 'number') {
-        setPlayerState(info.playerState);
-        if (info.playerState === 1) {
-          if (settleTimerRef.current) window.clearTimeout(settleTimerRef.current);
-          settleTimerRef.current = window.setTimeout(() => {
-            setHasSettledPlaying(true);
-          }, 950);
-        } else {
-          if (settleTimerRef.current) window.clearTimeout(settleTimerRef.current);
-          setHasSettledPlaying(false);
-        }
-      }
-    };
-    window.addEventListener('message', onMessage);
-    return () => {
-      window.removeEventListener('message', onMessage);
-      if (settleTimerRef.current) window.clearTimeout(settleTimerRef.current);
-      if (hudTimerRef.current) window.clearTimeout(hudTimerRef.current);
-    };
-  }, []);
+function isNonYouTubeMovie(m: MovieCatalogItem | null | undefined): m is MovieCatalogItem {
+  if (!m) return false;
+  if (m.source === 'youtube' || Boolean(m.youtubeId)) return false;
+  const urlCheck = `${m.embedUrl || ''} ${m.videoUrl || ''} ${m.externalUrl || ''}`.toLowerCase();
+  if (
+    urlCheck.includes('youtube.com') ||
+    urlCheck.includes('youtu.be') ||
+    urlCheck.includes('youtube-nocookie.com')
+  ) {
+    return false;
+  }
+  return true;
+}
 
-  useEffect(() => {
-    const onFsChange = () => {
-      setIsFullscreen(Boolean(document.fullscreenElement));
-    };
-    document.addEventListener('fullscreenchange', onFsChange);
-    return () => document.removeEventListener('fullscreenchange', onFsChange);
-  }, []);
-
-  const bumpHud = useCallback(() => {
-    setShowHud(true);
-    if (hudTimerRef.current) window.clearTimeout(hudTimerRef.current);
-    hudTimerRef.current = window.setTimeout(() => {
-      setShowHud(false);
-    }, 3400);
-  }, []);
-
-  const togglePlayPause = (e?: React.MouseEvent) => {
-    e?.stopPropagation();
-    if (playerState === 1) {
-      sendYTCommand(iframeRef.current, 'pauseVideo');
-    } else {
-      sendYTCommand(iframeRef.current, 'playVideo');
-    }
-    bumpHud();
-  };
-
-  const seekRelative = (deltaSec: number, e: React.MouseEvent) => {
-    e.stopPropagation();
-    const target = Math.max(0, currentTime + deltaSec);
-    setCurrentTime(target);
-    sendYTCommand(iframeRef.current, 'seekTo', [target, true]);
-    bumpHud();
-  };
-
-  const handleSliderSeek = (val: number) => {
-    setCurrentTime(val);
-    sendYTCommand(iframeRef.current, 'seekTo', [val, true]);
-    bumpHud();
-  };
-
-  const toggleMute = (e: React.MouseEvent) => {
-    e.stopPropagation();
-    const nextMuted = !isMuted;
-    setIsMuted(nextMuted);
-    sendYTCommand(iframeRef.current, nextMuted ? 'mute' : 'unMute');
-    bumpHud();
-  };
-
-  const toggleFullscreen = (e: React.MouseEvent) => {
-    e.stopPropagation();
-    try {
-      if (document.fullscreenElement) {
-        void document.exitFullscreen();
-      } else {
-        void stageRef.current?.requestFullscreen?.();
-      }
-    } catch {
-      // Ignore fullscreen error in embedded environments
-    }
-    bumpHud();
-  };
-
-  const isPlaying = playerState === 1;
-  const showShieldCover = !hasSettledPlaying;
-
+function isDirectMediaPlayableUrl(url?: string | null): boolean {
+  if (!url) return false;
+  const lower = url.toLowerCase();
   return (
-    <div
-      ref={stageRef}
-      onClick={() => {
-        if (!isPlaying) {
-          sendYTCommand(iframeRef.current, 'playVideo');
-        }
-        bumpHud();
-      }}
-      className="relative w-full h-full bg-black overflow-hidden select-none cursor-pointer group"
-    >
-      {/* Frameless pointer-events-none YouTube embed without controls or bottom gear icon */}
-      <iframe
-        ref={iframeRef}
-        key={youtubeId}
-        src={embedSrc}
-        title="Cinema Video"
-        onLoad={() => registerYTListeningHandshake(iframeRef.current, 1)}
-        className="w-full h-full border-0 pointer-events-none"
-        allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; fullscreen"
-        allowFullScreen
-      />
-
-      {/* Clean Cover Shield while loading or paused — ZERO profile pic, ZERO video title, ZERO YouTube logo */}
-      {showShieldCover && (
-        <div className="absolute inset-0 bg-black flex items-center justify-center transition-opacity duration-300">
-          {thumbnailUrl && (
-            <img
-              src={thumbnailUrl}
-              alt=""
-              referrerPolicy="no-referrer"
-              className="w-full h-full object-cover opacity-55"
-            />
-          )}
-          <div className="absolute inset-0 bg-black/35 flex items-center justify-center">
-            {isPlaying || playerState === 3 ? (
-              <div className="w-12 h-12 rounded-full bg-black/60 border border-white/15 flex items-center justify-center">
-                <Loader2 className="w-6 h-6 animate-spin text-[#00D676]" />
-              </div>
-            ) : (
-              <button
-                type="button"
-                onClick={togglePlayPause}
-                aria-label="Play video"
-                className="w-14 h-14 rounded-full bg-[#00D676] hover:bg-[#00C069] text-[#051B11] shadow-2xl flex items-center justify-center transition-transform hover:scale-105"
-              >
-                <Play className="w-6 h-6 fill-current ml-0.5" />
-              </button>
-            )}
-          </div>
-        </div>
-      )}
-
-      {/* Clean Spotless Custom Control Bar (ONLY Play/Pause, Seek, Mute, Fullscreen — NO settings icon!) */}
-      <div
-        onClick={(e) => e.stopPropagation()}
-        className={`absolute inset-x-0 bottom-0 px-3 sm:px-4 pt-8 pb-2.5 bg-gradient-to-t from-black/85 via-black/45 to-transparent transition-opacity duration-200 ${
-          showHud || !isPlaying ? 'opacity-100' : 'opacity-0 group-hover:opacity-100 pointer-events-none group-hover:pointer-events-auto'
-        }`}
-      >
-        {/* Seek Progress Bar */}
-        <div className="flex items-center gap-2 mb-1.5">
-          <span className="text-[10px] font-semibold text-zinc-200 tabular-nums w-11">
-            {formatPlaybackSec(currentTime)}
-          </span>
-          <input
-            type="range"
-            min={0}
-            max={duration > 0 ? Math.floor(duration) : 100}
-            value={Math.min(Math.floor(currentTime), duration > 0 ? Math.floor(duration) : 100)}
-            onChange={(e) => handleSliderSeek(Number(e.target.value))}
-            aria-label="Seek timeline"
-            className="flex-1 h-1 accent-[#00D676] cursor-pointer"
-          />
-          <span className="text-[10px] font-semibold text-zinc-400 tabular-nums w-11 text-right">
-            {duration > 0 ? formatPlaybackSec(duration) : '--:--'}
-          </span>
-        </div>
-
-        {/* Clean Icon Buttons */}
-        <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-1.5">
-            <button
-              type="button"
-              onClick={togglePlayPause}
-              aria-label={isPlaying ? 'Pause' : 'Play'}
-              className="w-9 h-8 rounded-lg hover:bg-white/15 flex items-center justify-center text-white"
-            >
-              {isPlaying ? <Pause className="w-4 h-4 fill-current" /> : <Play className="w-4 h-4 fill-current" />}
-            </button>
-            <button
-              type="button"
-              onClick={(e) => seekRelative(-10, e)}
-              aria-label="Rewind 10 seconds"
-              className="w-8 h-8 rounded-lg hover:bg-white/15 flex items-center justify-center text-zinc-200"
-            >
-              <RotateCcw className="w-4 h-4" />
-            </button>
-            <button
-              type="button"
-              onClick={(e) => seekRelative(10, e)}
-              aria-label="Forward 10 seconds"
-              className="w-8 h-8 rounded-lg hover:bg-white/15 flex items-center justify-center text-zinc-200"
-            >
-              <RotateCw className="w-4 h-4" />
-            </button>
-          </div>
-
-          <div className="flex items-center gap-1.5">
-            <button
-              type="button"
-              onClick={toggleMute}
-              aria-label={isMuted ? 'Unmute' : 'Mute'}
-              className="w-8 h-8 rounded-lg hover:bg-white/15 flex items-center justify-center text-zinc-200"
-            >
-              {isMuted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
-            </button>
-            <button
-              type="button"
-              onClick={toggleFullscreen}
-              aria-label="Toggle fullscreen"
-              className="w-8 h-8 rounded-lg hover:bg-white/15 flex items-center justify-center text-zinc-200"
-            >
-              {isFullscreen ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
-            </button>
-          </div>
-        </div>
-      </div>
-    </div>
+    lower.includes('.mp4') ||
+    lower.includes('.m3u8') ||
+    lower.includes('.webm') ||
+    lower.includes('/api/movies/hls-proxy') ||
+    lower.includes('archive.org/download/')
   );
-};
+}
 
 function loadWatchlist(): MovieCatalogItem[] {
   try {
@@ -355,13 +195,132 @@ function loadWatchlist(): MovieCatalogItem[] {
       localStorage.getItem('motherland_movie_watchlist_v1');
     if (!raw) return [];
     const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed : [];
+    return Array.isArray(parsed) ? parsed.filter(isNonYouTubeMovie) : [];
   } catch {
     return [];
   }
 }
 
-export const MoviesAppView: React.FC<MoviesAppViewProps> = ({ onBack }) => {
+function loadWatchProgressMap(): Record<string, SavedMovieProgress> {
+  try {
+    const raw = localStorage.getItem(PROGRESS_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return {};
+    const out: Record<string, SavedMovieProgress> = {};
+    for (const [id, entry] of Object.entries(parsed as Record<string, SavedMovieProgress>)) {
+      if (entry && entry.movie && isNonYouTubeMovie(entry.movie) && Number(entry.seconds) > 5) {
+        out[id] = entry;
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function saveWatchProgressMap(map: Record<string, SavedMovieProgress>): void {
+  try {
+    // Keep most recent 24 entries to stay well within localStorage quota
+    const entries = Object.entries(map)
+      .sort((a, b) => (b[1]?.updatedAt || 0) - (a[1]?.updatedAt || 0))
+      .slice(0, 24);
+    localStorage.setItem(PROGRESS_STORAGE_KEY, JSON.stringify(Object.fromEntries(entries)));
+  } catch {
+    // Ignore quota errors
+  }
+}
+
+function pickPreferredStreamIdx(
+  streams: MovieServerStream[],
+  langLabel?: string,
+  preferredQuality?: string
+): number {
+  if (!Array.isArray(streams) || streams.length === 0) return 0;
+  const targetLang = (langLabel || '').trim().toLowerCase();
+  const targetQual = (preferredQuality || '720p').trim().toLowerCase();
+
+  let candidates = streams.map((s, idx) => ({ s, idx }));
+  if (targetLang) {
+    const exact = candidates.filter(({ s }) => (s.label || '').trim().toLowerCase() === targetLang);
+    if (exact.length > 0) {
+      candidates = exact;
+    } else {
+      const partial = candidates.filter(({ s }) =>
+        (s.label || '').trim().toLowerCase().includes(targetLang)
+      );
+      if (partial.length > 0) candidates = partial;
+    }
+  }
+
+  const qualHit = candidates.find(
+    ({ s }) => (s.quality || '').trim().toLowerCase() === targetQual
+  );
+  if (qualHit) return qualHit.idx;
+
+  const hdHit = candidates.find(({ s }) => (s.quality || '').trim().toLowerCase() === '720p');
+  if (hdHit) return hdHit.idx;
+
+  const fullHdHit = candidates.find(({ s }) => (s.quality || '').trim().toLowerCase() === '1080p');
+  if (fullHdHit) return fullHdHit.idx;
+
+  return candidates[0]?.idx ?? 0;
+}
+
+export const MoviesAppView: React.FC<MoviesAppViewProps> = ({
+  onBack,
+  currentUser,
+  onOpenAuth,
+}) => {
+  const { firebaseUser } = useFirebase();
+  const translationPrefs = useTranslationPrefs();
+
+  const shouldTranslateUi =
+    hasExplicitMenuLanguagePreference() &&
+    translationPrefs.enabled &&
+    translationPrefs.targetLang !== 'en';
+
+  const [translatedDict, setTranslatedDict] = useState<Record<string, string>>({});
+
+  useEffect(() => {
+    if (!shouldTranslateUi) {
+      setTranslatedDict({});
+      return;
+    }
+    let cancelled = false;
+    const allStrings: string[] = [
+      ...DEFAULT_UI_STRINGS,
+      ...COUNTRY_OPTIONS.map((c) => c.label),
+      ...FORMAT_LIST.map((f) => f.label),
+      ...GENRE_LIST.map((g) => g.label),
+    ];
+    Promise.all(
+      allStrings.map(async (src) => {
+        const res = await queueTranslation(src, translationPrefs.targetLang);
+        return [src, res.translatedText || src] as const;
+      })
+    )
+      .then((pairs) => {
+        if (cancelled) return;
+        const map: Record<string, string> = {};
+        for (const [k, v] of pairs) map[k] = v;
+        setTranslatedDict(map);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [shouldTranslateUi, translationPrefs.targetLang]);
+
+  const t = useCallback(
+    (en: UiKey | string): string => {
+      if (!shouldTranslateUi) return en;
+      return translatedDict[en] || en;
+    },
+    [shouldTranslateUi, translatedDict]
+  );
+
+  // Catalog & Filters
   const [region, setRegion] = useState<MovieRegion>('all');
   const [genre, setGenre] = useState<MovieGenre>('all');
   const [formatType, setFormatType] = useState<MovieFormatType>('all');
@@ -370,35 +329,104 @@ export const MoviesAppView: React.FC<MoviesAppViewProps> = ({ onBack }) => {
   const [showWatchlistOnly, setShowWatchlistOnly] = useState(false);
 
   const [movies, setMovies] = useState<MovieCatalogItem[]>([]);
-  const [suggestions, setSuggestions] = useState<MovieCatalogItem[]>([]);
-  const [heroIndex, setHeroIndex] = useState(0);
   const [page, setPage] = useState(1);
   const [isLoading, setIsLoading] = useState(true);
   const [isLoadingMore, setIsLoadingMore] = useState(false);
   const [failedThumbs, setFailedThumbs] = useState<Record<string, boolean>>({});
   const [watchlist, setWatchlist] = useState<MovieCatalogItem[]>(loadWatchlist);
+  const [watchProgressMap, setWatchProgressMap] = useState<Record<string, SavedMovieProgress>>(
+    loadWatchProgressMap
+  );
+  const [heroIndex, setHeroIndex] = useState<number>(0);
 
-  // মুভি হাউস Theater Modal State
+  // Inline Top Player & Stream State
   const [playingMovie, setPlayingMovie] = useState<MovieCatalogItem | null>(null);
   const [detailData, setDetailData] = useState<MovieDetailResult>({ episodes: [], related: [] });
   const [isLoadingDetail, setIsLoadingDetail] = useState(false);
-  const [activeEpIndex, setActiveEpIndex] = useState<number>(0);
+  const [selectedSeason, setSelectedSeason] = useState<number>(1);
+  const [selectedServerIdx, setSelectedServerIdx] = useState<number>(0);
+  const [isTheaterWide, setIsTheaterWide] = useState<boolean>(false);
+  const [isPlayerFullscreen, setIsPlayerFullscreen] = useState<boolean>(false);
+  const [isEmbedRotatedFs, setIsEmbedRotatedFs] = useState<boolean>(false);
+  const [resolvedHlsUrl, setResolvedHlsUrl] = useState<string | null>(null);
+  const [resolvedVideoUrl, setResolvedVideoUrl] = useState<string | null>(null);
+  const [resolvedStreams, setResolvedStreams] = useState<MovieServerStream[]>([]);
+  const [resolvedSubtitles, setResolvedSubtitles] = useState<MovieSubtitleTrack[]>([]);
+  const [resolvedLanguages, setResolvedLanguages] = useState<MovieLanguageOption[]>([]);
+  const [resolvedStoryboard, setResolvedStoryboard] = useState<MovieStoryboardData | undefined>(
+    undefined
+  );
+  const [resumeAtSeconds, setResumeAtSeconds] = useState<number>(0);
+  const [activeLanguageLabel, setActiveLanguageLabel] = useState<string>('');
+  const [isLanguageMenuOpen, setIsLanguageMenuOpen] = useState<boolean>(false);
+  const [isResolvingStream, setIsResolvingStream] = useState<boolean>(false);
 
+  // Persistent Movie Social State (Likes, Reactions, Comments, Share, Save)
+  const [movieLikes, setMovieLikes] = useState<number>(0);
+  const [movieIsLiked, setMovieIsLiked] = useState<boolean>(false);
+  const [movieReaction, setMovieReaction] = useState<ReactionType | null>(null);
+  const [showReactionsPicker, setShowReactionsPicker] = useState<boolean>(false);
+  const [isSavedRemote, setIsSavedRemote] = useState<boolean>(false);
+  const [movieComments, setMovieComments] = useState<PostComment[]>([]);
+  const [movieCommentsCount, setMovieCommentsCount] = useState<number>(0);
+  const [showCommentsPanel, setShowCommentsPanel] = useState<boolean>(false);
+  const [commentDraft, setCommentDraft] = useState<string>('');
+  const [replyingTo, setReplyingTo] = useState<{ id: string; name: string } | null>(null);
+  const [isSubmittingComment, setIsSubmittingComment] = useState<boolean>(false);
+  const [shareToast, setShareToast] = useState<string>('');
+
+  const theaterSessionRef = useRef<number>(0);
+  const playbackPosRef = useRef<number>(0);
+  const lastProgressSavedAtRef = useRef<number>(0);
   const sentinelRef = useRef<HTMLDivElement | null>(null);
+  const playerTopRef = useRef<HTMLDivElement | null>(null);
+  const commentInputRef = useRef<HTMLInputElement | null>(null);
+  const shareToastTimerRef = useRef<number | null>(null);
+
+  const movieCommentsSwipe = useHorizontalSwipeDismiss(
+    () => setShowCommentsPanel(false),
+    showCommentsPanel
+  );
 
   useBackHandler(
-    'movies-theater-modal',
+    'movies-comments-panel',
+    showCommentsPanel,
+    () => setShowCommentsPanel(false),
+    60
+  );
+  useBackHandler(
+    'movies-inline-player',
     Boolean(playingMovie),
-    () => setPlayingMovie(null),
+    () => {
+      setIsPlayerFullscreen(false);
+      setPlayingMovie(null);
+    },
     35
   );
   useBackHandler('movies-hub-view', !playingMovie, onBack, 12);
 
   useEffect(() => {
-    const t = window.setTimeout(() => {
+    const origins = ['https://images.metahub.space'];
+    const links: HTMLLinkElement[] = [];
+    for (const href of origins) {
+      const link = document.createElement('link');
+      link.rel = 'preconnect';
+      link.href = href;
+      link.crossOrigin = 'anonymous';
+      document.head.appendChild(link);
+      links.push(link);
+    }
+    return () => {
+      for (const link of links) link.remove();
+      if (shareToastTimerRef.current) window.clearTimeout(shareToastTimerRef.current);
+    };
+  }, []);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
       setActiveQuery(searchInput.trim());
-    }, 360);
-    return () => window.clearTimeout(t);
+    }, 340);
+    return () => window.clearTimeout(timer);
   }, [searchInput]);
 
   useEffect(() => {
@@ -409,7 +437,7 @@ export const MoviesAppView: React.FC<MoviesAppViewProps> = ({ onBack }) => {
     let cancelled = false;
     setIsLoading(true);
     setPage(1);
-    setHeroIndex(0);
+
     api
       .getMoviesCatalog({
         region,
@@ -417,22 +445,20 @@ export const MoviesAppView: React.FC<MoviesAppViewProps> = ({ onBack }) => {
         genre,
         q: activeQuery,
         page: 1,
+        mode: 'cinema',
       })
       .then((res) => {
-        if (!cancelled) {
-          setMovies(Array.isArray(res?.items) ? res.items : []);
-          setSuggestions(Array.isArray(res?.suggestions) ? res.suggestions : []);
-        }
+        if (cancelled) return;
+        const items = (Array.isArray(res?.items) ? res.items : []).filter(isNonYouTubeMovie);
+        setMovies(items);
       })
       .catch(() => {
-        if (!cancelled) {
-          setMovies([]);
-          setSuggestions([]);
-        }
+        if (!cancelled) setMovies([]);
       })
       .finally(() => {
         if (!cancelled) setIsLoading(false);
       });
+
     return () => {
       cancelled = true;
     };
@@ -449,8 +475,9 @@ export const MoviesAppView: React.FC<MoviesAppViewProps> = ({ onBack }) => {
         genre,
         q: activeQuery,
         page: nextPage,
+        mode: 'cinema',
       });
-      const incoming = Array.isArray(res?.items) ? res.items : [];
+      const incoming = (Array.isArray(res?.items) ? res.items : []).filter(isNonYouTubeMovie);
       if (incoming.length > 0) {
         setMovies((prev) => {
           const seen = new Set(prev.map((m) => m.id));
@@ -463,7 +490,6 @@ export const MoviesAppView: React.FC<MoviesAppViewProps> = ({ onBack }) => {
     }
   }, [isLoadingMore, showWatchlistOnly, isLoading, page, region, genre, formatType, activeQuery]);
 
-  // Continuous bottom auto-load
   useEffect(() => {
     if (showWatchlistOnly || isLoading || movies.length === 0) return;
     const sentinel = sentinelRef.current;
@@ -474,25 +500,11 @@ export const MoviesAppView: React.FC<MoviesAppViewProps> = ({ onBack }) => {
           void handleLoadMore();
         }
       },
-      { threshold: 0.05, rootMargin: '650px' }
+      { threshold: 0.05, rootMargin: '1600px' }
     );
     obs.observe(sentinel);
     return () => obs.disconnect();
   }, [showWatchlistOnly, isLoading, movies.length, isLoadingMore, handleLoadMore]);
-
-  const heroPool = useMemo(() => {
-    const base = suggestions.length > 0 ? suggestions : movies.slice(0, 6);
-    return base.slice(0, 6);
-  }, [suggestions, movies]);
-
-  // Subtle auto-rotate featured hero showcase every 6.5s when browsing
-  useEffect(() => {
-    if (heroPool.length <= 1 || playingMovie || showWatchlistOnly || activeQuery) return;
-    const timer = window.setInterval(() => {
-      setHeroIndex((idx) => (idx + 1) % heroPool.length);
-    }, 6500);
-    return () => window.clearInterval(timer);
-  }, [heroPool.length, playingMovie, showWatchlistOnly, activeQuery]);
 
   const watchlistIds = useMemo(() => new Set(watchlist.map((m) => m.id)), [watchlist]);
 
@@ -509,12 +521,179 @@ export const MoviesAppView: React.FC<MoviesAppViewProps> = ({ onBack }) => {
     });
   }, []);
 
-  const openMovieTheater = useCallback(
-    async (movie: MovieCatalogItem, preserveEpisodes = false, epIdx = 0) => {
+  // Load persistent Likes + Comments from Backend DB & Firestore for active movie
+  const loadMovieSocialState = useCallback(
+    async (movie: MovieCatalogItem, sessionId: number) => {
+      const [backendRes, fsState, fsComments] = await Promise.all([
+        api.getMovieInteractions(movie.id),
+        fetchFirestoreMovieState(movie.id, firebaseUser),
+        fetchFirestoreMovieCommentsOnce(movie.id),
+      ]);
+
+      if (theaterSessionRef.current !== sessionId) return;
+
+      const mergedLikes = Math.max(Number(backendRes.likes || 0), Number(fsState.likesCount || 0));
+      setMovieLikes(mergedLikes);
+      setMovieIsLiked(Boolean(backendRes.isLiked || fsState.isLiked));
+      setMovieReaction(backendRes.reaction || (fsState.isLiked ? 'like' : null));
+      setIsSavedRemote(Boolean(backendRes.isSaved));
+
+      const baseComments: PostComment[] = Array.isArray(backendRes.comments)
+        ? [...backendRes.comments]
+        : [];
+      const seenKeys = new Set(
+        baseComments.map((c) => `${c.userDisplayName}:${c.text}`.toLowerCase())
+      );
+      for (const fc of fsComments) {
+        const key = `${fc.authorName}:${fc.text}`.toLowerCase();
+        if (!seenKeys.has(key) && !baseComments.some((c) => c.id === fc.id)) {
+          seenKeys.add(key);
+          baseComments.push({
+            id: fc.id,
+            postId: `movie_social_${movie.id}`,
+            userId: fc.authorUid,
+            userDisplayName: fc.authorName,
+            userUsername: fc.authorName.toLowerCase().replace(/[^a-z0-9]+/g, ''),
+            userAvatar: fc.authorAvatar || '',
+            text: fc.text,
+            createdAt: fc.createdAtMs ? new Date(fc.createdAtMs).toISOString() : new Date().toISOString(),
+            likesCount: 0,
+            isLiked: false,
+            replies: [],
+          });
+        }
+      }
+      setMovieComments(baseComments);
+      setMovieCommentsCount(
+        Math.max(
+          Number(backendRes.commentsCount || 0),
+          Number(fsState.commentsCount || 0),
+          baseComments.length
+        )
+      );
+    },
+    [firebaseUser]
+  );
+
+  const openTheater = useCallback(
+    async (
+      movie: MovieCatalogItem,
+      options?: { keepEpisodes?: boolean; seriesTitle?: string; lang?: string; freshStart?: boolean }
+    ) => {
+      if (!isNonYouTubeMovie(movie)) return;
+      const sessionId = ++theaterSessionRef.current;
+
+      const savedEntry = !options?.freshStart ? watchProgressMap[movie.id] : undefined;
+      const savedSec =
+        savedEntry &&
+        savedEntry.seconds > 10 &&
+        (!savedEntry.duration || savedEntry.seconds < savedEntry.duration * 0.96)
+          ? savedEntry.seconds
+          : 0;
+      playbackPosRef.current = savedSec;
+
       setPlayingMovie(movie);
-      setActiveEpIndex(epIdx);
-      if (!preserveEpisodes) {
-        setDetailData({ episodes: [], related: [] });
+      setSelectedServerIdx(0);
+      setIsPlayerFullscreen(false);
+      setIsEmbedRotatedFs(false);
+      setResumeAtSeconds(savedSec);
+      setResolvedHlsUrl(null);
+      setResolvedVideoUrl(null);
+      setResolvedStreams([]);
+      setResolvedSubtitles([]);
+      setResolvedLanguages([]);
+      setResolvedStoryboard(undefined);
+      setActiveLanguageLabel(options?.lang || '');
+      setIsLanguageMenuOpen(false);
+      setShowReactionsPicker(false);
+      setShowCommentsPanel(false);
+      setReplyingTo(null);
+      setCommentDraft('');
+      setMovieLikes(0);
+      setMovieIsLiked(false);
+      setMovieReaction(null);
+      setIsSavedRemote(false);
+      setMovieComments([]);
+      setMovieCommentsCount(0);
+
+      // Scroll straight to the top so the pinned YouTube-watch player is immediately at y=0
+      window.setTimeout(() => {
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+      }, 30);
+
+      if (!options?.keepEpisodes) {
+        setDetailData({ movie, episodes: [], related: [] });
+        setSelectedSeason(movie.seasonNumber || 1);
+      }
+
+      // Load persistent likes & comments in parallel
+      void loadMovieSocialState(movie, sessionId);
+
+      const preDirect = Array.isArray(movie.streams)
+        ? movie.streams.filter((s) => s.type === 'hls' || s.type === 'direct')
+        : [];
+      const needsResolve =
+        preDirect.length === 0 &&
+        !movie.videoUrl &&
+        (movie.source === 'cinema' ||
+          movie.source === 'archive' ||
+          movie.source === 'dailymotion' ||
+          movie.source === 'rutube' ||
+          movie.source === 'peertube' ||
+          movie.source === 'odysee' ||
+          movie.source === 'bilibili');
+
+      if (needsResolve) {
+        setIsResolvingStream(true);
+        const lookupTitle = options?.seriesTitle || movie.title;
+        void api
+          .resolveMovieStream(movie.source, movie.id, movie.embedUrl, {
+            title: lookupTitle,
+            year: movie.year,
+            region: movie.region,
+            contentType: movie.contentType,
+            season: movie.seasonNumber,
+            episode: movie.episodeNumber,
+            lang: options?.lang,
+          })
+          .then((stream) => {
+            if (theaterSessionRef.current !== sessionId || !stream) return;
+            if (stream.storyboard && Array.isArray(stream.storyboard.urls)) {
+              setResolvedStoryboard(stream.storyboard);
+            }
+            if (Array.isArray(stream.streams) && stream.streams.length > 0) {
+              setResolvedStreams(stream.streams);
+              const preferredLang =
+                options?.lang || stream.availableLanguages?.[0]?.label || stream.streams[0]?.label;
+              const bestIdx = pickPreferredStreamIdx(stream.streams, preferredLang, '720p');
+              setSelectedServerIdx(bestIdx);
+              if (stream.streams[bestIdx]?.label) {
+                setActiveLanguageLabel(stream.streams[bestIdx].label);
+              }
+            }
+            if (Array.isArray(stream.subtitles) && stream.subtitles.length > 0) {
+              setResolvedSubtitles(stream.subtitles);
+            }
+            if (Array.isArray(stream.availableLanguages) && stream.availableLanguages.length > 0) {
+              setResolvedLanguages(stream.availableLanguages);
+              if (!options?.lang && !stream.streams?.length) {
+                setActiveLanguageLabel(stream.availableLanguages[0]?.label || '');
+              }
+            }
+            if (stream.hlsUrl) {
+              setResolvedHlsUrl(stream.hlsUrl);
+            } else if (stream.videoUrl) {
+              setResolvedVideoUrl(stream.videoUrl);
+            }
+          })
+          .finally(() => {
+            if (theaterSessionRef.current === sessionId) setIsResolvingStream(false);
+          });
+      } else {
+        setIsResolvingStream(false);
+      }
+
+      if (!options?.keepEpisodes) {
         setIsLoadingDetail(true);
         try {
           const detail = await api.getMovieDetail({
@@ -526,612 +705,1764 @@ export const MoviesAppView: React.FC<MoviesAppViewProps> = ({ onBack }) => {
             contentType: movie.contentType,
             channelTitle: movie.channelTitle,
             thumbnailUrl: movie.thumbnailUrl,
-            youtubeId: movie.youtubeId,
             embedUrl: movie.embedUrl,
             videoUrl: movie.videoUrl,
+            imdbId: movie.imdbId,
+            tmdbId: movie.tmdbId,
+            mode: 'cinema',
           });
-          setDetailData(detail);
-          // Sync active episode index to exact playing item (defaults cleanly to Episode 1 at index 0)
-          const matchedIdx = (detail.episodes || []).findIndex((e) => e.id === movie.id);
-          setActiveEpIndex(matchedIdx >= 0 ? matchedIdx : 0);
+          if (theaterSessionRef.current !== sessionId) return;
+
+          const cleanEpisodes = (detail.episodes || []).filter(isNonYouTubeMovie);
+          const cleanRelated = (detail.related || []).filter(isNonYouTubeMovie);
+          const cleanDetailMovie =
+            detail.movie && isNonYouTubeMovie(detail.movie) ? detail.movie : movie;
+
+          setDetailData({
+            movie: cleanDetailMovie,
+            episodes: cleanEpisodes,
+            related: cleanRelated,
+          });
+
+          if (cleanDetailMovie) {
+            if (Array.isArray(cleanDetailMovie.subtitles) && cleanDetailMovie.subtitles.length > 0) {
+              setResolvedSubtitles((prev) => (prev.length > 0 ? prev : cleanDetailMovie.subtitles!));
+            }
+            setPlayingMovie((prev) =>
+              prev && prev.id === movie.id ? { ...cleanDetailMovie, ...prev, ...cleanDetailMovie } : prev
+            );
+          }
+
+          if (cleanEpisodes.length > 0) {
+            const firstSeason = cleanEpisodes[0].seasonNumber || 1;
+            setSelectedSeason(movie.seasonNumber || firstSeason);
+          }
         } finally {
-          setIsLoadingDetail(false);
+          if (theaterSessionRef.current === sessionId) setIsLoadingDetail(false);
         }
       }
     },
-    []
+    [loadMovieSocialState, watchProgressMap]
   );
 
-  const visibleMovies = useMemo(() => {
-    if (!showWatchlistOnly) return movies;
-    return watchlist.filter((m) => {
-      if (region !== 'all' && m.region !== region) return false;
-      if (genre !== 'all' && m.genre !== genre) return false;
-      if (!activeQuery) return true;
-      return `${m.title} ${m.genreLabel || ''} ${m.regionLabel}`
-        .toLowerCase()
-        .includes(activeQuery.toLowerCase());
-    });
-  }, [showWatchlistOnly, watchlist, movies, region, genre, activeQuery]);
+  // Build available playback servers (Strictly zero YouTube / zero sandboxed iframe)
+  const activeMetaMovie = detailData.movie || playingMovie;
+  const availableStreams = useMemo<MovieServerStream[]>(() => {
+    if (!playingMovie) return [];
+    const list: MovieServerStream[] = [];
+    const seenUrls = new Set<string>();
 
-  // Multi-country horizontal shelves when browsing Home ("সব" + no search query)
-  const regionShelves = useMemo(() => {
-    if (showWatchlistOnly || activeQuery || region !== 'all' || visibleMovies.length === 0) {
-      return [];
+    const pushStream = (s: MovieServerStream) => {
+      const url = (s.url || '').trim();
+      if (!url || seenUrls.has(url)) return;
+      const lower = url.toLowerCase();
+      if (
+        lower.includes('youtube.com') ||
+        lower.includes('youtu.be') ||
+        lower.includes('youtube-nocookie.com') ||
+        lower.includes('vidlink.pro') ||
+        lower.includes('vidsrc.') ||
+        lower.includes('autoembed.me') ||
+        lower.includes('cinemaos.tech') ||
+        lower.includes('mapple.uk') ||
+        lower.includes('vidnest.fun') ||
+        lower.includes('vidfast.pro') ||
+        lower.includes('nontongo.win') ||
+        lower.includes('gdriveplayer.')
+      ) {
+        return;
+      }
+      seenUrls.add(url);
+      list.push(s);
+    };
+
+    for (const rs of resolvedStreams) {
+      pushStream(rs);
     }
-    const groups: Array<{
-      key: string;
-      targetRegion?: MovieRegion;
-      title: string;
-      items: MovieCatalogItem[];
-    }> = [
-      {
-        key: 'suggested',
-        title: 'আপনার জন্য সাজেস্ট',
-        items: (suggestions.length > 0 ? suggestions : visibleMovies).slice(0, 12),
-      },
-      {
-        key: 'bangla_bd',
-        targetRegion: 'bangla_bd',
-        title: 'বাংলাদেশ সিনেমা ও নাটক',
-        items: visibleMovies.filter((m) => m.region === 'bangla_bd').slice(0, 14),
-      },
-      {
-        key: 'india',
-        targetRegion: 'india',
-        title: 'ভারত — বাংলা ও হিন্দি-সাউথ ডাবিং',
-        items: visibleMovies.filter((m) => m.region === 'india').slice(0, 14),
-      },
-      {
-        key: 'korea',
-        targetRegion: 'korea',
-        title: 'কোরিয়ান ড্রামা ও মুভি (হিন্দি ডাবিং)',
-        items: visibleMovies.filter((m) => m.region === 'korea').slice(0, 14),
-      },
-      {
-        key: 'china',
-        targetRegion: 'china',
-        title: 'চায়না ও উক্সিয়া (হিন্দি ডাবিং)',
-        items: visibleMovies.filter((m) => m.region === 'china').slice(0, 14),
-      },
-      {
-        key: 'japan',
-        targetRegion: 'japan',
-        title: 'জাপানি মুভি ও অ্যানিমে (হিন্দি ডাবিং)',
-        items: visibleMovies.filter((m) => m.region === 'japan').slice(0, 14),
-      },
-      {
-        key: 'pakistan_nepal',
-        title: 'পাকিস্তান ও নেপাল',
-        items: visibleMovies
-          .filter((m) => m.region === 'pakistan' || m.region === 'nepal')
-          .slice(0, 14),
-      },
-      {
-        key: 'hollywood',
-        targetRegion: 'hollywood',
-        title: 'হলিউড (হিন্দি ডাবিং)',
-        items: visibleMovies.filter((m) => m.region === 'hollywood').slice(0, 14),
-      },
-    ];
-    return groups.filter((g) => g.items.length > 0);
-  }, [showWatchlistOnly, activeQuery, region, visibleMovies, suggestions]);
 
-  // Spotless poster card: ZERO overlaid badges, channel pics, names, or icons inside poster cover.
-  // Title + subtle Genre label rendered neatly beneath the poster artwork.
-  const renderPosterCard = (movie: MovieCatalogItem, compactHorizontal = false) => {
-    const thumbBroken = Boolean(failedThumbs[movie.id]);
-    const genreLabel = movie.genreLabel || 'ড্রামা';
+    const directCandidate = resolvedHlsUrl || resolvedVideoUrl || playingMovie.videoUrl;
+    if (directCandidate && isDirectMediaPlayableUrl(directCandidate)) {
+      const isHls =
+        Boolean(resolvedHlsUrl) ||
+        directCandidate.includes('.m3u8') ||
+        directCandidate.includes('/api/movies/hls-proxy');
+      pushStream({
+        name: 'Direct HD',
+        label: 'Direct Stream',
+        quality: '1080P',
+        type: isHls ? 'hls' : 'direct',
+        url: directCandidate,
+      });
+    }
+
+    const effType = playingMovie.contentType || activeMetaMovie?.contentType;
+    const isEpisodic = effType === 'series' || effType === 'drama' || effType === 'anime';
+
+    for (const s of activeMetaMovie?.streams || []) {
+      if (!isEpisodic || (!playingMovie.seasonNumber && !playingMovie.episodeNumber)) {
+        pushStream(s);
+      }
+    }
+    for (const s of playingMovie.streams || []) {
+      pushStream(s);
+    }
+
+    if (playingMovie.embedUrl && !isDirectMediaPlayableUrl(playingMovie.embedUrl)) {
+      pushStream({
+        name: `Server ${list.length + 1}`,
+        label: 'Cloud Source',
+        quality: 'HD',
+        type: 'embed',
+        url: playingMovie.embedUrl,
+      });
+    }
+
+    for (const backupUrl of playingMovie.backupEmbedUrls || []) {
+      if (backupUrl) {
+        pushStream({
+          name: `Server ${list.length + 1}`,
+          label: 'Backup Source',
+          quality: 'HD',
+          type: 'embed',
+          url: backupUrl,
+        });
+      }
+    }
+
+    return list;
+  }, [playingMovie, activeMetaMovie, resolvedHlsUrl, resolvedVideoUrl, resolvedStreams]);
+
+  const activeServer = availableStreams[selectedServerIdx] || availableStreams[0] || null;
+
+  // Build deduplicated audio language options from resolvedLanguages + stream labels
+  const languageOptions = useMemo<CinemaLanguageOption[]>(() => {
+    const list: CinemaLanguageOption[] = [];
+    const seen = new Set<string>();
+    for (const lang of resolvedLanguages) {
+      const label = (lang.label || '').trim();
+      if (!label) continue;
+      const key = label.toLowerCase();
+      if (!seen.has(key)) {
+        seen.add(key);
+        list.push({ label, code: lang.code });
+      }
+    }
+    for (const s of availableStreams) {
+      const label = (s.label || '').trim();
+      if (!label || /^(direct stream|cloud source|backup source)$/i.test(label)) continue;
+      const key = label.toLowerCase();
+      if (!seen.has(key)) {
+        seen.add(key);
+        list.push({ label });
+      }
+    }
+    if (list.length === 0) {
+      list.push({ label: t('Original') });
+    }
+    return list;
+  }, [resolvedLanguages, availableStreams, t]);
+
+  const effectiveActiveLanguage =
+    activeLanguageLabel ||
+    activeServer?.label ||
+    languageOptions[0]?.label ||
+    t('Original');
+
+  const handleSelectLanguage = useCallback(
+    async (langLabel: string) => {
+      if (!playingMovie) return;
+      const currentPos = playbackPosRef.current;
+      const currentQual = (activeServer?.quality || '720p').toLowerCase();
+
+      setResumeAtSeconds(currentPos);
+      setActiveLanguageLabel(langLabel);
+      setIsLanguageMenuOpen(false);
+
+      // First check if availableStreams already has a stream for this language (instant switch!)
+      const hasMatchInCurrent = availableStreams.some((s) => {
+        const lbl = (s.label || '').trim().toLowerCase();
+        const target = langLabel.trim().toLowerCase();
+        return lbl === target || lbl.includes(target);
+      });
+
+      if (hasMatchInCurrent) {
+        const bestIdx = pickPreferredStreamIdx(availableStreams, langLabel, currentQual);
+        setSelectedServerIdx(bestIdx);
+        return;
+      }
+
+      // Only ask server if the selected language isn't already in availableStreams
+      const matchedOpt = resolvedLanguages.find(
+        (l) => l.label.toLowerCase() === langLabel.toLowerCase()
+      );
+      const langParam = matchedOpt?.code || langLabel;
+      const sessionId = theaterSessionRef.current;
+      setIsResolvingStream(true);
+      try {
+        const res = await api.resolveMovieStream(
+          playingMovie.source,
+          playingMovie.id,
+          playingMovie.embedUrl,
+          {
+            title: playingMovie.title,
+            year: playingMovie.year,
+            region: playingMovie.region,
+            contentType: playingMovie.contentType,
+            season: playingMovie.seasonNumber,
+            episode: playingMovie.episodeNumber,
+            lang: langParam,
+          }
+        );
+        if (theaterSessionRef.current !== sessionId || !res) return;
+        setResumeAtSeconds(playbackPosRef.current || currentPos);
+        if (res.storyboard && Array.isArray(res.storyboard.urls)) {
+          setResolvedStoryboard(res.storyboard);
+        }
+        if (Array.isArray(res.streams) && res.streams.length > 0) {
+          const merged = [...res.streams];
+          const seen = new Set(merged.map((s) => `${s.label}|${s.quality}|${s.url}`));
+          for (const prev of resolvedStreams) {
+            const key = `${prev.label}|${prev.quality}|${prev.url}`;
+            if (!seen.has(key)) {
+              seen.add(key);
+              merged.push(prev);
+            }
+          }
+          setResolvedStreams(merged);
+          const bestIdx = pickPreferredStreamIdx(merged, langLabel, currentQual);
+          setSelectedServerIdx(bestIdx);
+        }
+        if (Array.isArray(res.subtitles) && res.subtitles.length > 0) {
+          setResolvedSubtitles(res.subtitles);
+        }
+        if (Array.isArray(res.availableLanguages) && res.availableLanguages.length > 0) {
+          setResolvedLanguages(res.availableLanguages);
+        }
+        if (res.hlsUrl) setResolvedHlsUrl(res.hlsUrl);
+        else if (res.videoUrl) setResolvedVideoUrl(res.videoUrl);
+      } finally {
+        if (theaterSessionRef.current === sessionId) {
+          setIsResolvingStream(false);
+        }
+      }
+    },
+    [playingMovie, activeServer?.quality, availableStreams, resolvedLanguages, resolvedStreams]
+  );
+
+  const handleSelectServerIdx = useCallback(
+    (idx: number) => {
+      if (idx < 0 || idx >= availableStreams.length) return;
+      const chosen = availableStreams[idx];
+      if (playbackPosRef.current > 1) {
+        setResumeAtSeconds(playbackPosRef.current);
+      }
+      setSelectedServerIdx(idx);
+      const lbl = (chosen?.label || '').trim();
+      if (lbl && !/^(direct stream|cloud source|backup source)$/i.test(lbl)) {
+        setActiveLanguageLabel(lbl);
+      }
+    },
+    [availableStreams]
+  );
+
+  const handlePlayerProgress = useCallback(
+    (seconds: number, durationSeconds: number) => {
+      playbackPosRef.current = seconds;
+      if (!playingMovie || seconds < 8) return;
+      const now = Date.now();
+      if (now - lastProgressSavedAtRef.current < 4000) return;
+      lastProgressSavedAtRef.current = now;
+      setWatchProgressMap((prev) => {
+        const next: Record<string, SavedMovieProgress> = {
+          ...prev,
+          [playingMovie.id]: {
+            movie: playingMovie,
+            seconds,
+            duration: durationSeconds || 0,
+            updatedAt: now,
+          },
+        };
+        saveWatchProgressMap(next);
+        return next;
+      });
+    },
+    [playingMovie]
+  );
+
+  const handleRemoveProgress = useCallback((movieId: string, e: React.MouseEvent) => {
+    e.stopPropagation();
+    setWatchProgressMap((prev) => {
+      const next = { ...prev };
+      delete next[movieId];
+      saveWatchProgressMap(next);
+      return next;
+    });
+  }, []);
+
+  // Persistent Reaction / Like Handler
+  const handleReactMovie = async (reaction: ReactionType = 'like') => {
+    if (!playingMovie) return;
+    if (!currentUser) {
+      onOpenAuth?.();
+      return;
+    }
+
+    const prevLiked = movieIsLiked;
+    const prevReaction = movieReaction;
+    const prevCount = movieLikes;
+
+    // Optimistic UI update
+    const isTogglingOff = prevLiked && prevReaction === reaction;
+    setShowReactionsPicker(false);
+    setMovieIsLiked(!isTogglingOff);
+    setMovieReaction(isTogglingOff ? null : reaction);
+    setMovieLikes(Math.max(0, prevCount + (isTogglingOff ? -1 : prevLiked ? 0 : 1)));
+
+    try {
+      const res = await api.reactToMovie(playingMovie.id, reaction);
+      setMovieLikes(res.likes);
+      setMovieIsLiked(res.isLiked);
+      setMovieReaction(res.reaction);
+      if (firebaseUser?.emailVerified) {
+        void toggleFirestoreMovieLike(
+          firebaseUser,
+          playingMovie.id,
+          playingMovie.title,
+          prevLiked
+        ).catch(() => {});
+      }
+    } catch {
+      setMovieIsLiked(prevLiked);
+      setMovieReaction(prevReaction);
+      setMovieLikes(prevCount);
+    }
+  };
+
+  // Persistent Save Handler
+  const handleToggleSave = async () => {
+    if (!playingMovie) return;
+    toggleWatchlist(playingMovie);
+    if (!currentUser) return;
+    try {
+      const res = await api.toggleSaveMovie(playingMovie.id);
+      setIsSavedRemote(Boolean(res.isSaved));
+    } catch {
+      // Keep local save even if offline
+    }
+  };
+
+  // Share Handler
+  const handleShareMovie = async () => {
+    if (!playingMovie) return;
+    const shareUrl = `${window.location.origin}?movie=${encodeURIComponent(playingMovie.id)}`;
+    try {
+      if (navigator.share) {
+        await navigator.share({
+          title: playingMovie.title,
+          text: `Watch ${playingMovie.title} on Movie House`,
+          url: shareUrl,
+        });
+        return;
+      }
+    } catch {
+      // Fallback to clipboard copy
+    }
+    try {
+      await navigator.clipboard.writeText(shareUrl);
+      setShareToast(t('Copied'));
+      if (shareToastTimerRef.current) window.clearTimeout(shareToastTimerRef.current);
+      shareToastTimerRef.current = window.setTimeout(() => setShareToast(''), 2000);
+    } catch {
+      // ignore
+    }
+  };
+
+  // Persistent Comment Submit
+  const handleSubmitMovieComment = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!playingMovie || isSubmittingComment) return;
+    if (!currentUser) {
+      onOpenAuth?.();
+      return;
+    }
+    const cleanText = commentDraft.trim();
+    if (!cleanText) return;
+
+    setIsSubmittingComment(true);
+    try {
+      const res = await api.addMovieComment(playingMovie.id, cleanText, replyingTo?.id);
+      if (res?.comment) {
+        if (replyingTo?.id) {
+          setMovieComments((prev) =>
+            prev.map((c) =>
+              c.id === replyingTo.id
+                ? { ...c, replies: [...(c.replies || []), res.comment] }
+                : c
+            )
+          );
+        } else {
+          setMovieComments((prev) => [...prev, res.comment]);
+        }
+        setMovieCommentsCount(Number(res.totalComments || movieCommentsCount + 1));
+      }
+      if (!replyingTo && firebaseUser?.emailVerified) {
+        void addFirestoreMovieComment(
+          firebaseUser,
+          playingMovie.id,
+          playingMovie.title,
+          cleanText
+        ).catch(() => {});
+      }
+      setCommentDraft('');
+      setReplyingTo(null);
+    } finally {
+      setIsSubmittingComment(false);
+    }
+  };
+
+  const handleLikeMovieComment = async (commentId: string) => {
+    if (!playingMovie) return;
+    if (!currentUser) {
+      onOpenAuth?.();
+      return;
+    }
+    try {
+      const res = await api.likeMovieComment(playingMovie.id, commentId);
+      setMovieComments((prev) =>
+        prev.map((c) => {
+          if (c.id === commentId) {
+            return { ...c, isLiked: res.isLiked, likesCount: res.likesCount };
+          }
+          if (c.replies?.some((r) => r.id === commentId)) {
+            return {
+              ...c,
+              replies: c.replies.map((r) =>
+                r.id === commentId ? { ...r, isLiked: res.isLiked, likesCount: res.likesCount } : r
+              ),
+            };
+          }
+          return c;
+        })
+      );
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleDeleteMovieComment = async (commentId: string) => {
+    if (!playingMovie || !currentUser) return;
+    try {
+      const res = await api.deleteMovieComment(playingMovie.id, commentId);
+      setMovieComments((prev) =>
+        prev
+          .filter((c) => c.id !== commentId)
+          .map((c) => ({
+            ...c,
+            replies: c.replies ? c.replies.filter((r) => r.id !== commentId) : [],
+          }))
+      );
+      setMovieCommentsCount(Math.max(0, Number(res.totalComments ?? movieCommentsCount - 1)));
+    } catch {
+      // ignore
+    }
+  };
+
+  const episodesList = useMemo(
+    () => (detailData.episodes || []).filter(isNonYouTubeMovie),
+    [detailData.episodes]
+  );
+
+  const availableSeasons = useMemo(() => {
+    const seasons = new Set<number>();
+    for (const ep of episodesList) {
+      seasons.add(ep.seasonNumber || 1);
+    }
+    return Array.from(seasons).sort((a, b) => a - b);
+  }, [episodesList]);
+
+  const filteredSeasonEpisodes = useMemo(() => {
+    if (availableSeasons.length <= 1) return episodesList;
+    return episodesList.filter((ep) => (ep.seasonNumber || 1) === selectedSeason);
+  }, [episodesList, availableSeasons.length, selectedSeason]);
+
+  const nextEpisodeItem = useMemo<MovieCatalogItem | null>(() => {
+    if (!playingMovie || episodesList.length === 0) return null;
+    const curIdx = episodesList.findIndex(
+      (ep) =>
+        ep.id === playingMovie.id ||
+        (Boolean(ep.episodeNumber) &&
+          ep.seasonNumber === playingMovie.seasonNumber &&
+          ep.episodeNumber === playingMovie.episodeNumber)
+    );
+    if (curIdx >= 0 && curIdx + 1 < episodesList.length) {
+      return episodesList[curIdx + 1];
+    }
+    return null;
+  }, [playingMovie, episodesList]);
+
+  const showShelves =
+    !playingMovie &&
+    !showWatchlistOnly &&
+    !activeQuery &&
+    region === 'all' &&
+    formatType === 'all' &&
+    genre === 'all' &&
+    movies.length > 0;
+
+  const heroMovies = useMemo(() => {
+    if (!showShelves) return [];
+    const withArtwork = movies.filter((m) => Boolean(m.backdropUrl || m.thumbnailUrl));
+    return (withArtwork.length > 0 ? withArtwork : movies).slice(0, 5);
+  }, [showShelves, movies]);
+
+  useEffect(() => {
+    if (heroMovies.length <= 1) return;
+    const timer = window.setInterval(() => {
+      setHeroIndex((prev) => (prev + 1) % heroMovies.length);
+    }, 6500);
+    return () => window.clearInterval(timer);
+  }, [heroMovies.length]);
+
+  const activeHeroMovie = heroMovies[heroIndex % Math.max(1, heroMovies.length)] || null;
+
+  const continueWatchingList = useMemo(() => {
+    if (!showShelves) return [];
+    return Object.values(watchProgressMap)
+      .filter((entry) => entry.seconds > 10 && (!entry.duration || entry.seconds < entry.duration * 0.96))
+      .sort((a, b) => b.updatedAt - a.updatedAt)
+      .slice(0, 12);
+  }, [showShelves, watchProgressMap]);
+
+  const topTenTrending = useMemo(() => {
+    if (!showShelves) return [];
+    return movies.slice(0, 10);
+  }, [showShelves, movies]);
+
+  const shelves = useMemo(() => {
+    if (!showShelves) return [];
+    const series = movies
+      .filter((m) => m.contentType === 'series' || m.contentType === 'drama')
+      .slice(0, 14);
+    const hollywood = movies.filter((m) => m.region === 'hollywood').slice(0, 14);
+    const southAsia = movies
+      .filter((m) => m.region === 'bangla_bd' || m.region === 'india')
+      .slice(0, 14);
+    const asian = movies
+      .filter((m) => m.region === 'korea' || m.region === 'china')
+      .slice(0, 14);
+    const anime = movies
+      .filter(
+        (m) => m.contentType === 'anime' || m.genre === 'cartoon' || m.region === 'japan'
+      )
+      .slice(0, 14);
+
+    return [
+      { id: 'series', title: t('Popular Series & Dramas'), items: series },
+      { id: 'hollywood', title: t('Hollywood & Global'), items: hollywood },
+      { id: 'south_asia', title: t('Bangladesh & India'), items: southAsia },
+      { id: 'asian', title: t('Korean & Chinese'), items: asian },
+      { id: 'anime', title: t('Anime & Animation'), items: anime },
+    ].filter((s) => s.items.length > 0);
+  }, [showShelves, movies, t]);
+
+  const displayMovies = showWatchlistOnly ? watchlist : movies;
+
+  const renderPosterCard = (movie: MovieCatalogItem) => {
+    const isBroken = Boolean(failedThumbs[movie.id]);
+    const isCurrentlyPlaying = playingMovie?.id === movie.id;
+    const savedProg = watchProgressMap[movie.id];
+    const watchedPct =
+      savedProg && savedProg.duration > 0
+        ? Math.max(4, Math.min(100, (savedProg.seconds / savedProg.duration) * 100))
+        : 0;
+
     return (
       <button
-        key={movie.id}
+        key={`card-${movie.id}`}
         type="button"
-        onClick={() => void openMovieTheater(movie)}
-        className={`group text-left focus:outline-none ${
-          compactHorizontal ? 'w-[136px] sm:w-[164px] shrink-0' : 'w-full'
-        }`}
+        onClick={() => void openTheater(movie)}
+        className="group relative text-left cursor-pointer select-none w-full focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)] rounded-xl"
       >
-        <div className="w-full aspect-[3/4] rounded-xl overflow-hidden bg-[#151A26] border border-white/5 group-hover:border-[#00D676]/60 transition-colors">
-          {!thumbBroken && movie.thumbnailUrl ? (
+        <div
+          className={`relative aspect-[2/3] w-full overflow-hidden rounded-xl bg-[var(--bg-surface-alt)] border transition-all duration-300 ${
+            isCurrentlyPlaying
+              ? 'border-[var(--accent-primary)] ring-2 ring-[var(--accent-primary-border)] shadow-lg'
+              : 'border-[var(--border-subtle)] group-hover:border-[var(--accent-primary-border)] group-hover:shadow-xl'
+          }`}
+        >
+          {movie.thumbnailUrl && !isBroken ? (
             <img
               src={movie.thumbnailUrl}
               alt={movie.title}
-              referrerPolicy="no-referrer"
               loading="lazy"
-              onError={() => setFailedThumbs((p) => ({ ...p, [movie.id]: true }))}
-              className="w-full h-full object-cover group-hover:scale-[1.03] transition-transform duration-300"
+              referrerPolicy="no-referrer"
+              onError={() =>
+                setFailedThumbs((prev) => ({ ...prev, [movie.id]: true }))
+              }
+              className="h-full w-full object-cover transition-transform duration-500 ease-out group-hover:scale-105"
             />
           ) : (
-            <div className="w-full h-full bg-gradient-to-br from-[#1A2233] via-[#121622] to-[#0B0D14] flex items-center justify-center">
-              <Film className="w-7 h-7 text-zinc-600" />
+            <div className="flex h-full w-full flex-col items-center justify-center bg-[var(--bg-surface-alt)] p-3 text-center">
+              <Film className="mb-2 h-7 w-7 text-[var(--accent-primary)]" />
+              <span className="line-clamp-3 text-xs font-semibold text-[var(--text-primary)]">
+                {movie.title}
+              </span>
+            </div>
+          )}
+
+          <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/80 via-transparent to-transparent opacity-45 group-hover:opacity-85 transition-opacity duration-300" />
+
+          <div className="pointer-events-none absolute inset-0 flex items-center justify-center opacity-0 transition-opacity duration-200 group-hover:opacity-100">
+            <div className="flex h-11 w-11 items-center justify-center rounded-full bg-[var(--accent-primary)] text-[var(--accent-primary-contrast)] shadow-2xl scale-90 group-hover:scale-100 transition-transform duration-200">
+              <Play className="ml-0.5 h-5 w-5 fill-current" />
+            </div>
+          </div>
+
+          {watchedPct > 0 && (
+            <div className="pointer-events-none absolute inset-x-0 bottom-0 h-1 bg-white/25">
+              <div className="h-full bg-[var(--accent-primary)]" style={{ width: `${watchedPct}%` }} />
             </div>
           )}
         </div>
-        <p className="mt-1.5 text-xs sm:text-[13px] font-medium text-zinc-100 leading-snug line-clamp-2 text-left group-hover:text-[#00D676] transition-colors">
-          {movie.title}
-        </p>
-        <p className="mt-0.5 text-[10px] sm:text-[11px] font-medium text-zinc-400 truncate text-left">
-          {genreLabel}
-        </p>
+
+        <div className="mt-2 px-0.5">
+          <h3 className="line-clamp-1 text-xs sm:text-sm font-semibold text-[var(--text-primary)] group-hover:text-[var(--accent-primary)] transition-colors">
+            {movie.title}
+          </h3>
+          <p className="mt-0.5 line-clamp-1 text-[11px] text-[var(--text-secondary)] tabular-nums">
+            {[
+              movie.rating ? `★ ${movie.rating}` : null,
+              movie.year || null,
+              movie.typeLabel || null,
+            ]
+              .filter(Boolean)
+              .join(' · ')}
+          </p>
+        </div>
       </button>
     );
   };
 
-  const activeHeroMovie = heroPool[heroIndex] || heroPool[0] || null;
-  const episodesList = detailData.episodes || [];
-  const hasPlayingInEpisodes = playingMovie
-    ? episodesList.some((e) => e.id === playingMovie.id)
-    : false;
+  const activeReactionOption =
+    FIRE_REACTIONS.find((r) => r.type === (movieReaction || 'like')) || FIRE_REACTIONS[0];
+  const isMovieSaved = Boolean(
+    playingMovie && (isSavedRemote || watchlistIds.has(playingMovie.id))
+  );
 
-  return (
-    <div
-      data-testid="movies-app-view"
-      className="min-h-[85vh] -mx-2 sm:-mx-4 px-3 sm:px-5 pt-2 pb-28 bg-[#0B0D14] text-zinc-100 rounded-2xl space-y-5"
+  const browseHeaderBlock = (
+    <header
+      className={`${
+        playingMovie ? 'relative z-20' : 'sticky top-0 z-30'
+      } border-b border-[var(--border-subtle)] bg-[var(--bg-elevated)] backdrop-blur-md transition-colors`}
     >
-      {/* মুভি হাউস Top Navigation & Search */}
-      <div className="sticky top-[56px] z-20 -mx-3 sm:-mx-5 px-3 sm:px-5 py-3 bg-[#0B0D14]/95 backdrop-blur-md border-b border-white/10 space-y-2.5">
-        <div className="flex items-center justify-between gap-2.5">
-          <div className="flex items-center gap-2.5 min-w-0">
-            <button
-              type="button"
-              onClick={onBack}
-              className="min-h-[42px] min-w-[42px] rounded-xl bg-[#151A26] hover:bg-[#1E2536] border border-white/10 flex items-center justify-center text-zinc-100"
-              aria-label="Back to feed"
-            >
-              <ArrowLeft className="w-5 h-5" />
-            </button>
-            <div className="flex items-center gap-2 min-w-0">
-              <div className="w-8 h-8 rounded-lg bg-[#00D676] text-[#051B11] flex items-center justify-center shrink-0">
-                <Clapperboard className="w-4 h-4" />
-              </div>
-              <div className="min-w-0">
-                <h1 className="text-base sm:text-lg font-extrabold tracking-tight text-white truncate">
-                  মুভি হাউস
-                </h1>
-              </div>
-            </div>
-          </div>
+      <div className="mx-auto flex max-w-7xl flex-wrap items-center gap-2 px-3 py-2 sm:flex-nowrap sm:gap-3 sm:px-6">
+        <div className="flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={onBack}
+            aria-label="Back"
+            className="flex h-9 w-9 items-center justify-center rounded-lg ml-glass-icon text-[var(--text-primary)] transition-colors cursor-pointer"
+          >
+            <ArrowLeft className="h-4 w-4" />
+          </button>
+          <h1 className="text-sm sm:text-base font-extrabold tracking-tight text-[var(--text-primary)] whitespace-nowrap">
+            {t('Movie House')}
+          </h1>
+        </div>
 
-          {/* Desktop Search Bar */}
-          <div className="hidden sm:block flex-1 max-w-md mx-4 relative">
-            <Search className="w-4 h-4 text-zinc-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+        <div className="order-3 w-full sm:order-2 sm:flex-1">
+          <div className="relative flex items-center">
+            <Search className="pointer-events-none absolute left-3 h-3.5 w-3.5 text-[var(--text-muted)]" />
             <input
-              type="text"
+              type="search"
               value={searchInput}
-              onChange={(e) => setSearchInput(e.target.value)}
-              placeholder="মুভি, বাংলা নাটক, হিন্দি ডাবিং ড্রামা বা সিরিজ খুঁজুন..."
-              className="w-full min-h-[40px] pl-10 pr-9 py-1.5 rounded-xl bg-[#151A26] border border-white/10 text-xs sm:text-sm text-white placeholder:text-zinc-500 focus:outline-none focus:border-[#00D676]"
+              onChange={(e) => {
+                setSearchInput(e.target.value);
+                if (showWatchlistOnly) setShowWatchlistOnly(false);
+              }}
+              placeholder={t('Search movies, dramas, natoks, web series, anime...')}
+              className="h-9 w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-alt)] pl-9 pr-8 text-xs sm:text-sm text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent-primary)] focus:outline-none"
             />
-            {searchInput && (
+            {searchInput ? (
               <button
                 type="button"
                 onClick={() => {
                   setSearchInput('');
                   setActiveQuery('');
                 }}
-                className="absolute right-2 top-1/2 -translate-y-1/2 w-7 h-7 rounded-lg flex items-center justify-center text-zinc-400 hover:text-white"
-                aria-label="Clear movie search"
+                aria-label="Clear search"
+                className="absolute right-2 flex h-6 w-6 items-center justify-center rounded text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
               >
-                <X className="w-4 h-4" />
+                <X className="h-3.5 w-3.5" />
               </button>
-            )}
+            ) : null}
           </div>
-
-          <button
-            type="button"
-            onClick={() => setShowWatchlistOnly((v) => !v)}
-            className={`min-h-[40px] px-3.5 rounded-xl border text-xs font-bold inline-flex items-center gap-1.5 transition-colors shrink-0 ${
-              showWatchlistOnly
-                ? 'bg-[#00D676] text-[#051B11] border-[#00D676]'
-                : 'bg-[#151A26] text-zinc-100 border-white/10 hover:border-white/20'
-            }`}
-          >
-            <Bookmark className="w-4 h-4" />
-            <span>তালিকা ({watchlist.length})</span>
-          </button>
         </div>
 
-        {/* Mobile Search Bar */}
-        <div className="sm:hidden relative">
-          <Search className="w-4 h-4 text-zinc-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-          <input
-            type="text"
-            value={searchInput}
-            onChange={(e) => setSearchInput(e.target.value)}
-            placeholder="মুভি, কোরিয়ান-চায়না হিন্দি ডাবিং বা নাটক খুঁজুন..."
-            className="w-full min-h-[42px] pl-10 pr-10 py-2 rounded-xl bg-[#151A26] border border-white/10 text-sm text-white placeholder:text-zinc-500 focus:outline-none focus:border-[#00D676]"
-          />
-          {searchInput && (
-            <button
-              type="button"
-              onClick={() => {
-                setSearchInput('');
-                setActiveQuery('');
-              }}
-              className="absolute right-2 top-1/2 -translate-y-1/2 w-8 h-8 rounded-lg flex items-center justify-center text-zinc-400 hover:text-white"
-              aria-label="Clear movie search"
-            >
-              <X className="w-4 h-4" />
-            </button>
-          )}
-        </div>
-
-        {/* Region Filter Row + Format Row */}
-        {!showWatchlistOnly && (
-          <div className="space-y-2">
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-              <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
-                {REGION_TABS.map((r) => (
-                  <button
-                    key={r.key}
-                    type="button"
-                    onClick={() => setRegion(r.key)}
-                    className={`min-h-[34px] px-3.5 py-1 rounded-xl text-xs font-bold whitespace-nowrap transition-colors shrink-0 ${
-                      region === r.key
-                        ? 'bg-[#00D676] text-[#051B11]'
-                        : 'bg-[#151A26] text-zinc-300 hover:text-white border border-white/5'
-                    }`}
-                  >
-                    {r.label}
-                  </button>
-                ))}
-              </div>
-
-              <div className="flex items-center gap-1.5 shrink-0">
-                {FORMAT_TABS.map((f) => (
-                  <button
-                    key={f.key}
-                    type="button"
-                    onClick={() => setFormatType(f.key)}
-                    className={`min-h-[30px] px-2.5 py-1 rounded-lg text-[11px] font-bold whitespace-nowrap transition-colors ${
-                      formatType === f.key
-                        ? 'bg-white text-[#0B0D14]'
-                        : 'bg-[#151A26] text-zinc-400 hover:text-zinc-200 border border-white/5'
-                    }`}
-                  >
-                    {f.label}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            {/* Genre Filter Row */}
-            <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
-              {GENRE_TABS.map((g) => (
-                <button
-                  key={g.key}
-                  type="button"
-                  onClick={() => setGenre(g.key)}
-                  className={`min-h-[28px] px-3 py-1 rounded-lg text-[11px] font-semibold whitespace-nowrap transition-colors shrink-0 ${
-                    genre === g.key
-                      ? 'bg-emerald-500/20 text-[#00D676] border border-[#00D676]/45'
-                      : 'bg-[#121622] text-zinc-400 hover:text-zinc-200 border border-white/5'
-                  }`}
-                >
-                  {g.label}
-                </button>
-              ))}
-            </div>
-          </div>
-        )}
+        <button
+          type="button"
+          onClick={() => setShowWatchlistOnly((prev) => !prev)}
+          className={`order-2 sm:order-3 ml-auto sm:ml-0 h-9 shrink-0 rounded-lg px-3 text-xs font-semibold whitespace-nowrap transition-colors cursor-pointer ${
+            showWatchlistOnly
+              ? 'bg-[var(--accent-primary)] text-[var(--accent-primary-contrast)]'
+              : 'ml-glass-chip text-[var(--text-primary)]'
+          }`}
+        >
+          {t('Saved')} ({watchlist.length})
+        </button>
       </div>
 
-      {/* Main Content Area */}
-      {isLoading ? (
-        <div className="space-y-5">
-          <div className="h-48 sm:h-60 rounded-2xl bg-[#151A26] animate-pulse" />
-          <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6 gap-3">
-            {Array.from({ length: 12 }).map((_, idx) => (
-              <div key={idx} className="space-y-2 animate-pulse">
-                <div className="aspect-[3/4] rounded-xl bg-[#151A26]" />
-                <div className="h-3 w-4/5 rounded bg-[#151A26]" />
-              </div>
-            ))}
+      {/* Clean Single Country Select + Format Text Strip + Genre Text Strip */}
+      {!showWatchlistOnly ? (
+        <div className="mx-auto max-w-7xl space-y-1.5 border-t border-[var(--border-subtle)] px-3 py-2 sm:px-6">
+          {/* Row 1: Single Country Selector + Text Format Categories */}
+          <div className="flex items-center gap-2 overflow-x-auto no-scrollbar">
+            <div className="relative shrink-0">
+              <select
+                aria-label="Select Country"
+                value={region}
+                onChange={(e) => setRegion(e.target.value as MovieRegion)}
+                className="h-8 appearance-none rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface-alt)] pl-2.5 pr-7 text-xs font-semibold text-[var(--text-primary)] focus:border-[var(--accent-primary)] focus:outline-none cursor-pointer"
+              >
+                {COUNTRY_OPTIONS.map((opt) => (
+                  <option key={opt.key} value={opt.key} className="bg-[var(--bg-surface)] text-[var(--text-primary)]">
+                    {t(opt.label)}
+                  </option>
+                ))}
+              </select>
+              <ChevronDown className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-[var(--text-secondary)]" />
+            </div>
+
+            <span className="h-4 w-px shrink-0 bg-[var(--border-subtle)]" />
+
+            {FORMAT_LIST.map((tab) => {
+              const active = formatType === tab.key;
+              return (
+                <button
+                  key={tab.key}
+                  type="button"
+                  onClick={() => setFormatType(tab.key)}
+                  className={`h-8 shrink-0 rounded-md px-2.5 text-xs font-semibold whitespace-nowrap transition-colors cursor-pointer ${
+                    active
+                      ? 'bg-[var(--accent-primary)] text-[var(--accent-primary-contrast)]'
+                      : 'text-[var(--text-secondary)] hover:bg-[var(--bg-surface-alt)] hover:text-[var(--text-primary)]'
+                  }`}
+                >
+                  {t(tab.label)}
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Row 2: Text Genre Categories */}
+          <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
+            {GENRE_LIST.map((tab) => {
+              const active = genre === tab.key;
+              return (
+                <button
+                  key={tab.key}
+                  type="button"
+                  onClick={() => setGenre(tab.key)}
+                  className={`h-7 shrink-0 rounded-md px-2.5 text-[11px] font-semibold whitespace-nowrap transition-colors cursor-pointer ${
+                    active
+                      ? 'bg-[var(--accent-primary-soft)] text-[var(--accent-primary)] ring-1 ring-[var(--accent-primary-border)]'
+                      : 'text-[var(--text-secondary)] hover:bg-[var(--bg-surface-alt)] hover:text-[var(--text-primary)]'
+                  }`}
+                >
+                  {t(tab.label)}
+                </button>
+              );
+            })}
           </div>
         </div>
-      ) : visibleMovies.length === 0 ? (
-        <div className="rounded-2xl bg-[#131722] border border-white/10 p-12 text-center space-y-3">
-          <Tv className="w-9 h-9 text-zinc-500 mx-auto" />
-          <p className="text-sm font-bold text-white">
-            {showWatchlistOnly ? 'আপনার ওয়াচলিস্ট এখনও খালি' : 'এই বিভাগে কোনো মুভি বা নাটক পাওয়া যায়নি'}
-          </p>
-          <p className="text-xs text-zinc-400">অন্য দেশ, ধরন বা নাম লিখে খুঁজুন।</p>
-        </div>
-      ) : (
-        <div className="space-y-7">
-          {/* Movie House Featured Showcase (Clean Cover Art + Text Outside Artwork) */}
-          {!showWatchlistOnly && !activeQuery && activeHeroMovie && (
-            <section className="rounded-2xl bg-gradient-to-br from-[#141A28] via-[#101420] to-[#0D1018] border border-white/10 overflow-hidden">
-              <div className="grid grid-cols-1 sm:grid-cols-12 items-stretch">
-                {/* Clean Poster / Scene Artwork — ZERO overlaid text or avatars */}
-                <button
-                  type="button"
-                  onClick={() => void openMovieTheater(activeHeroMovie)}
-                  className="sm:col-span-5 md:col-span-4 aspect-video sm:aspect-[16/10] bg-black overflow-hidden focus:outline-none"
-                >
-                  {!failedThumbs[activeHeroMovie.id] && activeHeroMovie.thumbnailUrl ? (
-                    <img
-                      src={activeHeroMovie.thumbnailUrl}
-                      alt={activeHeroMovie.title}
-                      referrerPolicy="no-referrer"
-                      onError={() =>
-                        setFailedThumbs((p) => ({ ...p, [activeHeroMovie.id]: true }))
+      ) : null}
+    </header>
+  );
+
+  return (
+    <div className="min-h-screen ml-canvas-bg text-[var(--text-primary)] pb-24 transition-colors duration-700">
+      {/* Browse Mode: Sticky Filter Header at Top */}
+      {!playingMovie ? browseHeaderBlock : null}
+
+      {/* ================================================================= */}
+      {/* YOUTUBE-WATCH STYLE PINNED TOP PLAYER + SOCIAL & CATALOG BELOW    */}
+      {/* ================================================================= */}
+      {playingMovie ? (
+        <>
+          <div
+            ref={playerTopRef}
+            className={`sticky top-0 w-full bg-black shadow-2xl ${
+              isPlayerFullscreen || isEmbedRotatedFs ? 'z-[95]' : 'z-40'
+            }`}
+          >
+            <div className="mx-auto w-full max-w-5xl">
+              <div
+                className={`relative w-full bg-black ${
+                  isTheaterWide
+                    ? 'h-[62vh] sm:h-[74vh]'
+                    : 'aspect-video max-h-[44vh] sm:max-h-[68vh]'
+                }`}
+              >
+                {activeServer ? (
+                  activeServer.type === 'hls' || activeServer.type === 'direct' ? (
+                    <CinemaProPlayer
+                      key={`${playingMovie.id}-${activeServer.url}`}
+                      title={activeMetaMovie?.title || playingMovie.title}
+                      videoUrl={activeServer.url}
+                      thumbnailUrl={
+                        activeMetaMovie?.backdropUrl ||
+                        playingMovie.backdropUrl ||
+                        playingMovie.thumbnailUrl
                       }
-                      className="w-full h-full object-cover hover:scale-[1.02] transition-transform duration-500"
+                      streams={availableStreams}
+                      activeStreamIdx={selectedServerIdx}
+                      onSelectStreamIdx={handleSelectServerIdx}
+                      availableLanguages={languageOptions}
+                      activeLanguageLabel={effectiveActiveLanguage}
+                      onSelectLanguage={(langLabel) => void handleSelectLanguage(langLabel)}
+                      subtitles={resolvedSubtitles}
+                      storyboard={resolvedStoryboard}
+                      resumeAtSeconds={resumeAtSeconds}
+                      onProgressSeconds={handlePlayerProgress}
+                      hasNextEpisode={Boolean(nextEpisodeItem)}
+                      onNextEpisode={() => {
+                        if (!nextEpisodeItem) return;
+                        void openTheater(
+                          {
+                            ...nextEpisodeItem,
+                            imdbId:
+                              nextEpisodeItem.imdbId ||
+                              activeMetaMovie?.imdbId ||
+                              playingMovie.imdbId,
+                            tmdbId:
+                              nextEpisodeItem.tmdbId ||
+                              activeMetaMovie?.tmdbId ||
+                              playingMovie.tmdbId,
+                            region:
+                              activeMetaMovie?.region ||
+                              nextEpisodeItem.region ||
+                              playingMovie.region,
+                            contentType:
+                              activeMetaMovie?.contentType ||
+                              nextEpisodeItem.contentType ||
+                              'series',
+                          },
+                          {
+                            keepEpisodes: true,
+                            seriesTitle: activeMetaMovie?.title || playingMovie.title,
+                            lang: effectiveActiveLanguage,
+                            freshStart: true,
+                          }
+                        );
+                      }}
+                      isTheaterWide={isTheaterWide}
+                      onToggleTheaterWide={() => setIsTheaterWide((prev) => !prev)}
+                      onFullscreenChange={setIsPlayerFullscreen}
+                      onClose={() => {
+                        setIsPlayerFullscreen(false);
+                        setIsEmbedRotatedFs(false);
+                        setPlayingMovie(null);
+                      }}
+                      onFallbackStream={() => {
+                        const langNorm = effectiveActiveLanguage.trim().toLowerCase();
+                        const nextSameLangIdx = availableStreams.findIndex(
+                          (s, i) =>
+                            i > selectedServerIdx &&
+                            (s.label || '').trim().toLowerCase() === langNorm
+                        );
+                        if (nextSameLangIdx >= 0) {
+                          handleSelectServerIdx(nextSameLangIdx);
+                        } else if (selectedServerIdx + 1 < availableStreams.length) {
+                          handleSelectServerIdx(selectedServerIdx + 1);
+                        }
+                      }}
                     />
                   ) : (
-                    <div className="w-full h-full flex items-center justify-center bg-[#151A26]">
-                      <Film className="w-10 h-10 text-zinc-600" />
+                    <div
+                      className={
+                        isEmbedRotatedFs
+                          ? 'fixed inset-0 z-[120] bg-black overflow-hidden flex items-center justify-center'
+                          : 'relative w-full h-full overflow-hidden'
+                      }
+                    >
+                      <div
+                        className={
+                          isEmbedRotatedFs && window.innerHeight > window.innerWidth
+                            ? 'relative bg-black overflow-hidden'
+                            : 'relative w-full h-full'
+                        }
+                        style={
+                          isEmbedRotatedFs && window.innerHeight > window.innerWidth
+                            ? {
+                                width: '100vh',
+                                height: '100vw',
+                                transform: 'rotate(90deg)',
+                                transformOrigin: 'center center',
+                              }
+                            : undefined
+                        }
+                      >
+                        <iframe
+                          key={`${playingMovie.id}-${activeServer.url}`}
+                          src={activeServer.url}
+                          title={playingMovie.title}
+                          className="h-full w-full border-0 bg-black"
+                          allow="autoplay; fullscreen; picture-in-picture; encrypted-media"
+                          allowFullScreen
+                          referrerPolicy="no-referrer"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setIsPlayerFullscreen(false);
+                            setIsEmbedRotatedFs(false);
+                            setPlayingMovie(null);
+                          }}
+                          className="absolute top-3 left-3 z-20 rounded-lg bg-black/75 border border-white/15 px-3 py-1.5 text-xs font-bold text-white hover:bg-black cursor-pointer"
+                        >
+                          {t('Close Player')}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setIsEmbedRotatedFs((r) => !r)}
+                          aria-label={isEmbedRotatedFs ? 'Exit Fullscreen' : 'Fullscreen Rotate'}
+                          className="absolute bottom-3 right-3 z-20 flex items-center gap-1.5 rounded-lg bg-black/75 border border-white/25 px-2.5 py-1.5 text-xs font-bold text-white hover:bg-black cursor-pointer"
+                        >
+                          {isEmbedRotatedFs ? (
+                            <Minimize2 className="w-4 h-4" />
+                          ) : (
+                            <>
+                              <RotateCw className="w-3.5 h-3.5" />
+                              <Maximize2 className="w-4 h-4" />
+                            </>
+                          )}
+                        </button>
+                      </div>
                     </div>
+                  )
+                ) : isResolvingStream ? (
+                  <div className="flex h-full w-full flex-col items-center justify-center gap-2 text-zinc-200">
+                    <Loader2 className="h-8 w-8 animate-spin text-[var(--accent-primary)]" />
+                    <p className="text-xs font-medium">{t('Loading direct cinema stream...')}</p>
+                  </div>
+                ) : (
+                  <div className="flex h-full w-full flex-col items-center justify-center gap-3 px-4 text-center text-zinc-200">
+                    <p className="text-xs sm:text-sm font-medium max-w-md">
+                      {t('Stream unavailable. Switch server or select another movie below.')}
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsPlayerFullscreen(false);
+                        setPlayingMovie(null);
+                      }}
+                      className="rounded-lg bg-white/10 px-3 py-1.5 text-xs font-semibold text-white hover:bg-white/20 cursor-pointer"
+                    >
+                      {t('Close Player')}
+                    </button>
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+
+          <section className="mx-auto max-w-7xl border-b border-[var(--border-subtle)] bg-[var(--bg-surface)]">
+            {/* SLIM APP-STYLE ACTION BAR RIGHT BELOW PLAYER (Like · Comment · Share · Save) */}
+            <div className="relative border-t border-[var(--border-subtle)] bg-[var(--bg-surface-alt)] px-2 sm:px-4 py-1">
+              <div className="grid grid-cols-4 gap-1 items-center">
+                {/* Like + Long/Right Reaction Picker */}
+                <div className="relative flex items-center justify-center">
+                  <button
+                    type="button"
+                    onClick={() => void handleReactMovie(movieIsLiked ? (movieReaction || 'like') : 'like')}
+                    onMouseEnter={() => setShowReactionsPicker(true)}
+                    onContextMenu={(e) => {
+                      e.preventDefault();
+                      setShowReactionsPicker((s) => !s);
+                    }}
+                    className={`h-8 w-full flex items-center justify-center gap-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+                      movieIsLiked
+                        ? 'text-orange-500 bg-orange-500/10 font-bold'
+                        : 'text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)]'
+                    }`}
+                  >
+                    {movieIsLiked ? (
+                      <img
+                        src={activeReactionOption.assetUrl}
+                        alt={activeReactionOption.label}
+                        className="w-4 h-4 object-contain shrink-0"
+                      />
+                    ) : (
+                      <FireLikeIcon size={15} active={false} className="shrink-0" />
+                    )}
+                    <span className="truncate">
+                      {movieIsLiked ? activeReactionOption.label : t('Like')}
+                    </span>
+                    {movieLikes > 0 && (
+                      <span className="text-[11px] tabular-nums opacity-85">
+                        {movieLikes}
+                      </span>
+                    )}
+                  </button>
+
+                  {showReactionsPicker && (
+                    <div
+                      onMouseLeave={() => setShowReactionsPicker(false)}
+                      className="absolute bottom-9 left-0 z-30 flex items-center gap-1 p-1.5 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] shadow-2xl backdrop-blur-md max-w-[90vw] overflow-x-auto no-scrollbar"
+                    >
+                      {FIRE_REACTIONS.map((r) => (
+                        <button
+                          key={r.type}
+                          type="button"
+                          title={r.label}
+                          onClick={() => void handleReactMovie(r.type)}
+                          className="p-1 rounded-full hover:scale-125 transition-transform cursor-pointer shrink-0"
+                        >
+                          <img src={r.assetUrl} alt={r.label} className="w-6 h-6 object-contain" />
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                {/* Comment */}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowCommentsPanel((prev) => !prev);
+                    window.setTimeout(() => commentInputRef.current?.focus(), 60);
+                  }}
+                  className={`h-8 w-full flex items-center justify-center gap-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+                    showCommentsPanel
+                      ? 'text-[var(--accent-primary)] bg-[var(--accent-primary-soft)]'
+                      : 'text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)]'
+                  }`}
+                >
+                  <TalkIcon size={15} className="shrink-0" />
+                  <span className="truncate">{t('Comment')}</span>
+                  {movieCommentsCount > 0 && (
+                    <span className="text-[11px] tabular-nums opacity-85">
+                      {movieCommentsCount}
+                    </span>
                   )}
                 </button>
 
-                {/* Text & Action Outside Artwork */}
-                <div className="sm:col-span-7 md:col-span-8 p-4 sm:p-6 flex flex-col justify-between gap-3">
-                  <div className="space-y-1.5">
-                    <div className="flex items-center gap-2 text-[11px] font-bold text-[#00D676]">
-                      <Sparkles className="w-3.5 h-3.5" />
-                      <span>আপনার জন্য নির্বাচিত</span>
-                      <span className="text-zinc-500">·</span>
-                      <span className="text-zinc-300">{activeHeroMovie.genreLabel}</span>
-                    </div>
-                    <h2 className="text-base sm:text-xl font-extrabold text-white line-clamp-2 leading-snug">
-                      {activeHeroMovie.title}
-                    </h2>
-                    {activeHeroMovie.description && (
-                      <p className="text-xs text-zinc-400 line-clamp-2 leading-relaxed">
-                        {activeHeroMovie.description}
-                      </p>
-                    )}
-                  </div>
+                {/* Share */}
+                <button
+                  type="button"
+                  onClick={() => void handleShareMovie()}
+                  className="h-8 w-full flex items-center justify-center gap-1.5 rounded-lg text-xs font-semibold text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
+                >
+                  <BoostIcon size={15} className="shrink-0" />
+                  <span className="truncate">{shareToast || t('Share')}</span>
+                </button>
 
-                  <div className="flex items-center justify-between gap-3">
+                {/* Save */}
+                <button
+                  type="button"
+                  onClick={() => void handleToggleSave()}
+                  className={`h-8 w-full flex items-center justify-center gap-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+                    isMovieSaved
+                      ? 'text-[var(--accent-primary)] bg-[var(--accent-primary-soft)] font-bold'
+                      : 'text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)]'
+                  }`}
+                >
+                  <VaultIcon size={15} active={isMovieSaved} className="shrink-0" />
+                  <span className="truncate">{isMovieSaved ? t('Saved') : t('Save')}</span>
+                </button>
+              </div>
+            </div>
+
+            {/* DOWNWARD ARROW (▾) LANGUAGE SWITCHER BAR DIRECTLY BELOW SOCIAL ACTIONS */}
+            <div className="border-t border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 sm:px-5 py-1.5">
+              <button
+                type="button"
+                onClick={() => setIsLanguageMenuOpen((o) => !o)}
+                className="flex w-full items-center justify-between text-xs font-semibold text-[var(--text-primary)] hover:opacity-90 cursor-pointer py-0.5"
+              >
+                <span className="truncate">
+                  {t('Audio Language')}:{' '}
+                  <span className="text-[var(--accent-primary)] font-bold">{effectiveActiveLanguage}</span>
+                </span>
+                <ChevronDown
+                  className={`h-4 w-4 text-[var(--text-secondary)] transition-transform duration-200 ${
+                    isLanguageMenuOpen ? 'rotate-180 text-[var(--accent-primary)]' : ''
+                  }`}
+                />
+              </button>
+
+              {isLanguageMenuOpen && (
+                <div className="mt-2 flex flex-wrap gap-1.5 pb-1">
+                  {languageOptions.map((langOpt) => {
+                    const isAct =
+                      langOpt.label.toLowerCase() === effectiveActiveLanguage.toLowerCase();
+                    return (
+                      <button
+                        key={langOpt.label}
+                        type="button"
+                        onClick={() => void handleSelectLanguage(langOpt.label)}
+                        className={`rounded-md px-2.5 py-1 text-xs font-semibold transition-colors cursor-pointer ${
+                          isAct
+                            ? 'bg-[var(--accent-primary)] text-[var(--accent-primary-contrast)]'
+                            : 'ml-glass-chip text-[var(--text-primary)]'
+                        }`}
+                      >
+                        {langOpt.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            {/* Inline Persistent Movie Comments Drawer/Section */}
+            {showCommentsPanel && (
+              <div
+                {...movieCommentsSwipe.handlers}
+                style={movieCommentsSwipe.style}
+                className="border-t border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 sm:px-5 py-3 space-y-3"
+              >
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center gap-1.5 text-xs font-bold text-[var(--text-primary)]">
+                    <MessageSquare className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+                    <span>
+                      {t('Comment')} ({movieCommentsCount})
+                    </span>
+                  </div>
+                  {!currentUser && (
                     <button
                       type="button"
-                      onClick={() => void openMovieTheater(activeHeroMovie)}
-                      className="min-h-[38px] px-4 py-1.5 rounded-xl bg-[#00D676] hover:bg-[#00C069] text-[#051B11] text-xs font-extrabold inline-flex items-center gap-1.5 transition-colors"
+                      onClick={() => onOpenAuth?.()}
+                      className="text-[11px] font-semibold text-[var(--accent-primary)] hover:underline cursor-pointer"
                     >
-                      <Play className="w-3.5 h-3.5 fill-current" />
-                      <span>এখনই দেখুন</span>
+                      {t('Sign in to like & comment')}
                     </button>
+                  )}
+                </div>
 
-                    {heroPool.length > 1 && (
-                      <div className="flex items-center gap-1.5">
-                        {heroPool.map((item, idx) => (
+                <form onSubmit={(e) => void handleSubmitMovieComment(e)} className="space-y-1.5">
+                  {replyingTo && (
+                    <div className="flex items-center justify-between rounded bg-[var(--bg-surface-alt)] px-2.5 py-1 text-[11px] text-[var(--text-secondary)]">
+                      <span>
+                        {t('Replying to')} <strong>{replyingTo.name}</strong>
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setReplyingTo(null)}
+                        className="text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+                      >
+                        {t('Cancel')}
+                      </button>
+                    </div>
+                  )}
+                  <div className="flex items-center gap-2">
+                    <input
+                      ref={commentInputRef}
+                      type="text"
+                      value={commentDraft}
+                      onChange={(e) => setCommentDraft(e.target.value)}
+                      placeholder={t('Write a comment on this movie...')}
+                      maxLength={1000}
+                      className="h-9 flex-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-alt)] px-3 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent-primary)] focus:outline-none"
+                    />
+                    <button
+                      type="submit"
+                      disabled={isSubmittingComment || !commentDraft.trim()}
+                      className="h-9 shrink-0 rounded-lg bg-[var(--accent-primary)] px-3.5 text-xs font-bold text-[var(--accent-primary-contrast)] disabled:opacity-45 flex items-center gap-1 cursor-pointer"
+                    >
+                      {isSubmittingComment ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <Send className="h-3.5 w-3.5" />
+                      )}
+                      <span>{t('Post')}</span>
+                    </button>
+                  </div>
+                </form>
+
+                {movieComments.length === 0 ? (
+                  <p className="text-xs text-[var(--text-secondary)] py-2">
+                    {t('No comments yet. Be the first to share your thoughts.')}
+                  </p>
+                ) : (
+                  <div className="space-y-2.5 max-h-72 overflow-y-auto pr-1">
+                    {movieComments.map((cmt) => (
+                      <div key={cmt.id} className="space-y-1.5">
+                        <div className="flex items-start gap-2.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-alt)] p-2.5">
+                          <div className="h-7 w-7 shrink-0 rounded-full overflow-hidden bg-[var(--accent-primary-soft)] flex items-center justify-center text-[11px] font-bold text-[var(--accent-primary)]">
+                            {cmt.userAvatar ? (
+                              <img
+                                src={cmt.userAvatar}
+                                alt={cmt.userDisplayName}
+                                className="h-full w-full object-cover"
+                              />
+                            ) : (
+                              cmt.userDisplayName.slice(0, 1).toUpperCase()
+                            )}
+                          </div>
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-xs font-bold text-[var(--text-primary)] truncate">
+                                {cmt.userDisplayName}
+                              </span>
+                              <span className="text-[10px] text-[var(--text-muted)] tabular-nums shrink-0">
+                                {new Date(cmt.createdAt).toLocaleDateString()}
+                              </span>
+                            </div>
+                            <p className="mt-0.5 text-xs text-[var(--text-primary)] break-words">{cmt.text}</p>
+                            <div className="mt-1.5 flex items-center gap-3 text-[11px] text-[var(--text-secondary)]">
+                              <button
+                                type="button"
+                                onClick={() => void handleLikeMovieComment(cmt.id)}
+                                className={`flex items-center gap-1 hover:text-[var(--text-primary)] cursor-pointer ${
+                                  cmt.isLiked ? 'text-rose-500 font-bold' : ''
+                                }`}
+                              >
+                                <Heart className={`h-3 w-3 ${cmt.isLiked ? 'fill-current' : ''}`} />
+                                <span className="tabular-nums">{cmt.likesCount || 0}</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setReplyingTo({ id: cmt.id, name: cmt.userDisplayName });
+                                  commentInputRef.current?.focus();
+                                }}
+                                className="flex items-center gap-1 hover:text-[var(--text-primary)] cursor-pointer"
+                              >
+                                <Reply className="h-3 w-3" />
+                                <span>{t('Reply')}</span>
+                              </button>
+                              {currentUser && cmt.userId === currentUser.id && (
+                                <button
+                                  type="button"
+                                  onClick={() => void handleDeleteMovieComment(cmt.id)}
+                                  className="flex items-center gap-1 text-[var(--text-muted)] hover:text-rose-500 cursor-pointer"
+                                >
+                                  <Trash2 className="h-3 w-3" />
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        </div>
+
+                        {Array.isArray(cmt.replies) && cmt.replies.length > 0 && (
+                          <div className="ml-6 space-y-1.5 border-l border-[var(--border-subtle)] pl-3">
+                            {cmt.replies.map((rep) => (
+                              <div
+                                key={rep.id}
+                                className="flex items-start gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-alt)] p-2"
+                              >
+                                <div className="h-6 w-6 shrink-0 rounded-full overflow-hidden bg-[var(--accent-primary-soft)] flex items-center justify-center text-[10px] font-bold text-[var(--accent-primary)]">
+                                  {rep.userAvatar ? (
+                                    <img
+                                      src={rep.userAvatar}
+                                      alt={rep.userDisplayName}
+                                      className="h-full w-full object-cover"
+                                    />
+                                  ) : (
+                                    rep.userDisplayName.slice(0, 1).toUpperCase()
+                                  )}
+                                </div>
+                                <div className="min-w-0 flex-1">
+                                  <span className="text-[11px] font-bold text-[var(--text-primary)]">
+                                    {rep.userDisplayName}
+                                  </span>
+                                  <p className="text-xs text-[var(--text-primary)] break-words">{rep.text}</p>
+                                  <div className="mt-1 flex items-center gap-3 text-[10px] text-[var(--text-secondary)]">
+                                    <button
+                                      type="button"
+                                      onClick={() => void handleLikeMovieComment(rep.id)}
+                                      className={`flex items-center gap-1 hover:text-[var(--text-primary)] cursor-pointer ${
+                                        rep.isLiked ? 'text-rose-500 font-bold' : ''
+                                      }`}
+                                    >
+                                      <Heart
+                                        className={`h-2.5 w-2.5 ${rep.isLiked ? 'fill-current' : ''}`}
+                                      />
+                                      <span className="tabular-nums">{rep.likesCount || 0}</span>
+                                    </button>
+                                    {currentUser && rep.userId === currentUser.id && (
+                                      <button
+                                        type="button"
+                                        onClick={() => void handleDeleteMovieComment(rep.id)}
+                                        className="text-[var(--text-muted)] hover:text-rose-500 cursor-pointer"
+                                      >
+                                        <Trash2 className="h-2.5 w-2.5" />
+                                      </button>
+                                    )}
+                                  </div>
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Compact Multi-Server Row + Metadata + Episodes */}
+            <div className="px-3 sm:px-6 py-3 space-y-3 bg-[var(--bg-surface)]">
+              {availableStreams.length > 1 && (
+                <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
+                  <span className="flex items-center gap-1 text-[11px] font-semibold text-[var(--text-secondary)] shrink-0 mr-1">
+                    <Server className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+                    {t('Servers')}:
+                  </span>
+                  {availableStreams.map((srv, idx) => (
+                    <button
+                      key={`${srv.name}-${srv.url}-${idx}`}
+                      type="button"
+                      onClick={() => handleSelectServerIdx(idx)}
+                      className={`h-7 shrink-0 rounded-md px-2.5 text-[11px] font-semibold whitespace-nowrap transition-colors cursor-pointer ${
+                        idx === selectedServerIdx
+                          ? 'bg-[var(--accent-primary)] text-[var(--accent-primary-contrast)]'
+                          : 'ml-glass-chip text-[var(--text-primary)]'
+                      }`}
+                    >
+                      {srv.name} · {srv.label}
+                      {srv.quality ? ` (${srv.quality})` : ''}
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              <div>
+                <h2 className="text-base sm:text-xl font-extrabold text-[var(--text-primary)]">
+                  {activeMetaMovie?.title || playingMovie.title}
+                  {playingMovie.episodeNumber
+                    ? ` — S${playingMovie.seasonNumber || 1} E${playingMovie.episodeNumber}`
+                    : ''}
+                </h2>
+                <p className="mt-0.5 text-xs text-[var(--text-secondary)] tabular-nums">
+                  {[
+                    activeMetaMovie?.rating || playingMovie.rating
+                      ? `★ ${activeMetaMovie?.rating || playingMovie.rating}`
+                      : null,
+                    activeMetaMovie?.year || playingMovie.year || null,
+                    activeMetaMovie?.runtime || playingMovie.runtime || playingMovie.duration || null,
+                    activeMetaMovie?.country || playingMovie.country || playingMovie.regionLabel || null,
+                    (activeMetaMovie?.genres || playingMovie.genres)?.length
+                      ? (activeMetaMovie?.genres || playingMovie.genres)!.slice(0, 3).join(', ')
+                      : playingMovie.genreLabel,
+                  ]
+                    .filter(Boolean)
+                    .join(' · ')}
+                </p>
+                {(activeMetaMovie?.description || playingMovie.description) && (
+                  <p className="mt-1.5 text-xs leading-relaxed text-[var(--text-secondary)] line-clamp-3">
+                    {playingMovie.episodeNumber && playingMovie.description
+                      ? playingMovie.description
+                      : activeMetaMovie?.description || playingMovie.description}
+                  </p>
+                )}
+                {(activeMetaMovie?.cast?.length || activeMetaMovie?.director?.length) && (
+                  <div className="mt-1.5 flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-[var(--text-secondary)]">
+                    {activeMetaMovie?.cast?.length ? (
+                      <span>
+                        <strong className="text-[var(--text-primary)]">{t('Cast')}:</strong>{' '}
+                        {activeMetaMovie.cast.slice(0, 5).join(', ')}
+                      </span>
+                    ) : null}
+                    {activeMetaMovie?.director?.length ? (
+                      <span>
+                        <strong className="text-[var(--text-primary)]">{t('Director')}:</strong>{' '}
+                        {activeMetaMovie.director.slice(0, 2).join(', ')}
+                      </span>
+                    ) : null}
+                  </div>
+                )}
+              </div>
+
+              {isLoadingDetail ? (
+                <div className="flex items-center gap-2 text-xs text-[var(--text-secondary)]">
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent-primary)]" />
+                  <span>{t('Loading...')}</span>
+                </div>
+              ) : null}
+
+              {episodesList.length > 0 && (
+                <div className="pt-1">
+                  <div className="mb-2 flex items-center justify-between gap-2">
+                    <span className="text-xs font-bold text-[var(--text-primary)]">
+                      {t('Episodes')} ({filteredSeasonEpisodes.length})
+                    </span>
+                    {availableSeasons.length > 1 && (
+                      <div className="flex items-center gap-1 overflow-x-auto no-scrollbar">
+                        {availableSeasons.map((seasonNum) => (
                           <button
-                            key={item.id}
+                            key={seasonNum}
                             type="button"
-                            onClick={() => setHeroIndex(idx)}
-                            aria-label={`Featured movie ${idx + 1}`}
-                            className={`h-1.5 rounded-full transition-all ${
-                              idx === heroIndex
-                                ? 'w-5 bg-[#00D676]'
-                                : 'w-1.5 bg-zinc-600 hover:bg-zinc-400'
+                            onClick={() => setSelectedSeason(seasonNum)}
+                            className={`h-7 shrink-0 rounded px-2.5 text-[11px] font-bold cursor-pointer ${
+                              seasonNum === selectedSeason
+                                ? 'bg-[var(--accent-primary)] text-[var(--accent-primary-contrast)]'
+                                : 'ml-glass-chip text-[var(--text-primary)]'
                             }`}
-                          />
+                          >
+                            {t('Season')} {seasonNum}
+                          </button>
                         ))}
                       </div>
                     )}
                   </div>
+                  <div className="flex gap-2 overflow-x-auto no-scrollbar pb-1">
+                    {filteredSeasonEpisodes.map((ep) => {
+                      const isPlayingEp =
+                        playingMovie.id === ep.id ||
+                        (playingMovie.seasonNumber === ep.seasonNumber &&
+                          playingMovie.episodeNumber === ep.episodeNumber &&
+                          Boolean(ep.episodeNumber));
+                      return (
+                        <button
+                          key={ep.id}
+                          type="button"
+                          onClick={() => {
+                            void openTheater(
+                              {
+                                ...ep,
+                                imdbId: ep.imdbId || activeMetaMovie?.imdbId || playingMovie.imdbId,
+                                tmdbId: ep.tmdbId || activeMetaMovie?.tmdbId || playingMovie.tmdbId,
+                                region: activeMetaMovie?.region || ep.region || playingMovie.region,
+                                contentType:
+                                  activeMetaMovie?.contentType || ep.contentType || 'series',
+                              },
+                              {
+                                keepEpisodes: true,
+                                seriesTitle: activeMetaMovie?.title || playingMovie.title,
+                              }
+                            );
+                          }}
+                          className={`w-44 shrink-0 rounded-lg border p-2 text-left transition-colors cursor-pointer ${
+                            isPlayingEp
+                              ? 'border-[var(--accent-primary)] bg-[var(--accent-primary-soft)]'
+                              : 'border-[var(--border-subtle)] bg-[var(--bg-surface-alt)] hover:border-[var(--accent-primary-border)]'
+                          }`}
+                        >
+                          <p className="text-[11px] font-bold text-[var(--accent-primary)] tabular-nums">
+                            S{ep.seasonNumber || selectedSeason} · E{ep.episodeNumber || 1}
+                          </p>
+                          <p className="mt-0.5 line-clamp-2 text-xs font-semibold text-[var(--text-primary)]">
+                            {ep.title}
+                          </p>
+                        </button>
+                      );
+                    })}
+                  </div>
                 </div>
-              </div>
-            </section>
-          )}
-
-          {/* Horizontal Multi-Region Shelves */}
-          {regionShelves.length > 0 && (
-            <div className="space-y-6">
-              {regionShelves.map((shelf, sIdx) => (
-                <section key={shelf.key} className="space-y-2.5">
-                  <div className="flex items-center justify-between">
-                    <h2 className="text-sm sm:text-base font-extrabold text-white flex items-center gap-1.5">
-                      {sIdx === 0 && <Flame className="w-4 h-4 text-[#00D676]" />}
-                      <span>{shelf.title}</span>
-                    </h2>
-                    {shelf.targetRegion && (
-                      <button
-                        type="button"
-                        onClick={() => setRegion(shelf.targetRegion!)}
-                        className="text-xs font-semibold text-[#00D676] inline-flex items-center gap-0.5 hover:underline"
-                      >
-                        <span>সব দেখুন</span>
-                        <ChevronRight className="w-3.5 h-3.5" />
-                      </button>
-                    )}
-                  </div>
-                  <div className="flex gap-3 overflow-x-auto no-scrollbar pb-1">
-                    {shelf.items.map((movie) => renderPosterCard(movie, true))}
-                  </div>
-                </section>
-              ))}
-            </div>
-          )}
-
-          {/* Dense Poster Grid */}
-          <section className="space-y-3">
-            <h2 className="text-sm sm:text-base font-extrabold text-white">
-              {showWatchlistOnly
-                ? 'সংরক্ষিত তালিকা'
-                : activeQuery
-                  ? `"${activeQuery}" অনুসন্ধানের ফলাফল`
-                  : region === 'all' && genre === 'all'
-                    ? 'সব মুভি, নাটক ও সিরিজ'
-                    : `${REGION_TABS.find((r) => r.key === region)?.label || ''} ${
-                        genre !== 'all' ? `· ${GENRE_TABS.find((g) => g.key === genre)?.label || ''}` : ''
-                      }`}
-            </h2>
-            <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6 gap-x-3 gap-y-4">
-              {visibleMovies.map((movie) => renderPosterCard(movie, false))}
-            </div>
-          </section>
-
-          {!showWatchlistOnly && (
-            <div ref={sentinelRef} className="pt-2 pb-4 text-center">
-              <button
-                type="button"
-                onClick={() => void handleLoadMore()}
-                disabled={isLoadingMore}
-                className="min-h-[42px] px-5 py-2 rounded-xl bg-[#151A26] hover:bg-[#1E2536] border border-white/10 text-xs font-bold text-zinc-200 inline-flex items-center gap-2"
-              >
-                {isLoadingMore ? (
-                  <Loader2 className="w-4 h-4 animate-spin text-[#00D676]" />
-                ) : (
-                  <RefreshCw className="w-4 h-4 text-[#00D676]" />
-                )}
-                <span>আরও মুভি ও নাটক লোড করুন</span>
-              </button>
-            </div>
-          )}
-        </div>
-      )}
-
-      {/* মুভি হাউস Cinema Detail & Spotless Player Modal */}
-      {playingMovie && (
-        <div
-          data-testid="movie-theater-modal"
-          className="fixed inset-0 z-50 bg-[#0B0D14] text-zinc-100 flex flex-col overflow-hidden"
-        >
-          <header className="px-3 sm:px-5 py-2.5 bg-[#121622] border-b border-white/10 flex items-center justify-between gap-2 shrink-0">
-            <div className="flex items-center gap-2.5 min-w-0">
-              <button
-                type="button"
-                onClick={() => setPlayingMovie(null)}
-                className="min-w-[42px] min-h-[42px] rounded-xl bg-white/10 hover:bg-white/15 flex items-center justify-center"
-                aria-label="Close cinema player"
-              >
-                <ArrowLeft className="w-5 h-5" />
-              </button>
-              <div className="min-w-0">
-                <h2 className="text-sm sm:text-base font-bold text-white truncate">
-                  {playingMovie.title}
-                </h2>
-                <p className="text-[11px] text-zinc-400 truncate">
-                  {[playingMovie.regionLabel, playingMovie.genreLabel, playingMovie.typeLabel]
-                    .filter(Boolean)
-                    .join(' · ')}
-                </p>
-              </div>
-            </div>
-
-            <button
-              type="button"
-              onClick={() => toggleWatchlist(playingMovie)}
-              className={`min-h-[40px] px-3.5 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 shrink-0 ${
-                watchlistIds.has(playingMovie.id)
-                  ? 'bg-[#00D676] text-[#051B11]'
-                  : 'bg-white/10 hover:bg-white/15 text-white'
-              }`}
-            >
-              <Bookmark
-                className={`w-4 h-4 ${watchlistIds.has(playingMovie.id) ? 'fill-current' : ''}`}
-              />
-              <span>{watchlistIds.has(playingMovie.id) ? 'সংরক্ষিত' : 'তালিকায় রাখুন'}</span>
-            </button>
-          </header>
-
-          <div className="flex-1 overflow-y-auto">
-            <div className="max-w-5xl mx-auto p-3 sm:p-5 space-y-6">
-              {/* Spotless Theater Screen — ZERO overlay text, channel avatars, title, or settings icons */}
-              <div className="w-full aspect-video rounded-2xl overflow-hidden bg-black border border-white/10 shadow-2xl">
-                {playingMovie.youtubeId ? (
-                  <SpotlessYouTubeCinemaPlayer
-                    youtubeId={playingMovie.youtubeId}
-                    thumbnailUrl={playingMovie.thumbnailUrl}
-                  />
-                ) : playingMovie.embedUrl ? (
-                  <iframe
-                    key={playingMovie.embedUrl}
-                    src={playingMovie.embedUrl}
-                    title={playingMovie.title}
-                    className="w-full h-full border-0"
-                    allow="autoplay; fullscreen; picture-in-picture"
-                    allowFullScreen
-                  />
-                ) : playingMovie.videoUrl ? (
-                  <video
-                    key={playingMovie.videoUrl}
-                    src={playingMovie.videoUrl}
-                    poster={playingMovie.thumbnailUrl}
-                    controls
-                    controlsList="nodownload noplaybackrate"
-                    disablePictureInPicture
-                    autoPlay
-                    playsInline
-                    className="w-full h-full bg-black"
-                  />
-                ) : (
-                  <div className="w-full h-full flex items-center justify-center text-zinc-400 text-sm">
-                    ভিডিও প্লে করা যাচ্ছে না
-                  </div>
-                )}
-              </div>
-
-              {/* Clean Metadata Below Player */}
-              <div className="space-y-1.5">
-                <h2 className="text-lg sm:text-xl font-extrabold text-white">
-                  {playingMovie.title}
-                </h2>
-                {playingMovie.description && (
-                  <p className="text-xs text-zinc-400 leading-relaxed line-clamp-3">
-                    {playingMovie.description}
-                  </p>
-                )}
-              </div>
-
-              {/* Numbered Episodes Grid (Episode 1 included & highlighted properly) */}
-              {isLoadingDetail ? (
-                <div className="py-4 flex items-center gap-2 text-xs text-zinc-400">
-                  <Loader2 className="w-4 h-4 animate-spin text-[#00D676]" />
-                  <span>পর্ব ও সম্পর্কিত মুভি লোড হচ্ছে...</span>
-                </div>
-              ) : (
-                <>
-                  {episodesList.length > 0 && (
-                    <section className="space-y-3">
-                      <div className="flex items-center justify-between">
-                        <h3 className="text-sm font-extrabold text-white">পর্বসমূহ (Episodes)</h3>
-                        <span className="text-xs text-zinc-400">{episodesList.length}টি পর্ব</span>
-                      </div>
-
-                      <div className="flex flex-wrap gap-2">
-                        {episodesList.map((ep, idx) => {
-                          const selected = hasPlayingInEpisodes
-                            ? playingMovie.id === ep.id
-                            : idx === activeEpIndex;
-                          return (
-                            <button
-                              key={ep.id}
-                              type="button"
-                              onClick={() => void openMovieTheater(ep, true, idx)}
-                              title={ep.title}
-                              className={`min-w-[48px] h-[44px] px-3 rounded-xl font-bold text-xs transition-colors border ${
-                                selected
-                                  ? 'bg-[#00D676] text-[#051B11] border-[#00D676]'
-                                  : 'bg-[#151A26] hover:bg-[#1E2536] text-zinc-100 border-white/10'
-                              }`}
-                            >
-                              {idx + 1}
-                            </button>
-                          );
-                        })}
-                      </div>
-                    </section>
-                  )}
-
-                  {detailData.related.length > 0 && (
-                    <section className="space-y-3 pb-6">
-                      <h3 className="text-sm font-extrabold text-white">আরও দেখুন</h3>
-                      <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6 gap-x-3 gap-y-4">
-                        {detailData.related.map((rel) => renderPosterCard(rel, false))}
-                      </div>
-                    </section>
-                  )}
-                </>
               )}
             </div>
+          </section>
+          {browseHeaderBlock}
+        </>
+      ) : null}
+
+      {/* ================================================================= */}
+      {/* MOVIES & SERIES BROWSE CATALOG ALWAYS ACCESSIBLE BELOW PLAYER     */}
+      {/* ================================================================= */}
+      <main className="mx-auto max-w-7xl px-3 sm:px-6 pt-4">
+        {playingMovie && (
+          <h2 className="mb-3 text-sm sm:text-base font-extrabold text-[var(--text-primary)] tracking-tight">
+            {t('Browse More Movies & Series')}
+          </h2>
+        )}
+
+        {isLoading ? (
+          <div className="space-y-6">
+            {!playingMovie && (
+              <div className="h-[300px] sm:h-[400px] w-full animate-pulse rounded-2xl bg-[var(--bg-surface-alt)]" />
+            )}
+            <div className="grid grid-cols-2 gap-3 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6">
+              {Array.from({ length: 12 }).map((_, i) => (
+                <div key={i} className="space-y-2">
+                  <div className="aspect-[2/3] w-full animate-pulse rounded-xl bg-[var(--bg-surface-alt)]" />
+                  <div className="h-3.5 w-3/4 animate-pulse rounded bg-[var(--bg-surface-alt)]" />
+                </div>
+              ))}
+            </div>
           </div>
+        ) : displayMovies.length === 0 ? (
+          <div className="flex flex-col items-center justify-center rounded-2xl border border-[var(--border-subtle)] ml-glass-elevated py-16 text-center px-4">
+            <Film className="mb-2 h-8 w-8 text-[var(--text-muted)]" />
+            <p className="text-sm font-bold text-[var(--text-primary)]">{t('No movies found matching your filters')}</p>
+            <p className="mt-1 text-xs text-[var(--text-secondary)]">{t('Try another search or switch country/genre')}</p>
+          </div>
+        ) : showShelves ? (
+          <div className="space-y-8">
+            {/* Widescreen Cinema Hero Showcase */}
+            {activeHeroMovie && (
+              <section
+                aria-label={t('Featured Cinema')}
+                className="relative min-h-[310px] sm:min-h-[420px] w-full overflow-hidden rounded-2xl border border-[var(--border-subtle)] bg-zinc-950 shadow-2xl"
+              >
+                {(activeHeroMovie.backdropUrl || activeHeroMovie.thumbnailUrl) && (
+                  <img
+                    src={activeHeroMovie.backdropUrl || activeHeroMovie.thumbnailUrl}
+                    alt={activeHeroMovie.title}
+                    referrerPolicy="no-referrer"
+                    className="absolute inset-0 h-full w-full object-cover object-center transition-all duration-700"
+                  />
+                )}
+                <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/95 via-black/60 to-black/25" />
+                <div className="pointer-events-none absolute inset-0 bg-gradient-to-r from-black/95 via-black/65 to-transparent" />
+
+                <div className="relative z-10 flex min-h-[310px] sm:min-h-[420px] flex-col justify-end p-5 sm:p-8 md:p-10">
+                  <div className="max-w-2xl space-y-2.5 sm:space-y-3">
+                    <p className="inline-block rounded-md bg-[var(--accent-primary)] px-2.5 py-0.5 text-[11px] font-bold tracking-wide text-[var(--accent-primary-contrast)] shadow">
+                      {t('Featured Cinema')}
+                    </p>
+                    <h2
+                      className="text-2xl sm:text-4xl font-extrabold tracking-tight text-white leading-tight"
+                      style={{ textWrap: 'balance' }}
+                    >
+                      {activeHeroMovie.title}
+                    </h2>
+                    <div className="flex flex-wrap items-center gap-2 text-xs sm:text-sm text-zinc-200 tabular-nums">
+                      {activeHeroMovie.rating ? (
+                        <span className="inline-flex items-center gap-1 font-bold text-amber-300">
+                          <Star className="h-3.5 w-3.5 fill-amber-400 text-amber-400" />
+                          {activeHeroMovie.rating}
+                        </span>
+                      ) : null}
+                      {activeHeroMovie.rating && activeHeroMovie.year ? (
+                        <span aria-hidden="true">·</span>
+                      ) : null}
+                      {activeHeroMovie.year ? <span>{activeHeroMovie.year}</span> : null}
+                      {activeHeroMovie.typeLabel ? (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span>{activeHeroMovie.typeLabel}</span>
+                        </>
+                      ) : null}
+                      {activeHeroMovie.genres?.length ? (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span>{activeHeroMovie.genres.slice(0, 3).join(', ')}</span>
+                        </>
+                      ) : activeHeroMovie.genreLabel ? (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span>{activeHeroMovie.genreLabel}</span>
+                        </>
+                      ) : null}
+                    </div>
+                    {activeHeroMovie.description && (
+                      <p className="line-clamp-2 text-xs sm:text-sm leading-relaxed text-zinc-200 max-w-xl">
+                        {activeHeroMovie.description}
+                      </p>
+                    )}
+
+                    <div className="flex items-center gap-3 pt-1">
+                      <button
+                        type="button"
+                        onClick={() => void openTheater(activeHeroMovie)}
+                        className="inline-flex h-10 items-center gap-2 rounded-lg bg-[var(--accent-primary)] px-5 text-xs sm:text-sm font-bold text-[var(--accent-primary-contrast)] shadow-lg hover:opacity-90 active:scale-[0.98] transition-all cursor-pointer"
+                      >
+                        <Play className="h-4 w-4 fill-current" />
+                        <span>{t('Play Now')}</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => toggleWatchlist(activeHeroMovie)}
+                        className={`inline-flex h-10 items-center gap-2 rounded-lg border px-4 text-xs sm:text-sm font-semibold transition-colors cursor-pointer ${
+                          watchlistIds.has(activeHeroMovie.id)
+                            ? 'border-[var(--accent-primary)] bg-[var(--accent-primary)] text-[var(--accent-primary-contrast)]'
+                            : 'border-white/25 bg-black/55 text-white hover:bg-white/15 backdrop-blur-sm'
+                        }`}
+                      >
+                        <Bookmark
+                          className={`h-4 w-4 ${
+                            watchlistIds.has(activeHeroMovie.id) ? 'fill-current' : ''
+                          }`}
+                        />
+                        <span>
+                          {watchlistIds.has(activeHeroMovie.id) ? t('Saved') : t('Save')}
+                        </span>
+                      </button>
+                    </div>
+                  </div>
+
+                  {heroMovies.length > 1 && (
+                    <div className="mt-4 flex items-center justify-between gap-4">
+                      <div className="flex items-center gap-1.5">
+                        {heroMovies.map((hm, idx) => (
+                          <button
+                            key={hm.id}
+                            type="button"
+                            aria-label={hm.title}
+                            onClick={() => setHeroIndex(idx)}
+                            className={`h-1.5 rounded-full transition-all cursor-pointer ${
+                              idx === heroIndex % heroMovies.length
+                                ? 'w-7 bg-[var(--accent-primary)]'
+                                : 'w-2.5 bg-white/35 hover:bg-white/60'
+                            }`}
+                          />
+                        ))}
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          aria-label={t('Previous')}
+                          onClick={() =>
+                            setHeroIndex(
+                              (prev) => (prev - 1 + heroMovies.length) % heroMovies.length
+                            )
+                          }
+                          className="flex h-8 w-8 items-center justify-center rounded-lg border border-white/20 bg-black/60 text-white hover:bg-white/15 cursor-pointer"
+                        >
+                          <ChevronLeft className="h-4 w-4" />
+                        </button>
+                        <button
+                          type="button"
+                          aria-label={t('Next')}
+                          onClick={() =>
+                            setHeroIndex((prev) => (prev + 1) % heroMovies.length)
+                          }
+                          className="flex h-8 w-8 items-center justify-center rounded-lg border border-white/20 bg-black/60 text-white hover:bg-white/15 cursor-pointer"
+                        >
+                          <ChevronRight className="h-4 w-4" />
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </section>
+            )}
+
+            {/* Continue Watching Shelf (Persistent Timestamp Resume) */}
+            {continueWatchingList.length > 0 && (
+              <section>
+                <h2 className="mb-3 text-base sm:text-lg font-extrabold text-[var(--text-primary)] tracking-tight">
+                  {t('Continue Watching')}
+                </h2>
+                <div className="flex gap-3.5 overflow-x-auto no-scrollbar snap-x pb-1">
+                  {continueWatchingList.map((entry) => {
+                    const m = entry.movie;
+                    const pct =
+                      entry.duration > 0
+                        ? Math.max(5, Math.min(99, (entry.seconds / entry.duration) * 100))
+                        : 25;
+                    const watchedMin = Math.max(1, Math.round(entry.seconds / 60));
+                    return (
+                      <div
+                        key={`cw-${m.id}`}
+                        onClick={() => void openTheater(m)}
+                        className="group relative w-[210px] sm:w-[250px] shrink-0 snap-start cursor-pointer"
+                      >
+                        <div className="relative aspect-video w-full overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-alt)] group-hover:border-[var(--accent-primary-border)] transition-colors">
+                          {(m.backdropUrl || m.thumbnailUrl) && !failedThumbs[m.id] ? (
+                            <img
+                              src={m.backdropUrl || m.thumbnailUrl}
+                              alt={m.title}
+                              loading="lazy"
+                              referrerPolicy="no-referrer"
+                              className="h-full w-full object-cover transition-transform duration-500 group-hover:scale-105"
+                            />
+                          ) : (
+                            <div className="flex h-full w-full items-center justify-center bg-[var(--bg-surface-alt)]">
+                              <Film className="h-7 w-7 text-[var(--accent-primary)]" />
+                            </div>
+                          )}
+                          <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/80 via-black/15 to-transparent" />
+                          <div className="pointer-events-none absolute inset-0 flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity">
+                            <div className="flex h-10 w-10 items-center justify-center rounded-full bg-[var(--accent-primary)] text-[var(--accent-primary-contrast)] shadow-xl">
+                              <Play className="ml-0.5 h-4 w-4 fill-current" />
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            aria-label="Remove from Continue Watching"
+                            onClick={(e) => handleRemoveProgress(m.id, e)}
+                            className="absolute right-2 top-2 flex h-6 w-6 items-center justify-center rounded-md bg-black/75 text-zinc-200 opacity-0 group-hover:opacity-100 hover:bg-black hover:text-white transition-opacity cursor-pointer"
+                          >
+                            <X className="h-3.5 w-3.5" />
+                          </button>
+                          <div className="absolute inset-x-0 bottom-0 h-1 bg-white/25">
+                            <div
+                              className="h-full bg-[var(--accent-primary)]"
+                              style={{ width: `${pct}%` }}
+                            />
+                          </div>
+                        </div>
+                        <div className="mt-1.5 px-0.5">
+                          <h3 className="line-clamp-1 text-xs sm:text-sm font-semibold text-[var(--text-primary)] group-hover:text-[var(--accent-primary)] transition-colors">
+                            {m.title}
+                          </h3>
+                          <p className="text-[11px] text-[var(--text-secondary)] tabular-nums">
+                            {t('Resume')} · {watchedMin}m
+                          </p>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </section>
+            )}
+
+            {/* Ranked Top 10 Today Shelf */}
+            {topTenTrending.length > 0 && (
+              <section>
+                <h2 className="mb-3 text-base sm:text-lg font-extrabold text-[var(--text-primary)] tracking-tight">
+                  {t('Top 10 Today')}
+                </h2>
+                <div className="flex gap-4 overflow-x-auto no-scrollbar snap-x pb-1">
+                  {topTenTrending.map((m, idx) => (
+                    <div
+                      key={`top10-${m.id}`}
+                      className="flex shrink-0 snap-start items-end"
+                    >
+                      <span
+                        aria-hidden="true"
+                        className="select-none pr-1.5 text-[64px] sm:text-[82px] font-extrabold leading-[0.82] tracking-tighter text-[var(--text-primary)] opacity-20 tabular-nums"
+                      >
+                        {idx + 1}
+                      </span>
+                      <div className="w-[132px] sm:w-[156px]">
+                        {renderPosterCard(m)}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </section>
+            )}
+
+            {shelves.map((shelf) => (
+              <section key={shelf.id}>
+                <h2 className="mb-3 text-base sm:text-lg font-extrabold text-[var(--text-primary)] tracking-tight">
+                  {shelf.title}
+                </h2>
+                <div className="flex gap-3.5 overflow-x-auto no-scrollbar snap-x pb-1">
+                  {shelf.items.map((m) => (
+                    <div key={`${shelf.id}-${m.id}`} className="w-[140px] sm:w-[168px] shrink-0 snap-start">
+                      {renderPosterCard(m)}
+                    </div>
+                  ))}
+                </div>
+              </section>
+            ))}
+
+            <section>
+              <h2 className="mb-3 text-base sm:text-lg font-extrabold text-[var(--text-primary)] tracking-tight">
+                {t('Browse More Movies & Series')}
+              </h2>
+              <div className="grid grid-cols-2 gap-3.5 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6">
+                {displayMovies.map((m) => renderPosterCard(m))}
+              </div>
+            </section>
+          </div>
+        ) : (
+          <div className="grid grid-cols-2 gap-3.5 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6">
+            {displayMovies.map((m) => renderPosterCard(m))}
+          </div>
+        )}
+
+        <div ref={sentinelRef} className="h-10 w-full flex items-center justify-center mt-4">
+          {isLoadingMore && <Loader2 className="h-5 w-5 animate-spin text-[var(--accent-primary)]" />}
         </div>
-      )}
+      </main>
     </div>
   );
 };

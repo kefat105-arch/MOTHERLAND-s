@@ -41,40 +41,19 @@ import type {
   CustomObjectKind,
 } from './types';
 
-export const CUSTOM_GAMES_STORAGE_KEY = 'motherland_custom_games_v1';
+import {
+  CUSTOM_GAMES_STORAGE_KEY,
+  loadLocalCustomGames,
+  removeLocalCustomGame,
+  upsertLocalCustomGame,
+} from './customGamesStorage';
 
-export function loadLocalCustomGames(): CustomGameDefinition[] {
-  try {
-    const raw = localStorage.getItem(CUSTOM_GAMES_STORAGE_KEY);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? (parsed as CustomGameDefinition[]) : [];
-  } catch {
-    return [];
-  }
-}
-
-export function upsertLocalCustomGame(def: CustomGameDefinition): CustomGameDefinition[] {
-  const existing = loadLocalCustomGames();
-  const idx = existing.findIndex((g) => g.id === def.id);
-  const next = idx >= 0 ? existing.map((g, i) => (i === idx ? def : g)) : [def, ...existing];
-  try {
-    localStorage.setItem(CUSTOM_GAMES_STORAGE_KEY, JSON.stringify(next));
-  } catch {
-    // ignore storage quota failure
-  }
-  return next;
-}
-
-export function removeLocalCustomGame(id: string): CustomGameDefinition[] {
-  const next = loadLocalCustomGames().filter((g) => g.id !== id);
-  try {
-    localStorage.setItem(CUSTOM_GAMES_STORAGE_KEY, JSON.stringify(next));
-  } catch {
-    // ignore
-  }
-  return next;
-}
+export {
+  CUSTOM_GAMES_STORAGE_KEY,
+  loadLocalCustomGames,
+  removeLocalCustomGame,
+  upsertLocalCustomGame,
+};
 
 interface PaletteItemMeta {
   kind: CustomObjectKind;
@@ -647,7 +626,7 @@ export const GameCreatorStudio: React.FC<GameCreatorStudioProps> = ({
               গেম তৈরি করুন · 3D CREATOR STUDIO
             </h1>
             <p className="text-[11px] font-medium text-[var(--text-secondary)] truncate">
-              ম্যাপ ডিজাইন করুন, লাইভ থ্রিডি-তে দেখুন এবং ২৫ প্লেয়ার সার্ভারে প্রকাশ করুন
+              ম্যাপ ডিজাইন করুন, লাইভ থ্রিডি-তে দেখুন এবং ব্রাউজারে সরাসরি প্রকাশ করুন
             </p>
           </div>
         </div>

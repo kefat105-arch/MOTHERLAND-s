@@ -21,6 +21,7 @@ import { useBackHandler } from '../hooks/useBackNavigation';
 interface PlatformHubModalProps {
   isOpen: boolean;
   onClose: () => void;
+  isOwner?: boolean;
   adapters: PlatformAdapterInfo[];
   youtubeStatus: {
     configured: boolean;
@@ -35,6 +36,7 @@ interface PlatformHubModalProps {
 export const PlatformHubModal: React.FC<PlatformHubModalProps> = ({
   isOpen,
   onClose,
+  isOwner = false,
   adapters,
   youtubeStatus,
   onKeyUpdated,
@@ -85,13 +87,13 @@ export const PlatformHubModal: React.FC<PlatformHubModalProps> = ({
       onClick={onClose}
     >
       <div
-        className="w-full max-w-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] rounded-3xl shadow-2xl p-5 my-auto animate-in zoom-in-95 duration-150 space-y-4"
+        className="w-full max-w-xl ml-glass-elevated border border-amber-400/25 rounded-3xl shadow-2xl p-5 my-auto animate-in zoom-in-95 duration-150 space-y-4"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
-        <div className="flex items-center justify-between pb-3 border-b border-[var(--border-subtle)]">
+        <div className="flex items-center justify-between pb-3 border-b border-amber-400/25">
           <div className="flex items-center gap-2.5">
-            <div className="w-9 h-9 rounded-xl bg-gradient-to-tr from-[var(--accent-primary)] to-[var(--accent-gold)] p-0.5 flex items-center justify-center text-[var(--accent-primary-contrast)]">
+            <div className="w-9 h-9 rounded-xl ml-glass-icon flex items-center justify-center text-[var(--accent-primary)]">
               <Shield className="w-5 h-5 stroke-[2.25px]" />
             </div>
             <div>
@@ -101,14 +103,14 @@ export const PlatformHubModal: React.FC<PlatformHubModalProps> = ({
           </div>
           <button
             onClick={onClose}
-            className="w-10 h-10 rounded-xl flex items-center justify-center text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface-alt)]"
+            className="w-10 h-10 rounded-xl ml-glass-icon flex items-center justify-center text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
           >
             <X className="w-5 h-5" />
           </button>
         </div>
 
         {/* YouTube Data API v3 Primary Card */}
-        <div className="p-4 rounded-2xl bg-[var(--bg-surface-alt)] border border-[#FF0000]/20 space-y-3">
+        <div className="p-4 rounded-2xl ml-floating-tile border-[#FF0000]/25 space-y-3">
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-2">
               <div className="w-8 h-8 rounded-xl bg-[#FF0000] flex items-center justify-center text-white shadow-sm">
@@ -117,7 +119,7 @@ export const PlatformHubModal: React.FC<PlatformHubModalProps> = ({
               <div>
                 <span className="font-bold text-sm text-[var(--text-primary)]">YouTube Data API v3</span>
                 <span className="text-[10px] text-[var(--text-secondary)] block font-mono">
-                  Google Cloud Project: motherland-514304
+                  {isOwner ? 'Encrypted Owner Lock Vault Integration' : 'Server-Protected Integration'}
                 </span>
               </div>
             </div>
@@ -130,59 +132,67 @@ export const PlatformHubModal: React.FC<PlatformHubModalProps> = ({
               }`}
             >
               <Radio className="w-3 h-3 animate-pulse" />
-              <span>{youtubeStatus.configured && youtubeStatus.valid ? 'Active & Verified' : 'Action Required'}</span>
+              <span>{youtubeStatus.configured && youtubeStatus.valid ? 'Active & Verified' : 'Owner Vault Protected'}</span>
             </span>
           </div>
 
           <p className="text-xs text-[var(--text-secondary)] leading-relaxed">
-            {youtubeStatus.message ||
-              'YouTube Data API v3 powers natural video discovery, real view counts, real like statistics, and authentic comment threads.'}
+            {isOwner
+              ? youtubeStatus.message ||
+                'YouTube Data API v3 powers natural video discovery, real view counts, real like statistics, and authentic comment threads.'
+              : 'All platform API keys and system credentials are encrypted and managed strictly by the platform Owner.'}
           </p>
 
-          {/* Secure Key Input Section */}
-          <form onSubmit={handleSaveAndTestKey} className="pt-2 border-t border-[var(--border-subtle)] space-y-2">
-            <div className="flex items-center justify-between text-xs">
-              <span className="font-semibold text-[var(--text-primary)] flex items-center gap-1">
-                <Key className="w-3.5 h-3.5 text-[var(--accent-primary)]" />
-                <span>Configure Existing Fixed YouTube API Key</span>
-              </span>
-              <span className="text-[10px] text-[var(--text-muted)]">Stored securely in server memory</span>
-            </div>
-
-            <div className="flex items-center gap-2">
-              <div className="relative flex-1">
-                <input
-                  type="password"
-                  placeholder="Paste your existing YouTube Data API v3 Key (e.g. AIzaSy...)"
-                  value={apiKeyInput}
-                  onChange={(e) => setApiKeyInput(e.target.value)}
-                  className="w-full bg-[var(--bg-surface)] border border-[var(--border-subtle)] rounded-xl px-3 py-2 text-xs text-[var(--text-primary)] placeholder-[var(--text-muted)] focus:outline-none focus:border-[#FF0000]/50 font-mono"
-                />
-                <Lock className="w-3.5 h-3.5 text-[var(--text-muted)] absolute right-3 top-2.5" />
+          {isOwner ? (
+            <form onSubmit={handleSaveAndTestKey} className="pt-2 border-t border-[var(--border-subtle)] space-y-2">
+              <div className="flex items-center justify-between text-xs">
+                <span className="font-semibold text-[var(--text-primary)] flex items-center gap-1">
+                  <Key className="w-3.5 h-3.5 text-[var(--accent-primary)]" />
+                  <span>Lock YouTube Data API Key in Owner Vault</span>
+                </span>
+                <span className="text-[10px] text-[var(--text-muted)]">AES-256-GCM Encrypted Lock File</span>
               </div>
-              <button
-                type="submit"
-                disabled={isTestingKey || !apiKeyInput.trim()}
-                className="min-h-[38px] px-4 py-2 rounded-xl bg-[#FF0000] hover:bg-red-700 text-white text-xs font-bold disabled:opacity-40 transition-colors flex items-center gap-1.5 flex-shrink-0"
-              >
-                {isTestingKey ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <CheckCircle2 className="w-3.5 h-3.5" />}
-                <span>Activate Key</span>
-              </button>
-            </div>
 
-            {testResult && (
-              <div
-                className={`p-2.5 rounded-xl text-xs flex items-center gap-2 animate-in fade-in ${
-                  testResult.success
-                    ? 'bg-[var(--accent-primary-soft)] border border-[var(--accent-primary-border)] text-[var(--accent-primary)]'
-                    : 'bg-[var(--danger-soft)] border border-[var(--danger)]/30 text-[var(--danger)]'
-                }`}
-              >
-                {testResult.success ? <CheckCircle2 className="w-4 h-4" /> : <AlertCircle className="w-4 h-4" />}
-                <span>{testResult.message}</span>
+              <div className="flex items-center gap-2">
+                <div className="relative flex-1">
+                  <input
+                    type="password"
+                    placeholder="Paste YouTube Data API v3 Key..."
+                    value={apiKeyInput}
+                    onChange={(e) => setApiKeyInput(e.target.value)}
+                    className="w-full bg-[var(--bg-surface)] border border-[var(--border-subtle)] rounded-xl px-3 py-2 text-xs text-[var(--text-primary)] placeholder-[var(--text-muted)] focus:outline-none focus:border-[#FF0000]/50 font-mono"
+                  />
+                  <Lock className="w-3.5 h-3.5 text-[var(--text-muted)] absolute right-3 top-2.5" />
+                </div>
+                <button
+                  type="submit"
+                  disabled={isTestingKey || !apiKeyInput.trim()}
+                  className="min-h-[38px] px-4 py-2 rounded-xl bg-[#FF0000] hover:bg-red-700 text-white text-xs font-bold disabled:opacity-40 transition-colors flex items-center gap-1.5 flex-shrink-0"
+                >
+                  {isTestingKey ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <CheckCircle2 className="w-3.5 h-3.5" />}
+                  <span>Lock &amp; Activate</span>
+                </button>
               </div>
-            )}
-          </form>
+
+              {testResult && (
+                <div
+                  className={`p-2.5 rounded-xl text-xs flex items-center gap-2 animate-in fade-in ${
+                    testResult.success
+                      ? 'bg-[var(--accent-primary-soft)] border border-[var(--accent-primary-border)] text-[var(--accent-primary)]'
+                      : 'bg-[var(--danger-soft)] border border-[var(--danger)]/30 text-[var(--danger)]'
+                  }`}
+                >
+                  {testResult.success ? <CheckCircle2 className="w-4 h-4" /> : <AlertCircle className="w-4 h-4" />}
+                  <span>{testResult.message}</span>
+                </div>
+              )}
+            </form>
+          ) : (
+            <div className="pt-2 border-t border-[var(--border-subtle)] flex items-center gap-2 text-xs text-[var(--accent-gold)] font-semibold">
+              <Lock className="w-4 h-4 shrink-0" />
+              <span>Owner authorization required to view or update API credentials.</span>
+            </div>
+          )}
         </div>
 
         {/* Other Platform Adapters Grid */}
@@ -194,7 +204,7 @@ export const PlatformHubModal: React.FC<PlatformHubModalProps> = ({
             {adapters.map((adapter) => (
               <div
                 key={adapter.platform}
-                className="p-3 rounded-2xl bg-[var(--bg-surface-alt)] border border-[var(--border-subtle)] flex items-center justify-between text-xs"
+                className="p-3 rounded-2xl ml-floating-tile flex items-center justify-between text-xs"
               >
                 <div className="flex items-center gap-3">
                   <div
@@ -225,18 +235,17 @@ export const PlatformHubModal: React.FC<PlatformHubModalProps> = ({
           </div>
         </div>
 
-        {/* Help Note on Secret Configuration */}
-        <div className="p-3 rounded-2xl bg-[var(--bg-surface-alt)] border border-[var(--border-subtle)] text-[11px] text-[var(--text-secondary)] space-y-1">
-          <div className="flex items-center gap-1.5 font-bold text-[var(--text-primary)]">
-            <HelpCircle className="w-3.5 h-3.5 text-[var(--accent-gold)]" />
-            <span>Where to configure credentials in AI Studio:</span>
+        {isOwner && (
+          <div className="p-3 rounded-2xl ml-floating-tile text-[11px] text-[var(--text-secondary)] space-y-1">
+            <div className="flex items-center gap-1.5 font-bold text-[var(--text-primary)]">
+              <HelpCircle className="w-3.5 h-3.5 text-[var(--accent-gold)]" />
+              <span>Owner Encrypted Lock Vault:</span>
+            </div>
+            <p>
+              Keys saved here are encrypted with AES-256-GCM inside the server-only lock file and never exposed to browsers, non-owners, or search bots.
+            </p>
           </div>
-          <p>
-            You can either enter your fixed key above (it will be activated in server memory immediately) or add{' '}
-            <code className="text-[var(--accent-primary)] bg-[var(--bg-surface)] px-1 rounded">YOUTUBE_API_KEY</code> in the project's
-            environment settings.
-          </p>
-        </div>
+        )}
       </div>
     </div>
   );

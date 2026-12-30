@@ -194,8 +194,8 @@ export const GroupInfoDrawer: React.FC<GroupInfoDrawerProps> = ({
   };
 
   return (
-    <div className="w-full sm:w-80 lg:w-96 border-l border-[var(--ml-border)] bg-[var(--ml-surface)] flex flex-col h-full shrink-0">
-      <div className="px-4 py-3 border-b border-[var(--ml-border)] flex items-center justify-between">
+    <div className="w-full sm:w-80 lg:w-96 border-l border-amber-400/25 ml-glass-elevated flex flex-col h-full shrink-0">
+      <div className="px-4 py-3 border-b border-amber-400/25 flex items-center justify-between">
         <h3 className="font-display font-bold text-sm text-[var(--ml-text-primary)]">
           {isGroup ? 'Group Details' : 'Chat Details & Safety'}
         </h3>
@@ -203,14 +203,14 @@ export const GroupInfoDrawer: React.FC<GroupInfoDrawerProps> = ({
           type="button"
           onClick={onClose}
           aria-label="Close details panel"
-          className="w-9 h-9 rounded-xl flex items-center justify-center text-[var(--ml-text-secondary)] hover:bg-[var(--ml-surface-soft)] cursor-pointer"
+          className="w-9 h-9 rounded-xl ml-glass-icon flex items-center justify-center text-[var(--ml-text-secondary)] cursor-pointer"
         >
           <X className="w-4 h-4" />
         </button>
       </div>
 
       {/* Sub-navigation Tabs */}
-      <div className="px-3 pt-2.5 pb-1 flex gap-1.5 border-b border-[var(--ml-border)]">
+      <div className="px-3 pt-2.5 pb-1 flex gap-1.5 border-b border-amber-400/20">
         {[
           { id: 'info', label: 'Controls' },
           { id: 'media', label: `Media (${mediaItems.length})` },
@@ -223,7 +223,7 @@ export const GroupInfoDrawer: React.FC<GroupInfoDrawerProps> = ({
             className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer ${
               tab === t.id
                 ? 'bg-[var(--ml-accent-teal)] text-white'
-                : 'text-[var(--ml-text-secondary)] hover:bg-[var(--ml-surface-soft)]'
+                : 'ml-glass-chip text-[var(--ml-text-secondary)]'
             }`}
           >
             {t.label}
@@ -293,7 +293,7 @@ export const GroupInfoDrawer: React.FC<GroupInfoDrawerProps> = ({
               <button
                 type="button"
                 onClick={() => handleUpdateSetting({ isMuted: !conversation.isMuted })}
-                className="min-h-[46px] px-2 py-2 rounded-xl bg-[var(--ml-surface-soft)] hover:border-[var(--ml-accent-teal)] border border-[var(--ml-border)] flex flex-col items-center justify-center gap-1 text-[11px] font-semibold text-[var(--ml-text-primary)] cursor-pointer"
+                className="min-h-[46px] px-2 py-2 rounded-xl ml-floating-tile flex flex-col items-center justify-center gap-1 text-[11px] font-semibold text-[var(--ml-text-primary)] cursor-pointer"
               >
                 {conversation.isMuted ? <BellOff className="w-4 h-4 text-amber-400" /> : <Bell className="w-4 h-4" />}
                 {conversation.isMuted ? 'Unmute' : 'Mute'}
@@ -301,7 +301,7 @@ export const GroupInfoDrawer: React.FC<GroupInfoDrawerProps> = ({
               <button
                 type="button"
                 onClick={() => handleUpdateSetting({ isPinned: !conversation.isPinned })}
-                className="min-h-[46px] px-2 py-2 rounded-xl bg-[var(--ml-surface-soft)] hover:border-[var(--ml-accent-teal)] border border-[var(--ml-border)] flex flex-col items-center justify-center gap-1 text-[11px] font-semibold text-[var(--ml-text-primary)] cursor-pointer"
+                className="min-h-[46px] px-2 py-2 rounded-xl ml-floating-tile flex flex-col items-center justify-center gap-1 text-[11px] font-semibold text-[var(--ml-text-primary)] cursor-pointer"
               >
                 <Pin className={`w-4 h-4 ${conversation.isPinned ? 'text-[var(--ml-accent-gold)]' : ''}`} />
                 {conversation.isPinned ? 'Unpin' : 'Pin'}
@@ -309,7 +309,7 @@ export const GroupInfoDrawer: React.FC<GroupInfoDrawerProps> = ({
               <button
                 type="button"
                 onClick={() => handleUpdateSetting({ isArchived: !conversation.isArchived })}
-                className="min-h-[46px] px-2 py-2 rounded-xl bg-[var(--ml-surface-soft)] hover:border-[var(--ml-accent-teal)] border border-[var(--ml-border)] flex flex-col items-center justify-center gap-1 text-[11px] font-semibold text-[var(--ml-text-primary)] cursor-pointer"
+                className="min-h-[46px] px-2 py-2 rounded-xl ml-floating-tile flex flex-col items-center justify-center gap-1 text-[11px] font-semibold text-[var(--ml-text-primary)] cursor-pointer"
               >
                 <Archive className={`w-4 h-4 ${conversation.isArchived ? 'text-[var(--ml-accent-teal)]' : ''}`} />
                 {conversation.isArchived ? 'Unarchive' : 'Archive'}
@@ -317,7 +317,7 @@ export const GroupInfoDrawer: React.FC<GroupInfoDrawerProps> = ({
             </div>
 
             {/* Disappearing Messages */}
-            <div className="p-3 rounded-2xl bg-[var(--ml-surface-soft)] border border-[var(--ml-border)] space-y-2">
+            <div className="p-3 rounded-2xl ml-floating-tile space-y-2">
               <div className="flex items-center gap-2">
                 <Clock className="w-4 h-4 text-[var(--ml-accent-teal)]" />
                 <span className="text-xs font-bold text-[var(--ml-text-primary)]">Disappearing Messages</span>
@@ -428,7 +428,7 @@ export const GroupInfoDrawer: React.FC<GroupInfoDrawerProps> = ({
                     return (
                       <div
                         key={member.id}
-                        className="flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl bg-[var(--ml-surface-soft)]"
+                        className="flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl ml-floating-tile"
                       >
                         <div className="flex items-center gap-2.5 min-w-0">
                           {member.avatar ? (
@@ -455,7 +455,7 @@ export const GroupInfoDrawer: React.FC<GroupInfoDrawerProps> = ({
                                 type="button"
                                 title={memberIsAdmin ? 'Demote admin' : 'Make admin'}
                                 onClick={() => handleToggleAdmin(member.id, Boolean(memberIsAdmin))}
-                                className="w-7 h-7 rounded-lg hover:bg-[var(--ml-surface)] flex items-center justify-center text-[var(--ml-accent-gold)] cursor-pointer"
+                                className="w-7 h-7 rounded-lg ml-glass-icon flex items-center justify-center text-[var(--ml-accent-gold)] cursor-pointer"
                               >
                                 <Shield className="w-3.5 h-3.5" />
                               </button>
@@ -464,7 +464,7 @@ export const GroupInfoDrawer: React.FC<GroupInfoDrawerProps> = ({
                               type="button"
                               title="Remove from group"
                               onClick={() => handleRemoveMember(member.id)}
-                              className="w-7 h-7 rounded-lg hover:bg-red-500/15 flex items-center justify-center text-red-400 cursor-pointer"
+                              className="w-7 h-7 rounded-lg ml-glass-icon hover:bg-red-500/15 flex items-center justify-center text-red-400 cursor-pointer"
                             >
                               <UserMinus className="w-3.5 h-3.5" />
                             </button>
@@ -596,7 +596,7 @@ export const GroupInfoDrawer: React.FC<GroupInfoDrawerProps> = ({
                   href={lk.url}
                   target="_blank"
                   rel="noreferrer"
-                  className="block p-3 rounded-xl border border-[var(--ml-border)] bg-[var(--ml-surface-soft)] hover:border-[var(--ml-accent-teal)]"
+                  className="block p-3 rounded-xl ml-floating-tile hover:border-amber-400/50"
                 >
                   <p className="text-xs font-semibold text-[var(--ml-accent-teal)] truncate">{lk.url}</p>
                   <p className="text-[11px] text-[var(--ml-text-muted)] mt-0.5">{lk.senderName}</p>

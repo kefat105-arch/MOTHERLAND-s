@@ -464,10 +464,16 @@ export const SocialAppsViewer: React.FC<SocialAppsViewerProps> = ({
                               <p className="text-[11px] font-bold text-[var(--text-primary)]">
                                 {c.authorDisplayName}
                               </p>
-                              <div
-                                className="text-xs text-[var(--text-secondary)] mt-0.5 break-words"
-                                dangerouslySetInnerHTML={{ __html: c.textDisplay }}
-                              />
+                              <div className="text-xs text-[var(--text-secondary)] mt-0.5 break-words whitespace-pre-line">
+                                {String(c.textDisplay || '')
+                                  .replace(/<br\s*\/?>/gi, '\n')
+                                  .replace(/<[^>]+>/g, '')
+                                  .replace(/&amp;/g, '&')
+                                  .replace(/&lt;/g, '<')
+                                  .replace(/&gt;/g, '>')
+                                  .replace(/&quot;/g, '"')
+                                  .replace(/&#39;/g, "'")}
+                              </div>
                             </div>
                           </div>
                         ))}

@@ -301,7 +301,7 @@ export const HelperBdDownloader: React.FC = () => {
 
         <p
           data-testid="helper-bd-caption"
-          className="w-full text-xs font-bold leading-snug text-[var(--text-primary)] bg-[var(--bg-surface-alt)] border border-[var(--border-subtle)] rounded-xl px-3 py-2"
+          className="w-full text-xs font-bold leading-snug text-[var(--text-primary)] ml-floating-tile rounded-xl px-3 py-2"
         >
           TikTok Instagram Facebook YouTube and all social media video download for without watermark
         </p>
@@ -313,7 +313,7 @@ export const HelperBdDownloader: React.FC = () => {
           e.preventDefault();
           void runSearch();
         }}
-        className="w-full ml-glass rounded-2xl p-2 border border-[var(--accent-primary-border)] shadow-lg"
+        className="w-full ml-glass rounded-2xl p-2 border border-amber-400/35 shadow-lg"
       >
         <div className="flex items-center gap-1.5 w-full">
           <div className="flex items-center gap-2 flex-1 min-w-0 px-2.5 py-2 rounded-xl bg-[var(--bg-surface-alt)] border border-[var(--border-subtle)] focus-within:border-[var(--accent-primary)]">
@@ -337,7 +337,7 @@ export const HelperBdDownloader: React.FC = () => {
                   setErrorMsg('');
                   setStatusFeedback('');
                 }}
-                className="p-1 text-[var(--text-muted)] hover:text-[var(--text-primary)] shrink-0"
+                className="w-7 h-7 rounded-lg ml-glass-icon flex items-center justify-center text-[var(--text-muted)] hover:text-[var(--text-primary)] shrink-0"
                 aria-label="Clear Helper BD search"
               >
                 <X className="w-3.5 h-3.5" />
@@ -352,7 +352,7 @@ export const HelperBdDownloader: React.FC = () => {
             className={`min-h-[42px] w-10 rounded-xl flex items-center justify-center border transition-colors shrink-0 cursor-pointer ${
               isListening
                 ? 'bg-rose-600 text-white border-rose-400 animate-pulse'
-                : 'bg-[var(--bg-surface-alt)] text-[var(--text-primary)] border-[var(--border-subtle)] hover:border-[var(--accent-primary)]'
+                : 'ml-glass-icon text-[var(--text-primary)] hover:border-amber-400/50'
             }`}
             title="Voice Search (Helper BD)"
             aria-label="Voice search"
@@ -403,7 +403,7 @@ export const HelperBdDownloader: React.FC = () => {
               <div
                 key={item.id}
                 data-testid={`helper-bd-result-${item.id}`}
-                className="ml-glass rounded-2xl p-3 space-y-2.5 border border-[var(--border-subtle)]"
+                className="ml-glass ml-floating-tile rounded-2xl p-3 space-y-2.5"
               >
                 <div className="flex gap-3 items-start">
                   <div className="relative w-24 h-16 rounded-xl overflow-hidden bg-black shrink-0 border border-[var(--border-subtle)]">
@@ -473,7 +473,7 @@ export const HelperBdDownloader: React.FC = () => {
                       if (resolved) setPreviewItemId(item.id);
                     }}
                     disabled={isBusy}
-                    className="min-h-[36px] px-3 py-1.5 rounded-xl bg-[var(--bg-surface-alt)] hover:border-[var(--accent-primary)] border border-[var(--border-subtle)] text-xs font-bold text-[var(--text-primary)] flex items-center gap-1.5 cursor-pointer"
+                    className="min-h-[36px] px-3 py-1.5 rounded-xl ml-glass-chip hover:border-amber-400/50 text-xs font-bold text-[var(--text-primary)] flex items-center gap-1.5 cursor-pointer"
                   >
                     {isPreviewOpen ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5 fill-current" />}
                     <span>{isPreviewOpen ? 'Close' : 'Watch'}</span>
@@ -520,7 +520,7 @@ export const HelperBdDownloader: React.FC = () => {
                         type="button"
                         onClick={() => void triggerFileDownload(item, fmt)}
                         disabled={Boolean(downloadingId)}
-                        className="px-2.5 py-1 rounded-lg bg-[var(--bg-surface-alt)] hover:bg-[var(--accent-primary-soft)] border border-[var(--border-subtle)] text-[10px] font-bold text-[var(--text-secondary)] hover:text-[var(--accent-primary)] flex items-center gap-1 cursor-pointer"
+                        className="px-2.5 py-1 rounded-lg ml-glass-chip text-[10px] font-bold text-[var(--text-secondary)] hover:text-[var(--accent-primary)] flex items-center gap-1 cursor-pointer"
                       >
                         <Download className="w-3 h-3" />
                         <span>{fmt.label}</span>

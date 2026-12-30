@@ -27,6 +27,7 @@ import type { RealtimeEvent } from '../../../hooks/useRealtime';
 import type { UserProfile } from '../../../types';
 import type { VoiceRoomFullState } from '../../../types/gameCenter';
 import type { PlayerPopupSeed } from './PlayerProfileModal';
+import { ensureOneTimeMicrophone, releaseMicrophoneStream } from '../../../utils/permissionManager';
 
 interface VoiceRoomStageProps {
   initialRoom: VoiceRoomFullState;
@@ -165,12 +166,16 @@ export const VoiceRoomStage: React.FC<VoiceRoomStageProps> = ({
         return;
       }
       try {
-        const stream = await navigator.mediaDevices.getUserMedia({
-          audio: { echoCancellation: true, noiseSuppression: true },
-          video: false,
+        const stream = await ensureOneTimeMicrophone({
+          explicit: false,
+          constraints: { echoCancellation: true, noiseSuppression: true },
         });
+        if (!stream) {
+          setMicStatusNote('মাইক্রোফোনের অনুমতি দিলে ভয়েস রুম চালু হবে (একবার Allow করলেই হবে)।');
+          return;
+        }
         if (cancelled) {
-          stream.getTracks().forEach((t) => t.stop());
+          releaseMicrophoneStream(stream);
           return;
         }
         localStreamRef.current = stream;

@@ -19,9 +19,10 @@ export function buildYouTubeEmbedUrl(
     loop?: boolean;
     mute?: boolean;
     nocookie?: boolean;
+    startSeconds?: number;
   } = {}
 ): string {
-  const { autoplay = true, controls = true, loop = false, mute = false, nocookie = false } = options;
+  const { autoplay = true, controls = true, loop = false, mute = false, nocookie = false, startSeconds } = options;
   const origin = typeof window !== 'undefined' ? window.location.origin : '';
   const params = new URLSearchParams({
     autoplay: autoplay ? '1' : '0',
@@ -35,6 +36,9 @@ export function buildYouTubeEmbedUrl(
   });
   if (origin) {
     params.set('origin', origin);
+  }
+  if (startSeconds && startSeconds > 0) {
+    params.set('start', String(Math.floor(startSeconds)));
   }
   if (loop && videoId) {
     params.set('loop', '1');

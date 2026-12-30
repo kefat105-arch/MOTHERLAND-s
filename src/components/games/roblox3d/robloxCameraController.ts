@@ -18,6 +18,7 @@ export class RobloxCameraController {
   public targetDistance = 9.2;
   public currentDistance = 9.2;
   public sensitivity = 1.0;
+  public isRotated90 = false;
 
   private readonly minDistance = 0;
   private readonly maxDistance = 20;
@@ -30,6 +31,10 @@ export class RobloxCameraController {
 
   public setSensitivity(mult: number): void {
     this.sensitivity = THREE.MathUtils.clamp(mult, 0.4, 2.2);
+  }
+
+  public setRotated90(rotated: boolean): void {
+    this.isRotated90 = rotated;
   }
 
   public attach(el: HTMLElement): () => void {
@@ -54,8 +59,10 @@ export class RobloxCameraController {
     const onPointerMove = (e: PointerEvent) => {
       const prev = this.activePointers.get(e.pointerId);
       if (!prev) return;
-      const dx = e.clientX - prev.x;
-      const dy = e.clientY - prev.y;
+      const rawDx = e.clientX - prev.x;
+      const rawDy = e.clientY - prev.y;
+      const dx = this.isRotated90 ? rawDy : rawDx;
+      const dy = this.isRotated90 ? -rawDx : rawDy;
       this.activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
 
       if (this.activePointers.size >= 2) {

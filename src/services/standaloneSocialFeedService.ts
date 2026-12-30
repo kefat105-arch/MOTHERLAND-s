@@ -9,7 +9,12 @@ import type { PlatformSource, Post, SearchAccountResult, Story } from '../types'
 import { directMetaSocialService } from './directMetaSocialService';
 import { directTikTokService } from './directTikTokService';
 import { directChineseSocialService } from './directChineseSocialService';
-import { isAppOnline, isMotherlandServerAvailable } from './offlineVideoEngine';
+import { isAppOnline } from './offlineVideoEngine';
+import {
+  computeCountryAndHubScore,
+  distributeFeedByCountryRule,
+  getStoredUserCountry,
+} from './countryCatalog';
 import {
   filterPlayableVideos,
   isNonPlayableMediaUrl,
@@ -29,11 +34,10 @@ export interface StandaloneSocialCreator {
 export function unwrapDirectMediaUrl(rawUrl?: string): string {
   if (!rawUrl || typeof rawUrl !== 'string') return '';
   if (rawUrl.startsWith('/api/helper-bd/stream?') || rawUrl.startsWith('/api/helper-bd/image?')) {
-    // Bilibili CDNs strictly require server-side Referer: https://www.bilibili.com/ header; never unwrap them
+    // Bilibili CDNs strictly require server-side Referer header; keep those wrapped
     if (/(bilivideo|hdslb|bilibili)/i.test(rawUrl)) {
       return rawUrl;
     }
-    if (isMotherlandServerAvailable()) return rawUrl;
     try {
       const qs = rawUrl.split('?')[1] || '';
       const target = new URLSearchParams(qs).get('url');
@@ -98,6 +102,8 @@ export const standaloneSocialFeedService = {
       excludeIds?: Set<string>;
       minDurationSec?: number;
       maxDurationSec?: number;
+      sourceFilter?: 'bilibili' | 'tiktok' | 'instagram' | 'facebook';
+      query?: string;
     }
   ): Promise<{
     posts: Post[];
@@ -109,42 +115,62 @@ export const standaloneSocialFeedService = {
     }
 
     const bucket = options?.bucket;
-    const maxDurOpt = options?.maxDurationSec ?? (bucket === 'home' || bucket === 'shorts' ? 120 : undefined);
+    const sourceFilter = options?.sourceFilter;
+    const queryLower = String(options?.query || '').trim().toLowerCase();
+    const maxDurOpt = options?.maxDurationSec ?? (!sourceFilter && (bucket === 'home' || bucket === 'shorts') ? 120 : undefined);
     const [tkRes, metaRes, cnRes] = await Promise.all([
-      directTikTokService
-        .getDirectTikTokMixedFeed({
-          page,
-          pageSize: Math.max(8, Math.ceil(pageSize * 0.75)),
-          signal,
-          excludeIds: options?.excludeIds,
-          minDurationSec: options?.minDurationSec,
-          maxDurationSec: maxDurOpt,
-        })
-        .catch(() => ({ posts: [] as Post[], creators: [], hasMore: false })),
-      directMetaSocialService
-        .getCachedMixedFeed({
-          page,
-          pageSize: Math.max(10, Math.ceil(pageSize * 0.85)),
-          excludeIds: options?.excludeIds,
-          minDurationSec: options?.minDurationSec,
-          maxDurationSec: maxDurOpt,
-        })
-        .catch(() => ({ posts: [] as Post[], creators: [], hasMore: false })),
-      directChineseSocialService
-        .getCachedMixedFeed({
-          page,
-          pageSize: Math.max(8, Math.ceil(pageSize * 0.75)),
-          excludeIds: options?.excludeIds,
-          minDurationSec: options?.minDurationSec,
-          maxDurationSec: maxDurOpt,
-        })
-        .catch(() => ({ posts: [] as Post[], creators: [], hasMore: false })),
+      !sourceFilter || sourceFilter === 'tiktok'
+        ? directTikTokService
+            .getDirectTikTokMixedFeed({
+              page,
+              pageSize: sourceFilter ? Math.max(12, pageSize) : Math.max(8, Math.ceil(pageSize * 0.75)),
+              signal,
+              excludeIds: options?.excludeIds,
+              minDurationSec: options?.minDurationSec,
+              maxDurationSec: maxDurOpt,
+            })
+            .catch(() => ({ posts: [] as Post[], creators: [], hasMore: false }))
+        : Promise.resolve({ posts: [] as Post[], creators: [], hasMore: false }),
+      !sourceFilter || sourceFilter === 'instagram' || sourceFilter === 'facebook'
+        ? directMetaSocialService
+            .getCachedMixedFeed({
+              page,
+              pageSize: sourceFilter ? Math.max(14, pageSize) : Math.max(10, Math.ceil(pageSize * 0.85)),
+              excludeIds: options?.excludeIds,
+              minDurationSec: options?.minDurationSec,
+              maxDurationSec: maxDurOpt,
+            })
+            .catch(() => ({ posts: [] as Post[], creators: [], hasMore: false }))
+        : Promise.resolve({ posts: [] as Post[], creators: [], hasMore: false }),
+      !sourceFilter || sourceFilter === 'bilibili'
+        ? directChineseSocialService
+            .getCachedMixedFeed({
+              page,
+              pageSize: sourceFilter ? Math.max(12, pageSize) : Math.max(8, Math.ceil(pageSize * 0.75)),
+              excludeIds: options?.excludeIds,
+              minDurationSec: options?.minDurationSec,
+              maxDurationSec: maxDurOpt,
+            })
+            .catch(() => ({ posts: [] as Post[], creators: [], hasMore: false }))
+        : Promise.resolve({ posts: [] as Post[], creators: [], hasMore: false }),
     ]);
 
+    const queryTokens = queryLower
+      .split(/\s+/)
+      .map((t) => t.trim())
+      .filter((t) => t.length >= 2);
+
     const filterLane = (list: Post[]) => {
-      if (bucket !== 'home' && bucket !== 'shorts') return list;
+      const qFiltered = queryLower
+        ? list.filter((p) => {
+            const hay = `${p.content || ''} ${p.author?.displayName || ''} ${p.author?.username || ''} ${(p.hashtags || []).join(' ')} ${p.categoryLabel || ''}`.toLowerCase();
+            if (hay.includes(queryLower)) return true;
+            return queryTokens.length > 0 && queryTokens.every((t) => hay.includes(t));
+          })
+        : list;
+      if (sourceFilter || (bucket !== 'home' && bucket !== 'shorts')) return qFiltered;
       const want = bucket === 'home' ? 0 : 1;
-      return list.filter((p) => {
+      return qFiltered.filter((p) => {
         const s = String(p.externalId || p.id);
         let h = 2166136261;
         for (let i = 0; i < s.length; i++) {
@@ -155,16 +181,54 @@ export const standaloneSocialFeedService = {
       });
     };
 
-    const tkList = filterLane(filterPlayableVideos((tkRes.posts || []).map(normalizePostForBrowser)));
-    const igList = filterLane(
-      filterPlayableVideos(
-        (metaRes.posts || []).filter((p) => p.source === 'instagram').map(normalizePostForBrowser)
-      )
+    const rankPlatform98 = (list: Post[], src: 'tiktok' | 'instagram' | 'facebook' | 'bilibili') => {
+      if (list.length <= 1) return list;
+      const country = getStoredUserCountry();
+      if (src === 'bilibili' && country !== 'CN') return list;
+      return distributeFeedByCountryRule(
+        list.map((item, idx) => ({
+          item,
+          id: String(item.externalId || item.id),
+          categoryId: item.categoryId,
+          creatorId: item.author?.id,
+          countryCode: item.countryCode,
+          language: item.language,
+          text: `${item.content || ''} ${(item.hashtags || []).join(' ')} ${item.author?.displayName || ''} ${item.author?.username || ''}`,
+          source: item.source,
+          score:
+            computeCountryAndHubScore({
+              selectedCountry: country,
+              itemCountryCode: item.countryCode,
+              language: item.language,
+              text: `${item.content || ''} ${(item.hashtags || []).join(' ')} ${item.author?.displayName || ''}`,
+              source: item.source,
+              scale: 'social',
+            }) +
+            Math.max(0, list.length - idx) * 0.05,
+        })),
+        { selectedCountry: country, limit: list.length, page, minCreatorGap: 1 }
+      );
+    };
+
+    const tkList = rankPlatform98(
+      filterLane(filterPlayableVideos((tkRes.posts || []).map(normalizePostForBrowser))),
+      'tiktok'
     );
-    const fbList = filterLane(
-      filterPlayableVideos(
-        (metaRes.posts || []).filter((p) => p.source === 'facebook').map(normalizePostForBrowser)
-      )
+    const igList = rankPlatform98(
+      filterLane(
+        filterPlayableVideos(
+          (metaRes.posts || []).filter((p) => p.source === 'instagram').map(normalizePostForBrowser)
+        )
+      ),
+      'instagram'
+    );
+    const fbList = rankPlatform98(
+      filterLane(
+        filterPlayableVideos(
+          (metaRes.posts || []).filter((p) => p.source === 'facebook').map(normalizePostForBrowser)
+        )
+      ),
+      'facebook'
     );
     const rnList = filterLane(
       filterPlayableVideos(
@@ -182,9 +246,19 @@ export const standaloneSocialFeedService = {
       )
     );
 
-    const posts = filterPlayableVideos(
-      interleaveSocialBuckets(tkList, igList, fbList, rnList, bbList, dyList, pageSize)
-    );
+    const posts = sourceFilter
+      ? filterPlayableVideos(
+          sourceFilter === 'bilibili'
+            ? bbList
+            : sourceFilter === 'tiktok'
+              ? tkList
+              : sourceFilter === 'instagram'
+                ? igList
+                : fbList
+        ).slice(0, pageSize)
+      : filterPlayableVideos(
+          interleaveSocialBuckets(tkList, igList, fbList, rnList, bbList, dyList, pageSize)
+        );
 
     const creatorMap = new Map<string, StandaloneSocialCreator>();
     for (const c of [...(tkRes.creators || []), ...(metaRes.creators || []), ...(cnRes.creators || [])]) {

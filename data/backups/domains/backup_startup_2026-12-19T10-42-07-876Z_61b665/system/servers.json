@@ -1,0 +1,42 @@
+[
+  {
+    "id": "srv_motherland_local",
+    "name": "MOTHERLAND Core Engine",
+    "baseUrl": "http://127.0.0.1:3000",
+    "healthPath": "/api/health",
+    "wsUrl": "ws://127.0.0.1:3000/ws",
+    "environment": "local",
+    "assignedServices": [
+      "main_app",
+      "video",
+      "messaging",
+      "calls",
+      "bd_services"
+    ],
+    "enabled": true,
+    "isPrimary": true,
+    "isolated": false,
+    "lastHealthStatus": "healthy",
+    "notes": "Primary active MOTHERLAND API, WebRTC WAVE signaling & persistent JSON engine.",
+    "createdAt": "2026-11-22T14:17:23.177Z",
+    "updatedAt": "2026-11-22T14:17:23.177Z"
+  },
+  {
+    "id": "srv_dream_world",
+    "name": "Dream World Dedicated Game Server",
+    "baseUrl": "https://dream-world-open.onrender.com",
+    "healthPath": "/health",
+    "wsUrl": "wss://dream-world-open.onrender.com/ws/game",
+    "environment": "isolated_game",
+    "assignedServices": [
+      "dream_world"
+    ],
+    "enabled": true,
+    "isPrimary": false,
+    "isolated": true,
+    "lastHealthStatus": "unknown",
+    "notes": "Strictly isolated external game server for Dream World. Never mixes with core MOTHERLAND social routing.",
+    "createdAt": "2026-11-22T14:17:23.177Z",
+    "updatedAt": "2026-11-22T14:17:23.177Z"
+  }
+]

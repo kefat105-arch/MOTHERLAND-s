@@ -177,7 +177,7 @@ export const FriendsView: React.FC<FriendsViewProps> = ({
     return (
       <div className="w-full max-w-2xl mx-auto p-4 mt-4">
         <div className="ml-glass rounded-3xl p-8 text-center space-y-4">
-          <div className="w-14 h-14 rounded-2xl bg-[var(--accent-primary-soft)] border border-[var(--accent-primary-border)] text-[var(--accent-primary)] flex items-center justify-center mx-auto">
+          <div className="w-14 h-14 rounded-2xl ml-glass-icon text-[var(--accent-primary)] flex items-center justify-center mx-auto">
             <Users className="w-7 h-7" />
           </div>
           <h2 className="text-lg font-extrabold text-[var(--text-primary)]">
@@ -216,7 +216,7 @@ export const FriendsView: React.FC<FriendsViewProps> = ({
               <button
                 type="button"
                 onClick={() => onCallUser(user.id, 'audio')}
-                className="w-10 h-10 rounded-xl bg-[var(--bg-surface-alt)] hover:bg-[var(--accent-primary)] text-[var(--accent-primary)] hover:text-[var(--accent-primary-contrast)] border border-[var(--border-subtle)] flex items-center justify-center transition-colors"
+                className="w-10 h-10 rounded-xl ml-glass-icon hover:bg-[var(--accent-primary)] text-[var(--accent-primary)] hover:text-[var(--accent-primary-contrast)] flex items-center justify-center transition-colors"
                 title="Audio Call"
                 aria-label={`Audio call ${user.displayName}`}
               >
@@ -225,7 +225,7 @@ export const FriendsView: React.FC<FriendsViewProps> = ({
               <button
                 type="button"
                 onClick={() => onCallUser(user.id, 'video')}
-                className="w-10 h-10 rounded-xl bg-[var(--bg-surface-alt)] hover:bg-[var(--accent-primary)] text-[var(--accent-primary)] hover:text-[var(--accent-primary-contrast)] border border-[var(--border-subtle)] flex items-center justify-center transition-colors"
+                className="w-10 h-10 rounded-xl ml-glass-icon hover:bg-[var(--accent-primary)] text-[var(--accent-primary)] hover:text-[var(--accent-primary-contrast)] flex items-center justify-center transition-colors"
                 title="Video Call"
                 aria-label={`Video call ${user.displayName}`}
               >
@@ -286,7 +286,7 @@ export const FriendsView: React.FC<FriendsViewProps> = ({
       <div className="ml-glass rounded-2xl p-4">
         <div className="flex items-center justify-between flex-wrap gap-3">
           <div className="flex items-center gap-3">
-            <div className="w-10 h-10 rounded-xl bg-gradient-to-tr from-[var(--accent-primary)] to-[var(--accent-gold)] p-0.5 flex items-center justify-center text-[var(--accent-primary-contrast)]">
+            <div className="w-10 h-10 rounded-xl ml-glass-icon flex items-center justify-center text-[var(--accent-primary)]">
               <Users className="w-5 h-5 stroke-[2.25px]" />
             </div>
             <div>
@@ -300,10 +300,10 @@ export const FriendsView: React.FC<FriendsViewProps> = ({
           </div>
 
           <div className="flex items-center gap-2.5 text-xs">
-            <div className="px-3 py-1.5 rounded-xl bg-[var(--bg-surface-alt)] border border-[var(--border-subtle)] text-[var(--text-primary)]">
+            <div className="px-3 py-1.5 rounded-xl ml-glass-chip text-[var(--text-primary)]">
               <span className="font-bold text-[var(--accent-primary)] tabular-nums">{friendsList.length}</span> Friends
             </div>
-            <div className="px-3 py-1.5 rounded-xl bg-[var(--bg-surface-alt)] border border-[var(--border-subtle)] text-[var(--text-primary)]">
+            <div className="px-3 py-1.5 rounded-xl ml-glass-chip text-[var(--text-primary)]">
               <span className="font-bold text-[var(--accent-gold)] tabular-nums">{pendingRequests.length}</span> Requests
             </div>
           </div>
@@ -365,8 +365,8 @@ export const FriendsView: React.FC<FriendsViewProps> = ({
               onClick={() => setActiveTab(tab.id as any)}
               className={`min-h-[40px] px-3.5 py-1.5 rounded-xl text-xs font-semibold whitespace-nowrap transition-colors ${
                 activeTab === tab.id
-                  ? 'bg-[var(--accent-primary)] text-[var(--accent-primary-contrast)] shadow-sm'
-                  : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface-alt)]'
+                  ? 'bg-[var(--accent-primary)] text-[var(--accent-primary-contrast)] shadow-sm border border-amber-400/50'
+                  : 'ml-glass-chip text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
               }`}
             >
               <span>{tab.label}</span>
@@ -415,7 +415,7 @@ export const FriendsView: React.FC<FriendsViewProps> = ({
               {filteredFriends.map((friend) => (
                 <div
                   key={friend.id}
-                  className="ml-glass rounded-2xl p-3.5 flex items-center justify-between gap-3 hover:border-[var(--border-strong)] transition-all"
+                  className="ml-glass ml-floating-tile rounded-2xl p-3.5 flex items-center justify-between gap-3 hover:border-amber-400/45 transition-all"
                 >
                   <button
                     type="button"
@@ -468,7 +468,7 @@ export const FriendsView: React.FC<FriendsViewProps> = ({
                         <button
                           type="button"
                           onClick={() => onCallUser(friend.id, 'audio')}
-                          className="w-10 h-10 rounded-xl bg-[var(--bg-surface-alt)] hover:bg-[var(--accent-primary)] text-[var(--accent-primary)] hover:text-[var(--accent-primary-contrast)] border border-[var(--border-subtle)] flex items-center justify-center transition-colors"
+                          className="w-10 h-10 rounded-xl ml-glass-icon hover:bg-[var(--accent-primary)] text-[var(--accent-primary)] hover:text-[var(--accent-primary-contrast)] flex items-center justify-center transition-colors"
                           title="Audio Call"
                           aria-label={`Audio call ${friend.displayName}`}
                         >
@@ -477,7 +477,7 @@ export const FriendsView: React.FC<FriendsViewProps> = ({
                         <button
                           type="button"
                           onClick={() => onCallUser(friend.id, 'video')}
-                          className="w-10 h-10 rounded-xl bg-[var(--bg-surface-alt)] hover:bg-[var(--accent-primary)] text-[var(--accent-primary)] hover:text-[var(--accent-primary-contrast)] border border-[var(--border-subtle)] flex items-center justify-center transition-colors"
+                          className="w-10 h-10 rounded-xl ml-glass-icon hover:bg-[var(--accent-primary)] text-[var(--accent-primary)] hover:text-[var(--accent-primary-contrast)] flex items-center justify-center transition-colors"
                           title="Video Call"
                           aria-label={`Video call ${friend.displayName}`}
                         >
@@ -488,7 +488,7 @@ export const FriendsView: React.FC<FriendsViewProps> = ({
                     <button
                       type="button"
                       onClick={() => onOpenChatWithUser(friend.id)}
-                      className="w-10 h-10 rounded-xl bg-[var(--accent-primary-soft)] hover:bg-[var(--accent-primary)] text-[var(--accent-primary)] hover:text-[var(--accent-primary-contrast)] border border-[var(--accent-primary-border)] flex items-center justify-center transition-colors"
+                      className="w-10 h-10 rounded-xl ml-glass-icon hover:bg-[var(--accent-primary)] text-[var(--accent-primary)] hover:text-[var(--accent-primary-contrast)] flex items-center justify-center transition-colors"
                       title="Message Friend"
                       aria-label={`Message ${friend.displayName}`}
                     >
@@ -499,7 +499,7 @@ export const FriendsView: React.FC<FriendsViewProps> = ({
                       onClick={() =>
                         setConfirmAction({ type: 'remove', userId: friend.id, name: friend.displayName })
                       }
-                      className="w-10 h-10 rounded-xl bg-[var(--bg-surface-alt)] hover:bg-[var(--danger-soft)] text-[var(--text-secondary)] hover:text-[var(--danger)] border border-[var(--border-subtle)] flex items-center justify-center transition-colors"
+                      className="w-10 h-10 rounded-xl ml-glass-icon hover:bg-[var(--danger-soft)] text-[var(--text-secondary)] hover:text-[var(--danger)] flex items-center justify-center transition-colors"
                       title="Remove Friend"
                     >
                       <UserX className="w-4 h-4" />
@@ -509,7 +509,7 @@ export const FriendsView: React.FC<FriendsViewProps> = ({
                       onClick={() =>
                         setConfirmAction({ type: 'block', userId: friend.id, name: friend.displayName })
                       }
-                      className="w-10 h-10 rounded-xl bg-[var(--bg-surface-alt)] hover:bg-[var(--danger-soft)] text-[var(--text-secondary)] hover:text-[var(--danger)] border border-[var(--border-subtle)] flex items-center justify-center transition-colors"
+                      className="w-10 h-10 rounded-xl ml-glass-icon hover:bg-[var(--danger-soft)] text-[var(--text-secondary)] hover:text-[var(--danger)] flex items-center justify-center transition-colors"
                       title="Block User"
                     >
                       <Ban className="w-4 h-4" />
@@ -533,7 +533,7 @@ export const FriendsView: React.FC<FriendsViewProps> = ({
             pendingRequests.map((req) => (
               <div
                 key={req.id}
-                className="ml-glass rounded-2xl p-4 flex items-center justify-between gap-3"
+                className="ml-glass ml-floating-tile rounded-2xl p-4 flex items-center justify-between gap-3"
               >
                 <button
                   type="button"
@@ -598,7 +598,7 @@ export const FriendsView: React.FC<FriendsViewProps> = ({
               return (
                 <div
                   key={req.id}
-                  className="ml-glass rounded-2xl p-4 flex items-center justify-between gap-3"
+                  className="ml-glass ml-floating-tile rounded-2xl p-4 flex items-center justify-between gap-3"
                 >
                   <button
                     type="button"
@@ -655,7 +655,7 @@ export const FriendsView: React.FC<FriendsViewProps> = ({
             suggestedList.map((user) => (
               <div
                 key={user.id}
-                className="ml-glass rounded-2xl p-3.5 flex items-center justify-between gap-3 hover:border-[var(--border-strong)] transition-all"
+                className="ml-glass ml-floating-tile rounded-2xl p-3.5 flex items-center justify-between gap-3 hover:border-amber-400/45 transition-all"
               >
                 <button
                   type="button"
@@ -729,9 +729,9 @@ export const FriendsView: React.FC<FriendsViewProps> = ({
               <button
                 type="button"
                 onClick={() => handleSearchUsers('')}
-                className="text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                className="w-7 h-7 rounded-lg ml-glass-icon flex items-center justify-center text-[var(--text-muted)] hover:text-[var(--text-primary)]"
               >
-                <X className="w-4 h-4" />
+                <X className="w-3.5 h-3.5" />
               </button>
             )}
           </div>
@@ -745,7 +745,7 @@ export const FriendsView: React.FC<FriendsViewProps> = ({
               {searchResults.map((user) => (
                 <div
                   key={user.id}
-                  className="ml-glass rounded-2xl p-3.5 flex items-center justify-between gap-3"
+                  className="ml-glass ml-floating-tile rounded-2xl p-3.5 flex items-center justify-between gap-3"
                 >
                   <button
                     type="button"
@@ -806,7 +806,7 @@ export const FriendsView: React.FC<FriendsViewProps> = ({
               <button
                 type="button"
                 onClick={() => setViewingProfile(null)}
-                className="absolute top-3 right-3 w-9 h-9 rounded-full bg-black/55 text-white flex items-center justify-center"
+                className="absolute top-3 right-3 w-9 h-9 rounded-full ml-glass-icon-dark text-white flex items-center justify-center"
               >
                 <X className="w-4 h-4" />
               </button>

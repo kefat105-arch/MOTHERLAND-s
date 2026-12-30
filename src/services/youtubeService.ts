@@ -6,8 +6,9 @@
  */
 
 import { UnifiedVideo } from '../types/video';
+import { directYouTubeService } from './directYouTubeService';
 
-export const PROVIDED_YOUTUBE_API_KEY = "AIzaSyB--gyG9wfGMhFvaQg2HICAGuyZ5h2JNBE";
+export const PROVIDED_YOUTUBE_API_KEY = '';
 
 export interface YouTubeApiDiagnostic {
   keyUsed: string;
@@ -18,9 +19,9 @@ export interface YouTubeApiDiagnostic {
   testedAt: string;
 }
 
-// Current diagnostic state cached in memory
+// Current diagnostic state cached in memory (never holds secret key material in browser)
 let cachedDiagnostic: YouTubeApiDiagnostic = {
-  keyUsed: PROVIDED_YOUTUBE_API_KEY,
+  keyUsed: 'Server Vault',
   isCustomKey: false,
   status: 'PENDING',
   statusCode: 0,
@@ -28,23 +29,18 @@ let cachedDiagnostic: YouTubeApiDiagnostic = {
 };
 
 /**
- * Get active YouTube API key (from localStorage override or env / provided constant)
+ * Legacy helper preserved as no-op for compatibility; API keys live strictly in the server Owner Lock Vault.
  */
 export function getActiveYouTubeApiKey(): string {
-  if (typeof window !== 'undefined') {
-    const saved = localStorage.getItem('motherland_yt_api_key');
-    if (saved && saved.trim()) return saved.trim();
-  }
-  const envKey = typeof import.meta !== 'undefined' && import.meta.env ? import.meta.env.VITE_YOUTUBE_API_KEY : undefined;
-  return (envKey || PROVIDED_YOUTUBE_API_KEY).trim();
+  return '';
 }
 
-export function setActiveYouTubeApiKey(newKey: string): void {
+export function setActiveYouTubeApiKey(_newKey: string): void {
   if (typeof window !== 'undefined') {
-    if (newKey && newKey.trim()) {
-      localStorage.setItem('motherland_yt_api_key', newKey.trim());
-    } else {
+    try {
       localStorage.removeItem('motherland_yt_api_key');
+    } catch {
+      // ignore
     }
   }
 }
@@ -54,49 +50,33 @@ export function getCachedYouTubeDiagnostic(): YouTubeApiDiagnostic {
 }
 
 /**
- * Test the YouTube API key directly against Google Data API v3
+ * Check YouTube Data API v3 integration status safely via backend status endpoint (zero client keys)
  */
-export async function testYouTubeApiKey(keyToTest?: string): Promise<YouTubeApiDiagnostic> {
-  const key = keyToTest || getActiveYouTubeApiKey();
-  const isCustom = key !== PROVIDED_YOUTUBE_API_KEY;
-
+export async function testYouTubeApiKey(_keyToTest?: string): Promise<YouTubeApiDiagnostic> {
   try {
-    const response = await fetch(
-      `https://www.googleapis.com/youtube/v3/search?part=snippet&maxResults=1&q=Bangladesh&key=${encodeURIComponent(key)}&type=video`,
-      { method: 'GET' }
-    );
-
+    const response = await fetch('/api/youtube/status', {
+      method: 'GET',
+      credentials: 'include',
+    });
     const statusCode = response.status;
-    let errorMessage: string | undefined;
-
-    if (!response.ok) {
-      try {
-        const errorJson = await response.json();
-        errorMessage = errorJson?.error?.message || response.statusText;
-      } catch {
-        errorMessage = `HTTP ${response.status}: ${response.statusText}`;
-      }
-    }
+    const data = await response.json().catch(() => ({}));
+    const valid = Boolean(data?.configured && data?.valid !== false && data?.testSuccess !== false);
 
     let status: YouTubeApiDiagnostic['status'] = 'UNKNOWN_ERROR';
-    if (statusCode === 200) {
+    if (response.ok && valid) {
       status = 'SUCCESS';
-    } else if (statusCode === 403) {
-      if (errorMessage?.toLowerCase().includes('quota')) {
-        status = 'QUOTA_EXCEEDED';
-      } else {
-        status = 'PERMISSION_DENIED';
-      }
-    } else if (statusCode === 400) {
+    } else if (statusCode === 403 || statusCode === 400) {
       status = 'PERMISSION_DENIED';
+    } else if (statusCode === 429) {
+      status = 'QUOTA_EXCEEDED';
     }
 
     cachedDiagnostic = {
-      keyUsed: key.slice(0, 10) + '...' + key.slice(-4),
-      isCustomKey: isCustom,
+      keyUsed: 'Server Vault',
+      isCustomKey: false,
       status,
       statusCode,
-      errorMessage,
+      errorMessage: valid ? undefined : data?.message,
       testedAt: new Date().toISOString(),
     };
 
@@ -104,8 +84,8 @@ export async function testYouTubeApiKey(keyToTest?: string): Promise<YouTubeApiD
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : String(err);
     cachedDiagnostic = {
-      keyUsed: key.slice(0, 10) + '...' + key.slice(-4),
-      isCustomKey: isCustom,
+      keyUsed: 'Server Vault',
+      isCustomKey: false,
       status: 'NETWORK_ERROR',
       statusCode: 0,
       errorMessage: message,
@@ -1980,7 +1960,6 @@ export async function searchYouTube(
   const orderFilter = opts.order || 'relevance';
   const channelFilter = opts.channelId;
 
-  const key = getActiveYouTubeApiKey();
   const cacheKey = `${q}_${token || 'p0'}_${region}_${limit}_${typeFilter}_${orderFilter}_${channelFilter || 'all'}`;
 
   if (activeRequests.has(cacheKey)) {
@@ -1988,104 +1967,130 @@ export async function searchYouTube(
   }
 
   const promise = (async (): Promise<YouTubeSearchResult> => {
-    // 1. Attempt official YouTube Data API v3
+    let inBackoff = false;
     try {
-      const qParam = q.trim() || 'Bangladesh trending music news';
-      let url = `https://www.googleapis.com/youtube/v3/search?part=snippet&maxResults=${limit}&regionCode=${region}&safeSearch=${safe}&type=${typeFilter}&order=${orderFilter}&key=${encodeURIComponent(key)}`;
+      const until = Number(localStorage.getItem('motherland_yt_search_backoff_v1') || '0');
+      inBackoff = Number.isFinite(until) && until > Date.now();
+    } catch {
+      inBackoff = false;
+    }
 
-      if (q.trim()) {
-        url += `&q=${encodeURIComponent(qParam)}`;
-      }
-      if (channelFilter) {
-        url += `&channelId=${encodeURIComponent(channelFilter)}`;
-      }
-      if (token && !token.startsWith('page_token_')) {
-        url += `&pageToken=${encodeURIComponent(token)}`;
-      }
+    if (!inBackoff) {
+      try {
+        const qParam = q.trim() || 'Bangladesh trending music news';
+        const qs = new URLSearchParams({
+          part: 'snippet',
+          maxResults: String(limit),
+          regionCode: region,
+          safeSearch: safe,
+          type: typeFilter,
+          order: orderFilter,
+        });
 
-      const response = await fetch(url);
-      const statusCode = response.status;
-
-      if (response.ok) {
-        const data = await response.json();
-        const apiVideos: UnifiedVideo[] = (data.items || [])
-          .filter((item: any) => item.id?.videoId || item.id?.channelId || item.id?.playlistId)
-          .map((item: any) => {
-            const vid = item.id.videoId || item.id.channelId || item.id.playlistId;
-            const isVid = !!item.id.videoId;
-            return {
-              id: `yt_${vid}`,
-              platform: 'youtube' as const,
-              videoId: vid,
-              title: cleanHtmlEntities(item.snippet?.title || 'YouTube Content'),
-              creatorName: cleanHtmlEntities(item.snippet?.channelTitle || 'YouTube Creator'),
-              originalVideoUrl: isVid
-                ? `https://www.youtube.com/watch?v=${vid}`
-                : item.id.playlistId
-                ? `https://www.youtube.com/playlist?list=${vid}`
-                : `https://www.youtube.com/channel/${vid}`,
-              embedUrl: `https://www.youtube-nocookie.com/embed/${vid}?enablejsapi=1`,
-              thumbnailUrl:
-                item.snippet?.thumbnails?.high?.url ||
-                item.snippet?.thumbnails?.medium?.url ||
-                `https://i.ytimg.com/vi/${vid}/hqdefault.jpg`,
-              publishedAt: item.snippet?.publishedAt?.slice(0, 10),
-              playbackAvailability: 'playable_embed' as const,
-              aspectRatio: '16:9' as const,
-              category: 'trending' as const,
-              description: cleanHtmlEntities(item.snippet?.description),
-              sourceMetadata: {
-                isOfficialEmbed: true,
-                channelId: item.snippet?.channelId,
-                liveBroadcastContent: item.snippet?.liveBroadcastContent,
-                resourceType: typeFilter,
-              },
-            };
-          });
-
-        cachedDiagnostic = {
-          keyUsed: key.slice(0, 10) + '...' + key.slice(-4),
-          isCustomKey: key !== PROVIDED_YOUTUBE_API_KEY,
-          status: 'SUCCESS',
-          statusCode: 200,
-          testedAt: new Date().toISOString(),
-        };
-
-        return {
-          videos: apiVideos,
-          fromApi: true,
-          diagnostic: cachedDiagnostic,
-          nextPageToken: data.nextPageToken,
-          totalResults: data.pageInfo?.totalResults,
-        };
-      } else {
-        let errorMessage: string | undefined;
-        try {
-          const errJson = await response.json();
-          errorMessage = errJson?.error?.message;
-        } catch {
-          errorMessage = response.statusText;
+        if (q.trim()) {
+          qs.set('q', qParam);
+        }
+        if (channelFilter) {
+          qs.set('channelId', channelFilter);
+        }
+        if (token && !token.startsWith('page_token_')) {
+          qs.set('pageToken', token);
         }
 
+        const response = await fetch(`/api/youtube/v3/search?${qs.toString()}`, {
+          credentials: 'include',
+        });
+        const statusCode = response.status;
+
+        if (response.ok) {
+          const data = await response.json();
+          const apiVideos: UnifiedVideo[] = (data.items || [])
+            .filter((item: any) => item.id?.videoId || item.id?.channelId || item.id?.playlistId)
+            .map((item: any) => {
+              const vid = item.id.videoId || item.id.channelId || item.id.playlistId;
+              const isVid = !!item.id.videoId;
+              return {
+                id: `yt_${vid}`,
+                platform: 'youtube' as const,
+                videoId: vid,
+                title: cleanHtmlEntities(item.snippet?.title || 'YouTube Content'),
+                creatorName: cleanHtmlEntities(item.snippet?.channelTitle || 'YouTube Creator'),
+                originalVideoUrl: isVid
+                  ? `https://www.youtube.com/watch?v=${vid}`
+                  : item.id.playlistId
+                  ? `https://www.youtube.com/playlist?list=${vid}`
+                  : `https://www.youtube.com/channel/${vid}`,
+                embedUrl: `https://www.youtube-nocookie.com/embed/${vid}?enablejsapi=1`,
+                thumbnailUrl:
+                  item.snippet?.thumbnails?.high?.url ||
+                  item.snippet?.thumbnails?.medium?.url ||
+                  `https://i.ytimg.com/vi/${vid}/hqdefault.jpg`,
+                publishedAt: item.snippet?.publishedAt?.slice(0, 10),
+                playbackAvailability: 'playable_embed' as const,
+                aspectRatio: '16:9' as const,
+                category: 'trending' as const,
+                description: cleanHtmlEntities(item.snippet?.description),
+                sourceMetadata: {
+                  isOfficialEmbed: true,
+                  channelId: item.snippet?.channelId,
+                  liveBroadcastContent: item.snippet?.liveBroadcastContent,
+                  resourceType: typeFilter,
+                },
+              };
+            });
+
+          cachedDiagnostic = {
+            keyUsed: 'Server Vault',
+            isCustomKey: false,
+            status: 'SUCCESS',
+            statusCode: 200,
+            testedAt: new Date().toISOString(),
+          };
+
+          return {
+            videos: apiVideos,
+            fromApi: true,
+            diagnostic: cachedDiagnostic,
+            nextPageToken: data.nextPageToken,
+            totalResults: data.pageInfo?.totalResults,
+          };
+        } else {
+          let errorMessage: string | undefined;
+          try {
+            const errJson = await response.json();
+            errorMessage = errJson?.error?.message;
+          } catch {
+            errorMessage = response.statusText;
+          }
+
+          if (statusCode === 429 || (statusCode === 403 && /quota|rateLimit|dailyLimit/i.test(errorMessage || ''))) {
+            try {
+              localStorage.setItem('motherland_yt_search_backoff_v1', String(Date.now() + 15 * 60 * 1000));
+            } catch {
+              // ignore
+            }
+          }
+
+          cachedDiagnostic = {
+            keyUsed: 'Server Vault',
+            isCustomKey: false,
+            status: statusCode === 403 ? 'PERMISSION_DENIED' : statusCode === 429 ? 'QUOTA_EXCEEDED' : 'UNKNOWN_ERROR',
+            statusCode,
+            errorMessage,
+            testedAt: new Date().toISOString(),
+          };
+        }
+      } catch (err: unknown) {
+        const message = err instanceof Error ? err.message : String(err);
         cachedDiagnostic = {
-          keyUsed: key.slice(0, 10) + '...' + key.slice(-4),
-          isCustomKey: key !== PROVIDED_YOUTUBE_API_KEY,
-          status: statusCode === 403 ? 'PERMISSION_DENIED' : statusCode === 429 ? 'QUOTA_EXCEEDED' : 'UNKNOWN_ERROR',
-          statusCode,
-          errorMessage,
+          keyUsed: 'Server Vault',
+          isCustomKey: false,
+          status: 'NETWORK_ERROR',
+          statusCode: 0,
+          errorMessage: message,
           testedAt: new Date().toISOString(),
         };
       }
-    } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : String(err);
-      cachedDiagnostic = {
-        keyUsed: key.slice(0, 10) + '...' + key.slice(-4),
-        isCustomKey: key !== PROVIDED_YOUTUBE_API_KEY,
-        status: 'NETWORK_ERROR',
-        statusCode: 0,
-        errorMessage: message,
-        testedAt: new Date().toISOString(),
-      };
     }
 
     // 2. Continuous Non-Repeating Multi-Query Discovery Layer (Fallback for offline/quota)
@@ -2145,12 +2150,10 @@ export async function searchYouTube(
  * Fetch video details, statistics (views, likes), and contentDetails via videos.list
  */
 export async function getYouTubeVideoDetails(videoId: string): Promise<any> {
-  const key = getActiveYouTubeApiKey();
   try {
     const res = await fetch(
-      `https://www.googleapis.com/youtube/v3/videos?part=snippet,contentDetails,statistics&id=${encodeURIComponent(
-        videoId
-      )}&key=${encodeURIComponent(key)}`
+      `/api/youtube/v3/videos?part=snippet,contentDetails,statistics&id=${encodeURIComponent(videoId)}`,
+      { credentials: 'include' }
     );
     if (res.ok) {
       const data = await res.json();
@@ -2163,15 +2166,13 @@ export async function getYouTubeVideoDetails(videoId: string): Promise<any> {
 }
 
 /**
- * Fetch public comment threads for a video via commentThreads.list
+ * Fetch public comment threads for a video via server proxy
  */
 export async function getYouTubeVideoComments(videoId: string, maxResults: number = 15): Promise<YouTubeCommentItem[]> {
-  const key = getActiveYouTubeApiKey();
   try {
     const res = await fetch(
-      `https://www.googleapis.com/youtube/v3/commentThreads?part=snippet&videoId=${encodeURIComponent(
-        videoId
-      )}&maxResults=${maxResults}&order=relevance&key=${encodeURIComponent(key)}`
+      `/api/youtube/v3/commentThreads?part=snippet&videoId=${encodeURIComponent(videoId)}&maxResults=${maxResults}&order=relevance`,
+      { credentials: 'include' }
     );
     if (res.ok) {
       const data = await res.json();
@@ -2194,15 +2195,13 @@ export async function getYouTubeVideoComments(videoId: string, maxResults: numbe
 }
 
 /**
- * Search channels via search.list with type=channel
+ * Search channels via server proxy
  */
 export async function searchYouTubeChannels(query: string, maxResults: number = 10): Promise<YouTubeChannelItem[]> {
-  const key = getActiveYouTubeApiKey();
   try {
     const res = await fetch(
-      `https://www.googleapis.com/youtube/v3/search?part=snippet&type=channel&q=${encodeURIComponent(
-        query
-      )}&maxResults=${maxResults}&key=${encodeURIComponent(key)}`
+      `/api/youtube/v3/search?part=snippet&type=channel&q=${encodeURIComponent(query)}&maxResults=${maxResults}`,
+      { credentials: 'include' }
     );
     if (res.ok) {
       const data = await res.json();
@@ -2221,15 +2220,13 @@ export async function searchYouTubeChannels(query: string, maxResults: number = 
 }
 
 /**
- * Search playlists via search.list with type=playlist
+ * Search playlists via server proxy
  */
 export async function searchYouTubePlaylists(query: string, maxResults: number = 10): Promise<YouTubePlaylistItem[]> {
-  const key = getActiveYouTubeApiKey();
   try {
     const res = await fetch(
-      `https://www.googleapis.com/youtube/v3/search?part=snippet&type=playlist&q=${encodeURIComponent(
-        query
-      )}&maxResults=${maxResults}&key=${encodeURIComponent(key)}`
+      `/api/youtube/v3/search?part=snippet&type=playlist&q=${encodeURIComponent(query)}&maxResults=${maxResults}`,
+      { credentials: 'include' }
     );
     if (res.ok) {
       const data = await res.json();
@@ -2393,7 +2390,6 @@ export async function fetchMyYouTubeChannelVideos(accessToken?: string): Promise
   channel?: any;
   videos: YouTubeManagedVideo[];
 }> {
-  const { directYouTubeService } = await import('./directYouTubeService');
   return directYouTubeService.getMyChannelVideos(accessToken);
 }
 
@@ -2402,11 +2398,9 @@ export async function updateMyYouTubeVideo(
   payload: { title?: string; description?: string; privacyStatus?: 'public' | 'unlisted' | 'private'; tags?: string[] },
   accessToken?: string
 ): Promise<any> {
-  const { directYouTubeService } = await import('./directYouTubeService');
   return directYouTubeService.updateMyVideo(videoId, payload, accessToken);
 }
 
 export async function deleteMyYouTubeVideo(videoId: string, accessToken?: string): Promise<void> {
-  const { directYouTubeService } = await import('./directYouTubeService');
   await directYouTubeService.deleteMyVideo(videoId, accessToken);
 }
