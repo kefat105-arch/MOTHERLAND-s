@@ -49,15 +49,23 @@ function parseDurationSec(raw?: string): number {
   return Number.isFinite(parts[0]) ? Math.max(0, parts[0]) : 0;
 }
 
+import { isVideoPlayableCandidate } from '../brokenVideoGuard';
+
 export function isAuthenticInstagramPost(p?: Post | null): boolean {
   if (!p || p.source !== 'instagram') return false;
   if (isSyntheticHandle(p.author?.username)) return false;
+  if (p.mediaType === 'none') return false;
   const orig = String(p.originalUrl || '').toLowerCase();
   const media = String(p.mediaUrl || '').toLowerCase();
   if (orig.includes('tiktok.com') || media.includes('tiktokcdn') || media.includes('tikwm.com')) {
     return false;
   }
-  return Boolean(p.mediaUrl);
+  if (p.mediaType === 'image') {
+    const hasImg = Boolean(p.mediaUrl) && !String(p.mediaUrl).startsWith('blob:');
+    const hasCarousel = Array.isArray(p.images) && p.images.length > 0;
+    return hasImg || hasCarousel;
+  }
+  return Boolean(p.mediaUrl) && isVideoPlayableCandidate(p);
 }
 
 function hashSeed(str: string): number {
@@ -134,7 +142,7 @@ async function hydrateOnce(): Promise<void> {
         }
       }
     }
-    memoryPosts = filterPlayableVideos(memoryPosts).filter(isAuthenticInstagramPost);
+    memoryPosts = memoryPosts.filter(isAuthenticInstagramPost);
   } catch {
     // ignore
   }
@@ -168,7 +176,7 @@ export function mirrorInstagramData(
     followersCount?: number;
   }> = []
 ): void {
-  const igPosts = filterPlayableVideos(posts.filter((p) => isAuthenticInstagramPost(p)));
+  const igPosts = posts.filter((p) => isAuthenticInstagramPost(p));
   const igCreators = creators.filter(
     (c): c is InstagramCreatorSummary =>
       c?.source === 'instagram' && Boolean(c.displayName) && !isSyntheticHandle(c.username)
@@ -177,7 +185,7 @@ export function mirrorInstagramData(
 
   const pMap = new Map<string, Post>();
   for (const p of igPosts) pMap.set(p.id, p);
-  for (const p of filterPlayableVideos(memoryPosts).filter(isAuthenticInstagramPost)) {
+  for (const p of memoryPosts.filter(isAuthenticInstagramPost)) {
     if (!pMap.has(p.id)) pMap.set(p.id, p);
   }
   memoryPosts = Array.from(pMap.values()).slice(0, MAX_CACHED_POSTS);
@@ -199,23 +207,31 @@ export const instagramEngine = {
     excludeIds?: Set<string>;
     minDurationSec?: number;
     maxDurationSec?: number;
+    mediaOnly?: 'video';
   } = {}): Promise<{
     posts: Post[];
     creators: InstagramCreatorSummary[];
     hasMore: boolean;
   }> {
     await hydrateOnce();
-    memoryPosts = filterPlayableVideos(memoryPosts).filter(isAuthenticInstagramPost);
+    memoryPosts = memoryPosts.filter(isAuthenticInstagramPost);
     const page = Math.max(1, options.page || 1);
     const pageSize = Math.max(4, options.pageSize || 10);
     const eligible = memoryPosts.filter((p) => {
+      if (options.mediaOnly === 'video' && p.mediaType !== 'video') {
+        return false;
+      }
       const ext = String(p.externalId || '');
       if (options.excludeIds && (options.excludeIds.has(p.id) || (ext && options.excludeIds.has(ext)))) {
         return false;
       }
-      const dur = parseDurationSec(p.videoDuration);
-      if (options.minDurationSec && dur < options.minDurationSec) return false;
-      if (options.maxDurationSec && dur > options.maxDurationSec) return false;
+      if (p.mediaType === 'video') {
+        const dur = parseDurationSec(p.videoDuration);
+        if (options.minDurationSec && dur < options.minDurationSec) return false;
+        if (options.maxDurationSec && dur > options.maxDurationSec) return false;
+      } else if (options.minDurationSec && options.minDurationSec > 0) {
+        return false;
+      }
       return true;
     });
     if (eligible.length === 0) {
@@ -235,7 +251,7 @@ export const instagramEngine = {
 
   async searchCached(query: string) {
     await hydrateOnce();
-    memoryPosts = filterPlayableVideos(memoryPosts).filter(isAuthenticInstagramPost);
+    memoryPosts = memoryPosts.filter(isAuthenticInstagramPost);
     const q = query.trim().toLowerCase();
     if (!q) return { posts: [], creators: [] };
     return {
@@ -263,7 +279,7 @@ export const instagramEngine = {
     avatar?: string;
   }) {
     await hydrateOnce();
-    memoryPosts = filterPlayableVideos(memoryPosts).filter(isAuthenticInstagramPost);
+    memoryPosts = memoryPosts.filter(isAuthenticInstagramPost);
     const targetHandle = String(params.username || '').replace(/^@/, '').trim().toLowerCase();
     const targetName = String(params.displayName || '').trim().toLowerCase();
     const matchedPosts = memoryPosts.filter(

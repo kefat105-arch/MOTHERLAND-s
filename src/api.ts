@@ -533,13 +533,21 @@ function buildAuthHeaders(url: string, options: RequestInit, tokenOverride?: str
       headers.set('x-suppressed-ids', suppressedHeader);
     }
     const scope: FeedShownBucket =
-      url.includes('bucket=shorts') || url.includes('/shorts') || url.includes('type=shorts')
-        ? 'shorts'
-        : url.includes('/youtube/live')
-          ? 'live'
-          : url.includes('bucket=video') || url.includes('/videos/') || url.includes('/youtube/feed')
-            ? 'video'
-            : 'home';
+      url.includes('bucket=facebook') || url.includes('sourceFilter=facebook')
+        ? 'facebook'
+        : url.includes('bucket=instagram') || url.includes('sourceFilter=instagram')
+          ? 'instagram'
+          : url.includes('bucket=tiktok') || url.includes('sourceFilter=tiktok')
+            ? 'tiktok'
+            : url.includes('bucket=bilibili') || url.includes('sourceFilter=bilibili')
+              ? 'bilibili'
+              : url.includes('bucket=shorts') || url.includes('/shorts') || url.includes('type=shorts')
+                ? 'shorts'
+                : url.includes('/youtube/live')
+                  ? 'live'
+                  : url.includes('bucket=video') || url.includes('/videos/') || url.includes('/youtube/feed')
+                    ? 'video'
+                    : 'home';
     const crossHeader = capHeaderCsv(getCrossExcludeHeaderValue(scope, 80), 1200);
     if (crossHeader && !headers.has('x-cross-exclude-ids')) {
       headers.set('x-cross-exclude-ids', crossHeader);
@@ -2304,12 +2312,13 @@ export const api = {
     pageSize = 8,
     signal?: AbortSignal,
     options?: {
-      bucket?: 'home' | 'shorts' | 'video';
+      bucket?: FeedShownBucket;
       minDurationSec?: number;
       maxDurationSec?: number;
       excludeIds?: Set<string>;
       strictExclude?: boolean;
       sourceFilter?: 'bilibili' | 'tiktok' | 'instagram' | 'facebook';
+      mediaOnly?: 'video';
       query?: string;
     }
   ): Promise<{
@@ -2332,6 +2341,11 @@ export const api = {
     const bucket = options?.bucket;
     const minDurationSec = options?.minDurationSec ?? 0;
     const maxDurationSec = options?.maxDurationSec ?? 0;
+    const wantsMixedFormats =
+      (options?.sourceFilter === 'facebook' || options?.sourceFilter === 'instagram') &&
+      options?.mediaOnly !== 'video' &&
+      bucket !== 'shorts' &&
+      minDurationSec === 0;
     const hardExclude = new Set<string>(
       bucket ? getSectionExcludeIdsSet(bucket, false) : []
     );
@@ -2345,10 +2359,25 @@ export const api = {
 
     const filterReturnedSocialPosts = (list: Post[]): Post[] => {
       const safe = filterPlayableVideos(list).filter((p) => {
+        if (!wantsMixedFormats) {
+          if (p.mediaType === 'image' || p.mediaType === 'none') return false;
+        } else {
+          if (options?.sourceFilter === 'instagram' && p.mediaType === 'none') return false;
+          if (p.mediaType === 'none' && String(p.content || '').trim().length < 8) return false;
+          if (
+            p.mediaType === 'image' &&
+            !p.mediaUrl &&
+            (!Array.isArray(p.images) || p.images.length === 0)
+          ) {
+            return false;
+          }
+        }
         if (isIdInExclusionSet(hardExclude, p.id, p.externalId)) return false;
-        const dur = parseMediaDurationSeconds(p.videoDuration, 0);
-        if (minDurationSec > 0 && dur < minDurationSec) return false;
-        if (maxDurationSec > 0 && dur > maxDurationSec) return false;
+        if (p.mediaType === 'video' || !wantsMixedFormats) {
+          const dur = parseMediaDurationSeconds(p.videoDuration, 0);
+          if (minDurationSec > 0 && dur < minDurationSec) return false;
+          if (maxDurationSec > 0 && dur > maxDurationSec) return false;
+        }
         return true;
       });
       if (options?.strictExclude === false && softExclude.size > hardExclude.size) {
@@ -2369,6 +2398,7 @@ export const api = {
         });
         if (bucket) params.set('bucket', bucket);
         if (options?.sourceFilter) params.set('sourceFilter', options.sourceFilter);
+        if (options?.mediaOnly === 'video') params.set('mediaOnly', 'video');
         if (options?.query) params.set('q', options.query.trim());
         if (minDurationSec > 0) params.set('minDuration', String(minDurationSec));
         if (maxDurationSec > 0) params.set('maxDuration', String(maxDurationSec));
@@ -2418,12 +2448,18 @@ export const api = {
 
     // Immediate browser-direct TikTok + Instagram + Facebook + Bilibili + RedNote + Douyin discovery (0ms server wait)
     try {
+      const directBucket =
+        bucket === 'home' || bucket === 'shorts' || bucket === 'video' ||
+        bucket === 'facebook' || bucket === 'instagram' || bucket === 'tiktok' || bucket === 'bilibili'
+          ? bucket
+          : undefined;
       const directRes = await standaloneSocialFeedService.getMixedFeed(page, pageSize, signal, {
-        bucket,
+        bucket: directBucket,
         excludeIds: hardExclude,
         minDurationSec: minDurationSec > 0 ? minDurationSec : undefined,
         maxDurationSec: maxDurationSec > 0 ? maxDurationSec : undefined,
         sourceFilter: options?.sourceFilter,
+        mediaOnly: options?.mediaOnly,
         query: options?.query,
       });
       const scopedDirect = options?.sourceFilter
@@ -2447,8 +2483,11 @@ export const api = {
       const directRes = await standaloneSocialFeedService.getMixedFeed(1, limit, undefined, {
         sourceFilter,
       });
+      const allowMixed = sourceFilter === 'facebook' || sourceFilter === 'instagram';
       return {
-        posts: filterPlayableVideos((directRes.posts || []).filter((p) => p.source === sourceFilter)),
+        posts: filterPlayableVideos((directRes.posts || []).filter((p) => p.source === sourceFilter)).filter(
+          (p) => (allowMixed ? (sourceFilter === 'instagram' ? p.mediaType !== 'none' : true) : p.mediaType !== 'image' && p.mediaType !== 'none')
+        ),
         creators: directRes.creators || [],
       };
     } catch {
