@@ -46,7 +46,6 @@ export const directMetaSocialService = {
     excludeIds?: Set<string>;
     minDurationSec?: number;
     maxDurationSec?: number;
-    mediaOnly?: 'video';
   } = {}) {
     const [ig, fb] = await Promise.all([
       instagramEngine.getCachedMixedFeed(options),

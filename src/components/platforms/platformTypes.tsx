@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useState } from 'react';
 import { ArrowLeft } from 'lucide-react';
 import type {
   PlatformSource,
@@ -86,9 +86,6 @@ export const SafeAvatarImg: React.FC<{
   fallbackBg?: string;
 }> = ({ src, name = 'U', className = 'w-9 h-9 rounded-full', fallbackBg = 'bg-zinc-700 text-white' }) => {
   const [failed, setFailed] = useState(false);
-  useEffect(() => {
-    setFailed(false);
-  }, [src]);
   const letter = (name || 'U').trim().slice(0, 1).toUpperCase();
   if (!src || failed) {
     return (
@@ -126,9 +123,6 @@ export const SafeThumbImg: React.FC<{
   fallbackLabel = 'Video',
 }) => {
   const [failed, setFailed] = useState(false);
-  useEffect(() => {
-    setFailed(false);
-  }, [src]);
   if (!src || failed) {
     return <div className={fallbackClassName}>{fallbackLabel}</div>;
   }

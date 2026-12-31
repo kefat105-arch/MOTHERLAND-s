@@ -57,14 +57,10 @@ export function unwrapDirectMediaUrl(rawUrl?: string): string {
 function normalizePostForBrowser(p: Post): Post {
   const unwrappedMedia = unwrapDirectMediaUrl(p.mediaUrl);
   const unwrappedThumb = unwrapDirectMediaUrl(p.thumbnailUrl);
-  const unwrappedImages = Array.isArray(p.images)
-    ? p.images.map((u) => unwrapDirectMediaUrl(u) || u).filter(Boolean)
-    : p.images;
   return {
     ...p,
     mediaUrl: unwrappedMedia || p.mediaUrl,
     thumbnailUrl: unwrappedThumb || p.thumbnailUrl,
-    ...(unwrappedImages ? { images: unwrappedImages } : {}),
   };
 }
 
@@ -102,12 +98,11 @@ export const standaloneSocialFeedService = {
     pageSize = 15,
     signal?: AbortSignal,
     options?: {
-      bucket?: 'home' | 'shorts' | 'video' | 'facebook' | 'instagram' | 'tiktok' | 'bilibili';
+      bucket?: 'home' | 'shorts' | 'video';
       excludeIds?: Set<string>;
       minDurationSec?: number;
       maxDurationSec?: number;
       sourceFilter?: 'bilibili' | 'tiktok' | 'instagram' | 'facebook';
-      mediaOnly?: 'video';
       query?: string;
     }
   ): Promise<{
@@ -121,11 +116,6 @@ export const standaloneSocialFeedService = {
 
     const bucket = options?.bucket;
     const sourceFilter = options?.sourceFilter;
-    const wantsMixedFormats =
-      (sourceFilter === 'instagram' || sourceFilter === 'facebook') &&
-      options?.mediaOnly !== 'video' &&
-      bucket !== 'shorts' &&
-      !(options?.minDurationSec && options.minDurationSec > 0);
     const queryLower = String(options?.query || '').trim().toLowerCase();
     const maxDurOpt = options?.maxDurationSec ?? (!sourceFilter && (bucket === 'home' || bucket === 'shorts') ? 120 : undefined);
     const [tkRes, metaRes, cnRes] = await Promise.all([
@@ -149,7 +139,6 @@ export const standaloneSocialFeedService = {
               excludeIds: options?.excludeIds,
               minDurationSec: options?.minDurationSec,
               maxDurationSec: maxDurOpt,
-              mediaOnly: wantsMixedFormats ? undefined : 'video',
             })
             .catch(() => ({ posts: [] as Post[], creators: [], hasMore: false }))
         : Promise.resolve({ posts: [] as Post[], creators: [], hasMore: false }),
@@ -221,71 +210,53 @@ export const standaloneSocialFeedService = {
       );
     };
 
-    const strictVideoFilter = (list: Post[]): Post[] =>
-      filterPlayableVideos(list).filter(
-        (p) => p.mediaType !== 'image' && p.mediaType !== 'none'
-      );
-
-    const filterMetaFormat = (list: Post[], src: 'instagram' | 'facebook'): Post[] => {
-      if (!wantsMixedFormats) return strictVideoFilter(list);
-      return filterPlayableVideos(list).filter((p) => {
-        if (src === 'instagram' && p.mediaType === 'none') return false;
-        if (p.mediaType === 'none') return String(p.content || '').trim().length >= 8;
-        if (p.mediaType === 'image') {
-          return Boolean(p.mediaUrl || (Array.isArray(p.images) && p.images.length > 0));
-        }
-        return true;
-      });
-    };
-
     const tkList = rankPlatform98(
-      filterLane(strictVideoFilter((tkRes.posts || []).map(normalizePostForBrowser))),
+      filterLane(filterPlayableVideos((tkRes.posts || []).map(normalizePostForBrowser))),
       'tiktok'
     );
     const igList = rankPlatform98(
       filterLane(
-        filterMetaFormat(
-          (metaRes.posts || []).filter((p) => p.source === 'instagram').map(normalizePostForBrowser),
-          'instagram'
+        filterPlayableVideos(
+          (metaRes.posts || []).filter((p) => p.source === 'instagram').map(normalizePostForBrowser)
         )
       ),
       'instagram'
     );
     const fbList = rankPlatform98(
       filterLane(
-        filterMetaFormat(
-          (metaRes.posts || []).filter((p) => p.source === 'facebook').map(normalizePostForBrowser),
-          'facebook'
+        filterPlayableVideos(
+          (metaRes.posts || []).filter((p) => p.source === 'facebook').map(normalizePostForBrowser)
         )
       ),
       'facebook'
     );
     const rnList = filterLane(
-      strictVideoFilter(
+      filterPlayableVideos(
         (cnRes.posts || []).filter((p) => p.source === 'rednote').map(normalizePostForBrowser)
       )
     );
     const bbList = filterLane(
-      strictVideoFilter(
+      filterPlayableVideos(
         (cnRes.posts || []).filter((p) => p.source === 'bilibili').map(normalizePostForBrowser)
       )
     );
     const dyList = filterLane(
-      strictVideoFilter(
+      filterPlayableVideos(
         (cnRes.posts || []).filter((p) => p.source === 'douyin').map(normalizePostForBrowser)
       )
     );
 
     const posts = sourceFilter
-      ? (sourceFilter === 'bilibili'
-          ? bbList
-          : sourceFilter === 'tiktok'
-            ? tkList
-            : sourceFilter === 'instagram'
-              ? igList
-              : fbList
+      ? filterPlayableVideos(
+          sourceFilter === 'bilibili'
+            ? bbList
+            : sourceFilter === 'tiktok'
+              ? tkList
+              : sourceFilter === 'instagram'
+                ? igList
+                : fbList
         ).slice(0, pageSize)
-      : strictVideoFilter(
+      : filterPlayableVideos(
           interleaveSocialBuckets(tkList, igList, fbList, rnList, bbList, dyList, pageSize)
         );
 

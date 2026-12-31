@@ -161,187 +161,6 @@ const AVRO_WORD_OVERRIDES: Record<string, string> = {
   moja: 'মজা',
   kosto: 'কষ্ট',
   khushi: 'খুশি',
-  chomotkar: 'চমৎকার',
-  aschorjo: 'আশ্চর্য',
-  bujhlam: 'বুঝলাম',
-  bujhechi: 'বুঝেছি',
-  bujhini: 'বুঝিনি',
-  parlam: 'পারলাম',
-  dekhlam: 'দেখলাম',
-  dekhechi: 'দেখেছি',
-  shunlam: 'শুনলাম',
-  shunechi: 'শুনেছি',
-  bollam: 'বললাম',
-  bolechi: 'বলেছি',
-  korechi: 'করেছি',
-  korte: 'করতে',
-  korben: 'করবেন',
-  korun: 'করুন',
-  hobena: 'হবেনা',
-  hoise: 'হইছে',
-  hoiche: 'হয়েছে',
-  ekta: 'একটা',
-  ekdom: 'একদম',
-  ektu: 'একটু',
-  asole: 'আসলে',
-  ashole: 'আসলে',
-  sotti: 'সত্যি',
-  shotti: 'সত্যি',
-  shobai: 'সবাই',
-  sobai: 'সবাই',
-  shobar: 'সবার',
-  sobar: 'সবার',
-  shob: 'সব',
-  sob: 'সব',
-  shobkichu: 'সবকিছু',
-  sobkichu: 'সবকিছু',
-  mon: 'মন',
-  mone: 'মনে',
-  haste: 'হাসতে',
-  hashi: 'হাসি',
-  kanna: 'কান্না',
-  swapno: 'স্বপ্ন',
-  sopno: 'স্বপ্ন',
-  asha: 'আশা',
-  bishwas: 'বিশ্বাস',
-  bissas: 'বিশ্বাস',
-  protidin: 'প্রতিদিন',
-  shondha: 'সন্ধ্যা',
-  dupur: 'দুপুর',
-  ranna: 'রান্না',
-  khawa: 'খাওয়া',
-  ghor: 'ঘর',
-  bari: 'বাড়ি',
-  gram: 'গ্রাম',
-  shohor: 'শহর',
-  chhatro: 'ছাত্র',
-  kaj: 'কাজ',
-  taka: 'টাকা',
-  poisha: 'পয়সা',
-  mobile: 'মোবাইল',
-  phone: 'ফোন',
-  video: 'ভিডিও',
-  ganer: 'গানের',
-  gaan: 'গান',
-  cinema: 'সিনেমা',
-  comment: 'কমেন্ট',
-  like: 'লাইক',
-  share: 'শেয়ার',
-  follow: 'ফলো',
-  subscribe: 'সাবস্ক্রাইব',
-  super: 'সুপার',
-  nice: 'নাইস',
-  best: 'বেস্ট',
-  love: 'লাভ',
-  sorry: 'সরি',
-  thanks: 'থ্যাংকস',
-  welcome: 'ওয়েলকাম',
-  hello: 'হ্যালো',
-  bondhura: 'বন্ধুরা',
-  bhaijan: 'ভাইজান',
-  vaia: 'ভাইয়া',
-  bhaiya: 'ভাইয়া',
-  dada: 'দাদা',
-  didi: 'দিদি',
-  chacha: 'চাচা',
-  mama: 'মামা',
-  khala: 'খালা',
-  ammu: 'আম্মু',
-  abbu: 'আব্বু',
-  bhalo_laglo: 'ভালো লাগলো',
-  laglo: 'লাগলো',
-  lage: 'লাগে',
-  lagche: 'লাগছে',
-  lagse: 'লাগছে',
-  keno_jano: 'কেন যেন',
-  jano: 'যেন',
-  kintu: 'কিন্তু',
-  tahole: 'তাহলে',
-  tobe: 'তবে',
-  ar: 'আর',
-  ebong: 'এবং',
-  ba: 'বা',
-  athoba: 'অথবা',
-  jodi: 'যদি',
-  jodio: 'যদিও',
-  karon: 'কারণ',
-  tai: 'তাই',
-  shejonno: 'সেজন্য',
-  sejonno: 'সেজন্য',
-  jonno: 'জন্য',
-  sathe: 'সাথে',
-  shathe: 'সাথে',
-  upore: 'উপরে',
-  niche: 'নিচে',
-  samne: 'সামনে',
-  shamne: 'সামনে',
-  pichone: 'পিছনে',
-  piche: 'পিছে',
-  vitore: 'ভিতরে',
-  baire: 'বাইরে',
-  ekhane: 'এখানে',
-  okhane: 'ওখানে',
-  sekhane: 'সেখানে',
-  shekhane: 'সেখানে',
-  akhane: 'এখানে',
-  amio: 'আমিও',
-  tumio: 'তুমিও',
-  apnio: 'আপনিও',
-  keu: 'কেউ',
-  kichu: 'কিছু',
-  kichui: 'কিছুই',
-  ekhono: 'এখনো',
-  akhono: 'এখনো',
-  kokhono: 'কখনো',
-  shobshomoy: 'সবসময়',
-  sobsomoy: 'সবসময়',
-  protibar: 'প্রতিবার',
-  abar: 'আবার',
-  notun: 'নতুন',
-  purono: 'পুরনো',
-  boro: 'বড়',
-  choto: 'ছোট',
-  prochur: 'প্রচুর',
-  alpo: 'অল্প',
-  beshi: 'বেশি',
-  kom: 'কম',
-  shohoj: 'সহজ',
-  kothin: 'কঠিন',
-  shotti_kotha: 'সত্যি কথা',
-  mithya: 'মিথ্যা',
-  alokito: 'আলোকিত',
-  andhokar: 'অন্ধকার',
-  bristi: 'বৃষ্টি',
-  rod: 'রোদ',
-  akash: 'আকাশ',
-  nodi: 'নদী',
-  ful: 'ফুল',
-  pahar: 'পাহাড়',
-  somudro: 'সমুদ্র',
-  shomudro: 'সমুদ্র',
-  chand: 'চাঁদ',
-  tara_sky: 'তারা',
-  shurjo: 'সূর্য',
-  pakhi: 'পাখি',
-  gach: 'গাছ',
-  boi: 'বই',
-  kalam: 'কলম',
-  school: 'স্কুল',
-  college: 'কলেজ',
-  university: 'বিশ্ববিদ্যালয়',
-  porikkha: 'পরীক্ষা',
-  khela: 'খেলা',
-  cricket: 'ক্রিকেট',
-  football: 'ফুটবল',
-  jitbo: 'জিতবো',
-  shabash: 'সাবাশ',
-  shuvokamona: 'শুভকামনা',
-  shubhokamona: 'শুভকামনা',
-  eid: 'ঈদ',
-  mubarak: 'মোবারক',
-  puja: 'পূজা',
-  jonmodin: 'জন্মদিন',
-  biye: 'বিয়ে',
 };
 
 const BN_CONSONANTS: Array<[string, string]> = [
@@ -534,25 +353,12 @@ export function getAvroSuggestions(phoneticBuffer: string): string[] {
 
   const lower = phoneticBuffer.toLowerCase();
   for (const [latin, bn] of Object.entries(AVRO_WORD_OVERRIDES)) {
-    if (latin === lower) {
-      results.add(bn);
-    }
-  }
-  for (const [latin, bn] of Object.entries(AVRO_WORD_OVERRIDES)) {
     if (latin.startsWith(lower)) {
       results.add(bn);
-      if (results.size >= 8) break;
+      if (results.size >= 6) break;
     }
   }
-  if (primary && results.size < 8) {
-    for (const w of BN_COMMON_WORDS) {
-      if (w.startsWith(primary)) {
-        results.add(w);
-        if (results.size >= 8) break;
-      }
-    }
-  }
-  return Array.from(results).slice(0, 8);
+  return Array.from(results).slice(0, 6);
 }
 
 // ============================================================================
@@ -1271,117 +1077,14 @@ export function recordLearnedWord(langId: string, word: string): void {
   }
 }
 
-const BN_COMMON_WORDS: string[] = Array.from(
-  new Set([
-    'আমি', 'আমরা', 'আমার', 'আমাকে', 'আমাদের', 'তুমি', 'তোমার', 'তোমাকে', 'তোমরা', 'তোমাদের',
-    'আপনি', 'আপনার', 'আপনাকে', 'আপনারা', 'সে', 'তার', 'তারা', 'তিনি', 'ভাই', 'ভাইয়া', 'আপু',
-    'বন্ধু', 'বন্ধুরা', 'সবাই', 'সবার', 'সব', 'সবকিছু', 'ভালো', 'ভালোবাসি', 'ভালোবাসা', 'ভালো আছি',
-    'কেমন', 'আছো', 'আছেন', 'আছি', 'আছে', 'নাই', 'নেই', 'কি', 'কেন', 'কবে', 'কোথায়', 'কিভাবে',
-    'ধন্যবাদ', 'আসসালামু', 'আলাইকুম', 'ওয়ালাইকুম', 'সালাম', 'আলহামদুলিল্লাহ', 'মাশাআল্লাহ', 'ইনশাআল্লাহ',
-    'সুবহানাল্লাহ', 'সুন্দর', 'চমৎকার', 'দারুণ', 'অসাধারণ', 'অনেক', 'খুব', 'একদম', 'একটা', 'একটু',
-    'কথা', 'করো', 'করছি', 'করছেন', 'করে', 'করব', 'করবো', 'করতে', 'হবে', 'হয়েছে', 'হয়ে', 'হয়',
-    'না', 'হ্যাঁ', 'জি', 'হুম', 'ঠিক', 'এই', 'ওই', 'এটা', 'ওটা', 'এখন', 'তখন', 'আজ', 'আজকে',
-    'কাল', 'সকাল', 'দুপুর', 'বিকাল', 'সন্ধ্যা', 'রাত', 'শুভ', 'দিন', 'গান', 'ছবি', 'ভিডিও', 'মুভি',
-    'নাটক', 'গল্প', 'কবিতা', 'বই', 'বাংলা', 'বাংলাদেশ', 'ঢাকা', 'মাদারল্যান্ড', 'মানুষ', 'জীবন',
-    'সময়', 'খাবার', 'পানি', 'চা', 'ভাত', 'বিরিয়ানি', 'যাবো', 'আসো', 'আসবো', 'দেখো', 'দেখি',
-    'দেখবো', 'দেখলাম', 'শোনো', 'শুনছি', 'জানি', 'জানিনা', 'বলো', 'বলছি', 'বললাম', 'পারবো', 'পারি',
-    'দরকার', 'লাগবে', 'লাগলো', 'লাগে', 'মজার', 'মজা', 'কষ্ট', 'খুশি', 'হাসি', 'কান্না', 'স্বপ্ন',
-    'আশা', 'বিশ্বাস', 'প্রতিদিন', 'বৃষ্টি', 'আকাশ', 'নদী', 'ফুল', 'চাঁদ', 'সূর্য', 'পাখি',
-    'কমেন্ট', 'লাইক', 'শেয়ার', 'নতুন', 'পুরনো', 'বড়', 'ছোট', 'বেশি', 'কম', 'সহজ', 'কঠিন',
-    'সত্যি', 'আসলে', 'কিন্তু', 'তাহলে', 'কারণ', 'তাই', 'জন্য', 'সাথে', 'উপরে', 'নিচে', 'সামনে',
-    'পিছনে', 'ভিতরে', 'বাইরে', 'এখানে', 'ওখানে', 'সবসময়', 'আবার', 'কেউ', 'কিছু', 'এখনো', 'কখনো',
-  ])
-);
-
-const EN_COMMON_WORDS: string[] = [
-  'the', 'and', 'you', 'that', 'this', 'with', 'for', 'are', 'have', 'was', 'not', 'but', 'what',
-  'all', 'your', 'just', 'like', 'good', 'great', 'nice', 'love', 'awesome', 'amazing', 'cool',
-  'wow', 'very', 'really', 'so', 'much', 'thank', 'thanks', 'hello', 'hey', 'hi', 'welcome',
-  'please', 'sorry', 'yes', 'no', 'okay', 'ok', 'sure', 'fine', 'well', 'best', 'better',
-  'beautiful', 'wonderful', 'fantastic', 'brilliant', 'super', 'perfect', 'happy', 'funny',
-  'video', 'movie', 'music', 'song', 'story', 'photo', 'post', 'comment', 'share', 'follow',
-  'watch', 'watching', 'looking', 'doing', 'going', 'coming', 'making', 'trying', 'knowing',
-  'think', 'know', 'want', 'need', 'feel', 'see', 'look', 'wait', 'work', 'time', 'today',
-  'tonight', 'tomorrow', 'morning', 'afternoon', 'evening', 'night', 'always', 'never', 'maybe',
-  'here', 'there', 'where', 'when', 'why', 'how', 'who', 'which', 'because', 'about', 'right',
-  'true', 'real', 'really', 'bro', 'friend', 'friends', 'family', 'everyone', 'people', 'world',
-  'life', 'home', 'motherland', 'bangladesh', 'dhaka', 'india', 'cheers', 'congrats', 'respect',
-  'keep', 'going', 'stay', 'safe', 'enjoy', 'favorite', 'favourite', 'episode', 'part', 'next',
-];
-
-const HI_COMMON_WORDS: string[] = [
-  'नमस्ते', 'नमस्कार', 'धन्यवाद', 'शुक्रिया', 'भारत', 'इंडिया', 'कैसे', 'कैसे हो', 'क्या', 'क्यों',
-  'कहाँ', 'कब', 'आप', 'तुम', 'मैं', 'हम', 'मेरा', 'तुम्हारा', 'अच्छा', 'बहुत', 'बढ़िया', 'सुंदर',
-  'प्यार', 'दिल', 'दोस्त', 'भाई', 'बहन', 'जी', 'हाँ', 'नहीं', 'ठीक', 'सुबह', 'शाम', 'रात',
-  'शुभ', 'दिन', 'वीडियो', 'गाना', 'फिल्म', 'कहानी', 'खूबसूरत', 'शानदार', 'मस्त', 'जबरदस्त',
-];
-
-const NEXT_WORD_BIGRAMS: Record<string, string[]> = {
-  // Bangla next-word predictions
-  'আমি': ['ভালো', 'তোমাকে', 'এখন', 'আছি', 'দেখছি', 'বলছি'],
-  'আমরা': ['সবাই', 'বাংলাদেশি', 'একসাথে', 'ভালো', 'করবো', 'আছি'],
-  'আমার': ['ভালো', 'প্রিয়', 'সোনার', 'বন্ধু', 'মনে', 'কাছে'],
-  'তুমি': ['কেমন', 'কোথায়', 'কি', 'খুব', 'আমার', 'এখন'],
-  'তোমার': ['সাথে', 'জন্য', 'কথা', 'ভালো', 'ছবি', 'ভিডিও'],
-  'আপনি': ['কেমন', 'কোথায়', 'খুব', 'দয়া', 'কি', 'এখন'],
-  'আপনার': ['ভিডিও', 'কথা', 'জন্য', 'সাথে', 'অনেক', 'কাজ'],
-  'কেমন': ['আছো', 'আছেন', 'লাগলো', 'হয়েছে', 'আছে', 'চলছে'],
-  'অনেক': ['সুন্দর', 'ভালো', 'ধন্যবাদ', 'মজার', 'দারুণ', 'কষ্ট'],
-  'খুব': ['সুন্দর', 'ভালো', 'মজার', 'দারুণ', 'অসাধারণ', 'ভালোবাসি'],
-  'একদম': ['ঠিক', 'সত্যি', 'অসাধারণ', 'সুন্দর', 'মজার', 'দারুণ'],
-  'ভালো': ['আছি', 'লাগলো', 'হয়েছে', 'থাকো', 'থাকবেন', 'কথা'],
-  'এই': ['ভিডিও', 'গানটা', 'মুভিটা', 'পোস্ট', 'কথা', 'জিনিস'],
-  'কি': ['হয়েছে', 'করছো', 'খবর', 'সুন্দর', 'ব্যাপার', 'বলবো'],
-  'সবাই': ['কেমন', 'মিলে', 'ভালো', 'আসসালামু', 'দেখো', 'শোনো'],
-  'শুভ': ['সকাল', 'রাত্রি', 'সন্ধ্যা', 'জন্মদিন', 'দিন', 'বিকাল'],
-  'আসসালামু': ['আলাইকুম', 'আলাইকুম ভাই', 'আলাইকুম সবাই'],
-  'ওয়ালাইকুম': ['আসসালাম', 'সালাম'],
-  'জয়': ['বাংলা', 'বাংলাদেশ'],
-  // English next-word predictions
-  'i': ['am', 'love', 'like', 'think', 'want', 'really'],
-  'you': ['are', 'look', 'did', 'have', 'want', 'know'],
-  'thank': ['you', 'you so much', 'you bro', 'goodness'],
-  'thanks': ['a lot', 'so much', 'for', 'bro', 'everyone'],
-  'how': ['are', 'is', 'was', 'much', 'did', 'about'],
-  'this': ['is', 'video', 'movie', 'looks', 'was', 'song'],
-  'that': ['is', 'was', 'looks', 'sounds', 'means', 'one'],
-  'very': ['nice', 'good', 'cool', 'beautiful', 'amazing', 'interesting'],
-  'so': ['good', 'nice', 'cool', 'happy', 'much', 'true'],
-  'good': ['morning', 'night', 'evening', 'job', 'work', 'vibes'],
-  'what': ['a', 'is', 'are', 'do', 'about', 'happened'],
-  'love': ['this', 'it', 'you', 'the', 'from', 'bangladesh'],
-  'great': ['video', 'work', 'job', 'post', 'movie', 'music'],
-  'awesome': ['video', 'work', 'post', 'job', 'song', 'vibes'],
-};
-
 export function getSuggestionsForContext(
   lang: KeyboardLanguage,
   activeBuffer: string,
-  precedingWord: string,
-  previousCommittedWord = ''
+  precedingWord: string
 ): string[] {
-  const prevKey = previousCommittedWord.trim().replace(/[.,!?।]+$/, '').toLowerCase();
-  const bigramNext = (NEXT_WORD_BIGRAMS[previousCommittedWord.trim()] || NEXT_WORD_BIGRAMS[prevKey] || []);
-
-  if (lang.scriptMode === 'avro-bn') {
-    if (activeBuffer) {
-      return getAvroSuggestions(activeBuffer);
-    }
-    const cleanPrefix = precedingWord.trim();
-    if (cleanPrefix) {
-      const latinAttempt = /^[a-zA-Z]+$/.test(cleanPrefix) ? getAvroSuggestions(cleanPrefix) : [];
-      const bnPrefixMatches = BN_COMMON_WORDS.filter((w) => w.startsWith(cleanPrefix));
-      const bnContainsMatches =
-        bnPrefixMatches.length < 4
-          ? BN_COMMON_WORDS.filter((w) => !w.startsWith(cleanPrefix) && w.includes(cleanPrefix))
-          : [];
-      const merged = Array.from(
-        new Set([...latinAttempt, ...bnPrefixMatches, ...bnContainsMatches])
-      );
-      if (merged.length > 0) return merged.slice(0, 6);
-    }
+  if (lang.scriptMode === 'avro-bn' && activeBuffer) {
+    return getAvroSuggestions(activeBuffer);
   }
-
   if (lang.scriptMode === 'pinyin-zh' && activeBuffer) {
     const candidates = getPinyinCandidates(activeBuffer);
     if (candidates.length > 0) return candidates;
@@ -1392,16 +1095,7 @@ export function getSuggestionsForContext(
   }
   if (lang.scriptMode === 'phonetic-hi' && activeBuffer) {
     const hi = transliterateHindiPhonetic(activeBuffer);
-    const low = activeBuffer.toLowerCase();
-    const hiDictMatches = Object.entries(HI_WORD_OVERRIDES)
-      .filter(([k]) => k.startsWith(low))
-      .map(([, v]) => v);
-    const hiPrefixMatches = hi
-      ? HI_COMMON_WORDS.filter((w) => w.startsWith(hi))
-      : [];
-    return Array.from(
-      new Set([hi, ...hiDictMatches, ...hiPrefixMatches, ...HI_COMMON_WORDS, ...lang.suggestions])
-    ).slice(0, 6);
+    return Array.from(new Set([hi, ...lang.suggestions])).slice(0, 6);
   }
 
   let learned: string[] = [];
@@ -1415,44 +1109,13 @@ export function getSuggestionsForContext(
     // ignore
   }
 
-  const extraCorpus =
-    lang.code === 'bn'
-      ? BN_COMMON_WORDS
-      : lang.code.startsWith('en')
-      ? EN_COMMON_WORDS
-      : lang.code === 'hi'
-      ? HI_COMMON_WORDS
-      : [];
-
-  const pool = Array.from(new Set([...learned, ...lang.suggestions, ...extraCorpus]));
-  const rawPrefix = precedingWord.trim();
-  const prefix = rawPrefix.toLowerCase();
-  const startsCapital = Boolean(rawPrefix && rawPrefix[0] === rawPrefix[0].toUpperCase() && rawPrefix[0] !== rawPrefix[0].toLowerCase());
-  const matchCase = (word: string) =>
-    startsCapital && word && /^[a-z]/.test(word) ? word[0].toUpperCase() + word.slice(1) : word;
-
+  const pool = Array.from(new Set([...learned, ...lang.suggestions]));
+  const prefix = precedingWord.trim().toLowerCase();
   if (prefix) {
-    const prefixMatches = pool.filter((w) => w.toLowerCase().startsWith(prefix));
-    const containsMatches =
-      prefixMatches.length < 5
-        ? pool.filter((w) => !w.toLowerCase().startsWith(prefix) && w.toLowerCase().includes(prefix))
-        : [];
-    const combined = Array.from(new Set([...prefixMatches, ...containsMatches]));
-    if (combined.length > 0) {
-      return combined.slice(0, 6).map(matchCase);
-    }
+    const matches = pool.filter((w) => w.toLowerCase().startsWith(prefix));
+    if (matches.length > 0) return matches.slice(0, 6);
   }
-
-  const idlePool = Array.from(
-    new Set([
-      ...bigramNext,
-      ...learned,
-      ...lang.suggestions,
-      ...extraCorpus,
-    ])
-  ).filter((w) => !prevKey || w.toLowerCase() !== prevKey);
-
-  return idlePool.slice(0, 6);
+  return pool.slice(0, 6);
 }
 
 // ============================================================================

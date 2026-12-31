@@ -13066,15 +13066,9 @@ app.get('/api/social/mixed', ah(async (req: Request, res: Response) => {
   const excludeIds = getExcludeSetFromReq(req);
   const crossExcludeIds = getCrossExcludeSetFromReq(req);
   const strictExclude = req.query.strictExclude === '1';
-  const mediaOnly = String(req.query.mediaOnly || '').trim().toLowerCase();
   const minDurationSec = Math.max(0, parseInt(String(req.query.minDuration || '0'), 10) || 0);
   const maxDurationSec = Math.max(0, parseInt(String(req.query.maxDuration || '0'), 10) || 0);
   const bucket = String(req.query.bucket || '').trim().toLowerCase();
-  const wantsMixedFormats =
-    (sourceFilter === 'facebook' || sourceFilter === 'instagram') &&
-    mediaOnly !== 'video' &&
-    bucket !== 'shorts' &&
-    minDurationSec === 0;
   const seed = getSeedFromReq(req);
   const userCountry = getUserCountryFromReq(req);
   const profile = currentUserId ? await db.getRecommendationProfile(currentUserId) : null;
@@ -13113,7 +13107,6 @@ app.get('/api/social/mixed', ah(async (req: Request, res: Response) => {
       (p) =>
         isAuthenticSocialPost(p) &&
         isServerMediaPostPlayable(p) &&
-        (wantsMixedFormats || (p.mediaType || 'video') === 'video') &&
         (!sourceFilter || p.source === sourceFilter) &&
         matchesSearchTokens(p)
     ).length;
@@ -13180,14 +13173,10 @@ app.get('/api/social/mixed', ah(async (req: Request, res: Response) => {
       list.filter((p) => {
         if (!isAuthenticSocialPost(p)) return false;
         if (!isServerMediaPostPlayable(p)) return false;
-        const postMediaType = p.mediaType || 'video';
-        // Strict format isolation: ONLY Facebook & Instagram (non-Reels/Watch feeds) receive photo/text posts
-        if (!wantsMixedFormats && postMediaType !== 'video') return false;
-        if (sourceFilter === 'instagram' && postMediaType === 'none') return false;
         if (sourceFilter && p.source !== sourceFilter) return false;
         const isLiveMatch = liveMatchedIds.has(p.id) || Boolean(p.externalId && liveMatchedIds.has(p.externalId));
         if (searchQ && !isLiveMatch && !matchesSearchTokens(p)) return false;
-        // Strip Chinese/CJK content from Facebook ONLY while keeping Bilibili completely untouched
+        // Strip Chinese/CJK content from Facebook Watch ONLY while keeping Bilibili completely untouched
         if (p.source === 'facebook') {
           const fbHead = `${p.content || ''} ${p.author?.displayName || ''}`;
           if (/[\u4e00-\u9fff\u3400-\u4dbf]/.test(fbHead) && !/[\u3040-\u30ff\uac00-\ud7af]/.test(fbHead)) {
@@ -13200,13 +13189,11 @@ app.get('/api/social/mixed', ah(async (req: Request, res: Response) => {
         if (useExclude && matchesIdSet(excludeIds, p.id, ext)) return false;
         if (notInterestedIds.has(p.id) || (ext && notInterestedIds.has(ext))) return false;
         if (hiddenCreators.has(p.author.id)) return false;
-        if (postMediaType === 'video') {
-          const durSec = getSocialPostDurationSeconds(p);
-          if (minDurationSec > 0 && durSec < minDurationSec) return false;
-          if (maxDurationSec > 0 && durSec > maxDurationSec) return false;
-          // Reserve >120s social videos strictly for the large Video Section bucket (skip when single platform mode is active)
-          if (!sourceFilter && (bucket === 'home' || bucket === 'shorts') && durSec > 120) return false;
-        }
+        const durSec = getSocialPostDurationSeconds(p);
+        if (minDurationSec > 0 && durSec < minDurationSec) return false;
+        if (maxDurationSec > 0 && durSec > maxDurationSec) return false;
+        // Reserve >120s social videos strictly for the large Video Section bucket (skip when single platform mode is active)
+        if (!sourceFilter && (bucket === 'home' || bucket === 'shorts') && durSec > 120) return false;
         return true;
       });
 
@@ -13288,168 +13275,22 @@ app.get('/api/social/mixed', ah(async (req: Request, res: Response) => {
     const rotatePreferCountry = (arr: Post[], step: number) =>
       prioritizeCountryAndLangInBucket(rotateList(arr, step));
 
-    // Authentic Facebook EdgeRank (Affinity × MSI Weight ÷ Time Decay) + Format Interleaving
-    const rankFacebookEdgeRank = (arr: Post[], step: number): Post[] => {
-      if (arr.length <= 1) return arr;
-      const nowMs = Date.now();
-      const kwMap = profile?.keywordScores || {};
-      const interestTokens = new Set((profile?.searchInterests || []).map((t) => String(t).toLowerCase()));
-      const scored = arr.map((p) => {
-        const hay = `${p.content || ''} ${(p.hashtags || []).join(' ')} ${p.author?.displayName || ''}`.toLowerCase();
-        const creatorAff = Number(profile?.creatorScores?.[p.author.id] || 0) * 18;
-        let topicAff = 0;
-        for (const tok of interestTokens) {
-          if (tok.length >= 2 && hay.includes(tok)) topicAff += 12;
-        }
-        for (const [kw, sc] of Object.entries(kwMap)) {
-          if (kw.length >= 3 && hay.includes(kw.toLowerCase())) {
-            topicAff += Math.min(20, Number(sc) * 2);
-          }
-        }
-        const countryAff =
-          p.countryCode && userCountry && p.countryCode.toUpperCase() === userCountry.toUpperCase() ? 22 : 0;
-        const verifiedAff = p.author?.isVerified ? 14 : 0;
-        const affinity = 10 + creatorAff + topicAff + countryAff + verifiedAff;
-
-        const likes = Number(p.stats?.likes || 0);
-        const comments = Number(p.stats?.comments || 0);
-        const shares = Number(p.stats?.shares || 0);
-        const views = Number(p.stats?.views || 0);
-        // MSI favors comments (5x) & reshares (6.5x) over passive views
-        const msiWeight = Math.log1p(comments * 5 + shares * 6.5 + likes * 1.4 + views * 0.025) * 14;
-        const fmt: 'collage' | 'photo' | 'text' | 'video' =
-          p.mediaType === 'image' && p.images && p.images.length >= 2
-            ? 'collage'
-            : p.mediaType === 'image'
-            ? 'photo'
-            : p.mediaType === 'none'
-            ? 'text'
-            : 'video';
-        const fmtBoost = fmt === 'collage' ? 9 : fmt === 'text' ? 8 : fmt === 'photo' ? 7 : 6;
-        const ageHours = Math.max(0.5, (nowMs - (Date.parse(p.createdAt || '') || nowMs)) / 3600000);
-        const timeDecay = Math.pow(ageHours + 2, 0.34);
-
-        let idJitter = 0;
-        const keyStr = `${p.id}_${step}`;
-        for (let i = 0; i < keyStr.length; i++) idJitter = (idJitter * 31 + keyStr.charCodeAt(i)) % 97;
-
-        const edgeRankScore = ((affinity + msiWeight + fmtBoost) / timeDecay) + (idJitter / 97) * 4;
-        return { p, fmt, edgeRankScore };
-      });
-      scored.sort((a, b) => b.edgeRankScore - a.edgeRankScore);
-
-      // Format interleaving (text / photo / collage / video) & creator spacing like genuine Facebook News Feed
-      const byFmt: Record<'collage' | 'photo' | 'text' | 'video', Post[]> = {
-        collage: [],
-        photo: [],
-        text: [],
-        video: [],
-      };
-      for (const s of scored) byFmt[s.fmt].push(s.p);
-      const result: Post[] = [];
-      const orderCycle: Array<'photo' | 'video' | 'text' | 'collage'> = ['photo', 'video', 'text', 'collage', 'video', 'photo'];
-      let safety = scored.length * 4;
-      while (result.length < scored.length && safety-- > 0) {
-        for (const fmt of orderCycle) {
-          const bucketArr = byFmt[fmt];
-          if (bucketArr.length > 0) {
-            const lastCreator = result[result.length - 1]?.author?.id;
-            const pickIdx = bucketArr.findIndex((c) => c.author?.id !== lastCreator);
-            const idx = pickIdx >= 0 ? pickIdx : 0;
-            result.push(bucketArr.splice(idx, 1)[0]);
-          }
-        }
-      }
-      return result;
-    };
-
-    // Authentic Instagram Ranking Algorithm (Engagement Velocity + Interest Affinity + Visual Interleaving)
-    const rankInstagramDiscovery = (arr: Post[], step: number): Post[] => {
-      if (arr.length <= 1) return arr;
-      const nowMs = Date.now();
-      const kwMap = profile?.keywordScores || {};
-      const interestTokens = new Set((profile?.searchInterests || []).map((t) => String(t).toLowerCase()));
-      const scored = arr.map((p) => {
-        const hay = `${p.content || ''} ${(p.hashtags || []).join(' ')} ${p.author?.displayName || ''}`.toLowerCase();
-        const creatorAff = Number(profile?.creatorScores?.[p.author.id] || 0) * 20;
-        let topicAff = 0;
-        for (const tok of interestTokens) {
-          if (tok.length >= 2 && hay.includes(tok)) topicAff += 14;
-        }
-        for (const [kw, sc] of Object.entries(kwMap)) {
-          if (kw.length >= 3 && hay.includes(kw.toLowerCase())) {
-            topicAff += Math.min(22, Number(sc) * 2.2);
-          }
-        }
-        const verifiedAff = p.author?.isVerified ? 12 : 0;
-        const likes = Number(p.stats?.likes || 0);
-        const comments = Number(p.stats?.comments || 0);
-        const shares = Number(p.stats?.shares || 0);
-        const views = Number(p.stats?.views || 0);
-        const ageHours = Math.max(0.5, (nowMs - (Date.parse(p.createdAt || '') || nowMs)) / 3600000);
-        const engVelocity = (Math.log1p(likes * 1.6 + comments * 4.5 + shares * 5.2 + views * 0.025) * 16) / Math.pow(ageHours + 1.5, 0.28);
-        const fmt: 'carousel' | 'photo' | 'reel' =
-          p.mediaType === 'image' && p.images && p.images.length >= 2
-            ? 'carousel'
-            : p.mediaType === 'image'
-            ? 'photo'
-            : 'reel';
-        const fmtBoost = fmt === 'carousel' ? 9 : fmt === 'photo' ? 7 : 7;
-
-        let idJitter = 0;
-        const keyStr = `${p.id}_${step}`;
-        for (let i = 0; i < keyStr.length; i++) idJitter = (idJitter * 31 + keyStr.charCodeAt(i)) % 97;
-
-        return { p, fmt, score: creatorAff + topicAff + verifiedAff + engVelocity + fmtBoost + (idJitter / 97) * 4 };
-      });
-      scored.sort((a, b) => b.score - a.score);
-
-      const byFmt: Record<'carousel' | 'photo' | 'reel', Post[]> = {
-        carousel: [],
-        photo: [],
-        reel: [],
-      };
-      for (const s of scored) byFmt[s.fmt].push(s.p);
-      const result: Post[] = [];
-      const orderCycle: Array<'carousel' | 'photo' | 'reel'> = ['carousel', 'reel', 'photo', 'carousel', 'photo', 'reel'];
-      let safety = scored.length * 4;
-      while (result.length < scored.length && safety-- > 0) {
-        for (const fmt of orderCycle) {
-          const bucketArr = byFmt[fmt];
-          if (bucketArr.length > 0) {
-            const lastCreator = result[result.length - 1]?.author?.id;
-            const pickIdx = bucketArr.findIndex((c) => c.author?.id !== lastCreator);
-            const idx = pickIdx >= 0 ? pickIdx : 0;
-            result.push(bucketArr.splice(idx, 1)[0]);
-          }
-        }
-      }
-      return result;
-    };
-
-    const rankIgBucket = (arr: Post[], step: number) =>
-      sourceFilter === 'instagram' ? rankInstagramDiscovery(arr, step) : rotatePreferCountry(arr, step);
-    const rankFbBucket = (arr: Post[], step: number) =>
-      sourceFilter === 'facebook' ? rankFacebookEdgeRank(arr, step) : rotatePreferCountry(arr, step);
-
     const unseenBb = rotatePreferCountry(partitionByLane(unseenPool.filter((p) => p.source === 'bilibili')), seedHash);
     const unseenTk = rotatePreferCountry(partitionByLane(unseenPool.filter((p) => p.source === 'tiktok')), seedHash);
-    const unseenIg = rankIgBucket(partitionByLane(unseenPool.filter((p) => p.source === 'instagram')), seedHash);
-    const unseenFb = rankFbBucket(partitionByLane(unseenPool.filter((p) => p.source === 'facebook')), seedHash);
+    const unseenIg = rotatePreferCountry(partitionByLane(unseenPool.filter((p) => p.source === 'instagram')), seedHash);
+    const unseenFb = rotatePreferCountry(partitionByLane(unseenPool.filter((p) => p.source === 'facebook')), seedHash);
 
     const pickFallbackForPlatform = (
       src: 'bilibili' | 'tiktok' | 'instagram' | 'facebook',
       primary: Post[]
     ): Post[] => {
       if (primary.length > 0) return primary;
-      const rankFn =
-        src === 'instagram' ? rankIgBucket : src === 'facebook' ? rankFbBucket : rotatePreferCountry;
-      const sameLane = rankFn(
+      const sameLane = rotatePreferCountry(
         partitionByLane(relaxedPool.filter((p) => p.source === src)),
         seedHash
       );
       if (sameLane.length > 0) return sameLane;
-      return rankFn(
+      return rotatePreferCountry(
         relaxedPool.filter((p) => p.source === src),
         seedHash
       );
@@ -13465,11 +13306,11 @@ app.get('/api/social/mixed', ah(async (req: Request, res: Response) => {
     );
     const allIg = pickFallbackForPlatform(
       'instagram',
-      rankIgBucket(partitionByLane(fullPool.filter((p) => p.source === 'instagram')), seedHash)
+      rotatePreferCountry(partitionByLane(fullPool.filter((p) => p.source === 'instagram')), seedHash)
     );
     const allFb = pickFallbackForPlatform(
       'facebook',
-      rankFbBucket(partitionByLane(fullPool.filter((p) => p.source === 'facebook')), seedHash)
+      rotatePreferCountry(partitionByLane(fullPool.filter((p) => p.source === 'facebook')), seedHash)
     );
 
     return { seedHash, rotateList, unseenBb, unseenTk, unseenIg, unseenFb, allBb, allTk, allIg, allFb };

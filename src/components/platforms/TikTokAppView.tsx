@@ -172,11 +172,10 @@ export const TikTokAppView: React.FC<PlatformWorkspaceProps> = ({
 
       for (let attempt = 0; attempt < maxTries; attempt++) {
         const res = await api.getSocialMixedFeed(attemptPage, 20, undefined, {
-          bucket: 'tiktok',
           sourceFilter: 'tiktok',
           query,
           excludeIds: append && !query ? new Set(loadedIdsRef.current) : undefined,
-          strictExclude: !query && attempt === 0,
+          strictExclude: false,
         });
         const fetched = (res.posts || []).filter(
           (p: Post) => p.source === 'tiktok' && (p.mediaUrl || p.thumbnailUrl)

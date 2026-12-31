@@ -140,11 +140,10 @@ export const BilibiliAppView: React.FC<PlatformWorkspaceProps> = ({
 
         for (let attempt = 0; attempt < maxTries; attempt++) {
           const res = await api.getSocialMixedFeed(attemptPage, 20, undefined, {
-            bucket: 'bilibili',
             sourceFilter: 'bilibili',
             query: query || undefined,
             excludeIds: append && !query ? new Set(loadedIdsRef.current) : undefined,
-            strictExclude: !query && attempt === 0,
+            strictExclude: false,
           });
           const fetched = (res.posts || []).filter((p: Post) => p.source === 'bilibili');
           if (Array.isArray(res.creators) && res.creators.length > 0 && attempt === 0) {

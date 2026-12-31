@@ -2611,29 +2611,12 @@ const DESKTOP_CHROME_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
 
 export function isAuthenticSocialPost(p?: Post | null): boolean {
-  if (!p) return false;
+  if (!p || p.mediaType !== 'video' || !p.mediaUrl) return false;
+  if (isServerNonPlayableMediaUrl(p.mediaUrl)) return false;
   const handle = String(p.author?.username || '').trim();
   if (!handle || /^user_\d+$/i.test(handle) || /^creator_?\d*$/i.test(handle)) return false;
   const orig = String(p.originalUrl || '').toLowerCase();
-  const mediaType = p.mediaType || 'video';
-  const isImagePost = mediaType === 'image';
-  const isTextPost = mediaType === 'none';
-
-  // Non-video posts are strictly allowed ONLY on Facebook and Instagram
-  if (isImagePost) {
-    if (p.source !== 'instagram' && p.source !== 'facebook') return false;
-    const imgs = Array.isArray(p.images) ? p.images.filter(Boolean) : [];
-    const primary = String(p.mediaUrl || imgs[0] || '').trim();
-    if (!primary || isServerNonPlayableMediaUrl(primary)) return false;
-  } else if (isTextPost) {
-    if (p.source !== 'facebook') return false;
-    if (String(p.content || '').trim().length < 8) return false;
-  } else {
-    if (mediaType !== 'video' || !p.mediaUrl) return false;
-    if (isServerNonPlayableMediaUrl(p.mediaUrl)) return false;
-  }
-
-  const unwrapped = unwrapServerProxyMediaUrl(p.mediaUrl || '').toLowerCase();
+  const unwrapped = unwrapServerProxyMediaUrl(p.mediaUrl).toLowerCase();
   if (p.source === 'instagram') {
     if (orig.includes('tiktok.com') || unwrapped.includes('tiktokcdn') || unwrapped.includes('tikwm.com')) {
       return false;
@@ -2776,25 +2759,6 @@ function saveSocialDiscoverySnapshotAsync(
     // so long videos are never truncated out by posts.slice(0, 360) across restarts
     const perPlatform = (['bilibili', 'tiktok', 'instagram', 'facebook'] as const).map((src) => {
       const list = posts.filter((p) => p.source === src);
-      if (src === 'instagram' || src === 'facebook') {
-        const shorts = list
-          .filter((p) => p.mediaType === 'video' && getSocialPostDurationSeconds(p) <= 120)
-          .slice(0, 35);
-        const longs = list
-          .filter((p) => p.mediaType === 'video' && getSocialPostDurationSeconds(p) > 120)
-          .slice(0, 20);
-        const multiFmt = list
-          .filter((p) => p.mediaType === 'image' || p.mediaType === 'none')
-          .slice(0, 35);
-        const merged: Post[] = [];
-        const maxLen = Math.max(shorts.length, longs.length, multiFmt.length);
-        for (let i = 0; i < maxLen; i++) {
-          if (i < shorts.length) merged.push(shorts[i]);
-          if (i < multiFmt.length) merged.push(multiFmt[i]);
-          if (i < longs.length) merged.push(longs[i]);
-        }
-        return merged;
-      }
       const shorts = list.filter((p) => getSocialPostDurationSeconds(p) <= 120).slice(0, 65);
       const longs = list.filter((p) => getSocialPostDurationSeconds(p) > 120).slice(0, 25);
       const merged: Post[] = [];
@@ -3100,12 +3064,12 @@ function parseThreadsPageNodes(
   const blocks = extractJsonScriptBlocksFromHtml(html);
   const visited = new Set<any>();
 
-  const walk = (node: any, inCarousel = false) => {
+  const walk = (node: any) => {
     if (!node || typeof node !== 'object' || visited.has(node)) return;
     visited.add(node);
 
     if (Array.isArray(node)) {
-      for (const item of node) walk(item, inCarousel);
+      for (const item of node) walk(item);
       return;
     }
 
@@ -3115,11 +3079,10 @@ function parseThreadsPageNodes(
       node.follower_count >= 0 &&
       !profileInfo
     ) {
-      const rawProfAv = String(node.hd_profile_pic_versions?.[0]?.url || node.profile_pic_url || '');
       profileInfo = {
         username: node.username,
         fullName: String(node.full_name || node.username),
-        avatar: buildFbImageProxyUrl(rawProfAv) || rawProfAv,
+        avatar: String(node.hd_profile_pic_versions?.[0]?.url || node.profile_pic_url || ''),
         bio: String(node.biography || ''),
         followers: Number(node.follower_count || 0),
         following: Number(node.following_count || 0),
@@ -3127,53 +3090,11 @@ function parseThreadsPageNodes(
       };
     }
 
-    const pushMetaCreator = (
-      userObj: any,
-      username: string,
-      displayName: string,
-      avatar: string,
-      isVerified: boolean,
-      followerCount: number
-    ) => {
-      const cKey = `instagram:${username.toLowerCase()}`;
-      if (!creatorsMap.has(cKey)) {
-        if (followerCount > 0) {
-          authenticCreatorMetaCache.set(cKey, {
-            followersCount: followerCount,
-            bio: profileInfo?.bio,
-            followingCount: profileInfo?.following,
-            isVerified,
-          });
-        }
-        creatorsMap.set(cKey, {
-          id: `ig_${String(userObj.pk || userObj.id || username)}`,
-          displayName,
-          username,
-          avatar,
-          source: 'instagram',
-          bio: profileInfo?.bio,
-          followersCount: followerCount || undefined,
-          isVerified,
-        });
-      }
-    };
-
-    const indexPost = (postObj: Post, userObj: any, username: string, displayName: string) => {
-      posts.push(postObj);
-      indexAuthorPostGlobal(byAuthorKey, username, postObj);
-      indexAuthorPostGlobal(byAuthorKey, String(userObj.pk || userObj.id || ''), postObj);
-      indexAuthorPostGlobal(byAuthorKey, `ig_${String(userObj.pk || userObj.id || username)}`, postObj);
-      indexAuthorPostGlobal(byAuthorKey, displayName, postObj);
-    };
-
-    const hasUser = Boolean(node.user && typeof node.user.username === 'string');
-
-    // 1. Video / Reel node
     if (
-      !inCarousel &&
       Array.isArray(node.video_versions) &&
       node.video_versions.length > 0 &&
-      hasUser
+      node.user &&
+      typeof node.user.username === 'string'
     ) {
       const username = String(node.user.username || '').trim();
       const code = String(node.code || '').trim();
@@ -3189,14 +3110,12 @@ function parseThreadsPageNodes(
       ) {
         seenVid.add(rawId);
         const displayName = String(node.user.full_name || username).trim();
-        const rawAvatar = String(node.user.profile_pic_url || '').trim();
-        const avatar = buildFbImageProxyUrl(rawAvatar) || rawAvatar;
+        const avatar = String(node.user.profile_pic_url || '').trim();
         const isVerified = Boolean(node.user.is_verified);
         const followerCount = Number(node.user.follower_count || profileInfo?.followers || 0);
-        const rawThumb = String(
+        const thumb = String(
           node.image_versions2?.candidates?.[0]?.url || node.thumbnail_url || ''
         ).trim();
-        const thumb = buildFbImageProxyUrl(rawThumb) || rawThumb;
         const captionText = String(node.caption?.text || `${displayName} Reel`).trim();
         const durSec = decodeDurationFromMediaUrl(
           videoUrl,
@@ -3240,160 +3159,42 @@ function parseThreadsPageNodes(
           stats: { likes, comments, shares, views },
         };
 
-        indexPost(postObj, node.user, username, displayName);
-        pushMetaCreator(node.user, username, displayName, avatar, isVerified, followerCount);
-      }
-    } else if (
-      !inCarousel &&
-      Array.isArray(node.carousel_media) &&
-      node.carousel_media.length >= 2 &&
-      hasUser
-    ) {
-      // 2. Multi-Photo Carousel post
-      const username = String(node.user.username || '').trim();
-      const code = String(node.code || '').trim();
-      const rawId = String(node.pk || node.id || code || '').trim();
-      const slideUrls: string[] = [];
-      for (const slide of node.carousel_media) {
-        const candidateUrl = String(slide?.image_versions2?.candidates?.[0]?.url || '').trim();
-        if (
-          candidateUrl &&
-          isSafeExternalMediaUrl(candidateUrl) &&
-          !/\.(mp4|m3u8|mpd|mp3|m4a)(\?|#|$)/i.test(candidateUrl)
-        ) {
-          const proxied = buildFbImageProxyUrl(candidateUrl) || candidateUrl;
-          if (!slideUrls.includes(proxied)) slideUrls.push(proxied);
+        posts.push(postObj);
+        indexAuthorPostGlobal(byAuthorKey, username, postObj);
+        indexAuthorPostGlobal(byAuthorKey, String(node.user.pk || node.user.id || ''), postObj);
+        indexAuthorPostGlobal(byAuthorKey, `ig_${String(node.user.pk || node.user.id || username)}`, postObj);
+        indexAuthorPostGlobal(byAuthorKey, displayName, postObj);
+
+        const cKey = `instagram:${username.toLowerCase()}`;
+        if (!creatorsMap.has(cKey)) {
+          if (followerCount > 0) {
+            authenticCreatorMetaCache.set(cKey, {
+              followersCount: followerCount,
+              bio: profileInfo?.bio,
+              followingCount: profileInfo?.following,
+              isVerified,
+            });
+          }
+          creatorsMap.set(cKey, {
+            id: `ig_${String(node.user.pk || node.user.id || username)}`,
+            displayName,
+            username,
+            avatar,
+            source: 'instagram',
+            bio: profileInfo?.bio,
+            followersCount: followerCount || undefined,
+            isVerified,
+          });
         }
-      }
-      if (
-        username &&
-        !/^user_\d+$/i.test(username) &&
-        rawId &&
-        !seenVid.has(rawId) &&
-        slideUrls.length >= 2
-      ) {
-        seenVid.add(rawId);
-        const displayName = String(node.user.full_name || username).trim();
-        const rawAvatar = String(node.user.profile_pic_url || '').trim();
-        const avatar = buildFbImageProxyUrl(rawAvatar) || rawAvatar;
-        const isVerified = Boolean(node.user.is_verified);
-        const followerCount = Number(node.user.follower_count || profileInfo?.followers || 0);
-        const captionText = String(node.caption?.text || `${displayName} Photos`).trim();
-        const w = Number(node.original_width || node.carousel_media[0]?.original_width || 0);
-        const h = Number(node.original_height || node.carousel_media[0]?.original_height || 0);
-        const aspectRatio: '1:1' | '4:5' | '16:9' = w > h && w > 0 ? '16:9' : h > w && h > 0 ? '4:5' : '1:1';
-        const likes = Number(node.like_count || 0);
-        const comments = Number(node.text_post_app_info?.direct_reply_count || node.comment_count || 0);
-        const shares = Number(node.text_post_app_info?.repost_count || 0);
-        const takenAt = Number(node.taken_at || 0);
-        const originalUrl = code
-          ? `https://www.instagram.com/p/${encodeURIComponent(code)}/`
-          : `https://www.threads.net/@${encodeURIComponent(username)}/post/${encodeURIComponent(rawId)}`;
-
-        const postObj: Post = {
-          id: `ig_${code || rawId}`,
-          source: 'instagram',
-          externalId: code || rawId,
-          originalUrl,
-          author: {
-            id: `ig_${String(node.user.pk || node.user.id || username)}`,
-            username,
-            displayName,
-            avatar,
-            isVerified,
-          },
-          content: captionText,
-          mediaType: 'image',
-          mediaUrl: slideUrls[0],
-          images: slideUrls.slice(0, 10),
-          mediaAspectRatio: aspectRatio,
-          thumbnailUrl: slideUrls[0],
-          hashtags: ['Instagram', 'Carousel', sourceHint === 'Bangladesh' ? 'Bangladesh' : 'Photo'],
-          audience: 'public',
-          createdAt: takenAt > 0 ? new Date(takenAt * 1000).toISOString() : new Date().toISOString(),
-          stats: { likes, comments, shares, views: Math.max(likes * 10, 400) },
-        };
-        indexPost(postObj, node.user, username, displayName);
-        pushMetaCreator(node.user, username, displayName, avatar, isVerified, followerCount);
-      }
-      for (const slide of node.carousel_media) {
-        walk(slide, true);
-      }
-    } else if (
-      !inCarousel &&
-      Array.isArray(node.image_versions2?.candidates) &&
-      node.image_versions2.candidates.length > 0 &&
-      hasUser
-    ) {
-      // 3. Single Photo post
-      const username = String(node.user.username || '').trim();
-      const code = String(node.code || '').trim();
-      const rawId = String(node.pk || node.id || code || '').trim();
-      const cand = node.image_versions2.candidates[0];
-      const imgUrl = String(cand?.url || '').trim();
-      const width = Number(node.original_width || cand?.width || 0);
-      const height = Number(node.original_height || cand?.height || 0);
-      if (
-        username &&
-        !/^user_\d+$/i.test(username) &&
-        rawId &&
-        !seenVid.has(rawId) &&
-        isSafeExternalMediaUrl(imgUrl) &&
-        !/\.(mp4|m3u8|mpd|mp3|m4a)(\?|#|$)/i.test(imgUrl) &&
-        (width === 0 || width >= 180)
-      ) {
-        seenVid.add(rawId);
-        const proxiedImg = buildFbImageProxyUrl(imgUrl) || imgUrl;
-        const displayName = String(node.user.full_name || username).trim();
-        const rawAvatar = String(node.user.profile_pic_url || '').trim();
-        const avatar = buildFbImageProxyUrl(rawAvatar) || rawAvatar;
-        const isVerified = Boolean(node.user.is_verified);
-        const followerCount = Number(node.user.follower_count || profileInfo?.followers || 0);
-        const captionText = String(node.caption?.text || `${displayName} Photo`).trim();
-        const aspectRatio: '1:1' | '4:5' | '16:9' =
-          width > height && width > 0 ? '16:9' : height > width && height > 0 ? '4:5' : '1:1';
-        const likes = Number(node.like_count || 0);
-        const comments = Number(node.text_post_app_info?.direct_reply_count || node.comment_count || 0);
-        const shares = Number(node.text_post_app_info?.repost_count || 0);
-        const takenAt = Number(node.taken_at || 0);
-        const originalUrl = code
-          ? `https://www.instagram.com/p/${encodeURIComponent(code)}/`
-          : `https://www.threads.net/@${encodeURIComponent(username)}/post/${encodeURIComponent(rawId)}`;
-
-        const postObj: Post = {
-          id: `ig_${code || rawId}`,
-          source: 'instagram',
-          externalId: code || rawId,
-          originalUrl,
-          author: {
-            id: `ig_${String(node.user.pk || node.user.id || username)}`,
-            username,
-            displayName,
-            avatar,
-            isVerified,
-          },
-          content: captionText,
-          mediaType: 'image',
-          mediaUrl: proxiedImg,
-          mediaAspectRatio: aspectRatio,
-          thumbnailUrl: proxiedImg,
-          hashtags: ['Instagram', 'Photo', sourceHint === 'Bangladesh' ? 'Bangladesh' : 'Photography'],
-          audience: 'public',
-          createdAt: takenAt > 0 ? new Date(takenAt * 1000).toISOString() : new Date().toISOString(),
-          stats: { likes, comments, shares, views: Math.max(likes * 9, 320) },
-        };
-        indexPost(postObj, node.user, username, displayName);
-        pushMetaCreator(node.user, username, displayName, avatar, isVerified, followerCount);
       }
     }
 
-    for (const [k, val] of Object.entries(node)) {
-      if (k === 'carousel_media') continue;
-      walk(val, inCarousel);
+    for (const val of Object.values(node)) {
+      walk(val);
     }
   };
 
-  for (const blk of blocks) walk(blk, false);
+  for (const blk of blocks) walk(blk);
   return {
     posts,
     creators: Array.from(creatorsMap.values()),
@@ -4192,247 +3993,6 @@ async function fetchRealFacebookDiscoveryVideos(
     }
   }
 
-  // Also harvest authentic public Facebook status/photo/multi-photo posts from fetched Facebook pages + Meta public status/photo nodes
-  const extractFbTimelinePostsFromHtml = (html: string, pageHint: string, taggedCountry?: string): Post[] => {
-    const out: Post[] = [];
-    if (!html) return out;
-    const seenFbTextIds = new Set<string>(posts.map((p) => p.externalId || p.id));
-    const blocks = extractJsonScriptBlocksFromHtml(html);
-    const vis = new Set<any>();
-    const walkFb = (node: any) => {
-      if (!node || typeof node !== 'object' || vis.has(node)) return;
-      vis.add(node);
-      if (Array.isArray(node)) {
-        for (const item of node) walkFb(item);
-        return;
-      }
-      const actor = Array.isArray(node.actors) ? node.actors[0] : node.owner || node.owning_profile;
-      const actorName = String(actor?.name || '').trim();
-      const actorId = String(actor?.id || '').trim();
-      const actorAvatarRaw = String(actor?.profile_picture?.uri || actor?.profile_pic?.uri || '').trim();
-      const msgText = String(
-        node.message?.text ||
-          node.comet_sections?.content?.story?.message?.text ||
-          node.savable_description?.text ||
-          ''
-      ).trim();
-      const permalink = String(node.permalink_url || node.url || node.wwwURL || '').trim();
-      const rawPid = String(node.post_id || node.id || '').trim();
-
-      if (actorName && rawPid && !seenFbTextIds.has(rawPid) && permalink.includes('facebook.com') && !permalink.includes('/videos/') && !permalink.includes('/reel/')) {
-        const subNodes: any[] =
-          node.attachments?.[0]?.styles?.attachment?.all_subattachments?.nodes ||
-          node.attachments?.[0]?.all_subattachments?.nodes ||
-          [];
-        const collageImgs: string[] = [];
-        for (const sub of subNodes) {
-          const u = String(sub?.media?.image?.uri || sub?.media?.photo_image?.uri || '').trim();
-          const proxied = buildFbImageProxyUrl(u);
-          if (proxied && !collageImgs.includes(proxied)) collageImgs.push(proxied);
-        }
-        const singlePhotoRaw = String(
-          node.attachments?.[0]?.styles?.attachment?.media?.photo_image?.uri ||
-            node.attachments?.[0]?.styles?.attachment?.media?.image?.uri ||
-            node.attachments?.[0]?.media?.image?.uri ||
-            ''
-        ).trim();
-        const singleProxied = buildFbImageProxyUrl(singlePhotoRaw);
-        const allImgs = collageImgs.length > 0 ? collageImgs : singleProxied ? [singleProxied] : [];
-
-        const combinedTxt = `${msgText} ${actorName}`;
-        const hasChineseOnly =
-          /[\u4e00-\u9fff\u3400-\u4dbf]/.test(combinedTxt) && !/[\u3040-\u30ff\uac00-\ud7af]/.test(combinedTxt);
-
-        if (!hasChineseOnly && (allImgs.length > 0 || msgText.length >= 14)) {
-          seenFbTextIds.add(rawPid);
-          const ownerHandle = (permalink.match(/facebook\.com\/([^/?#]+)\//)?.[1] || actorName.replace(/\s+/g, '.')).trim();
-          if (ownerHandle && !/^user_\d+$/i.test(ownerHandle)) {
-            const likes = parseCompactFbCount(
-              node.feedback?.reaction_count?.count ?? node.reaction_count?.count ?? node.like_count ?? 120
-            );
-            const comments = parseCompactFbCount(
-              node.feedback?.total_comment_count ?? node.comment_count?.total_count ?? 14
-            );
-            const shares = parseCompactFbCount(
-              node.feedback?.share_count?.count ?? node.share_count?.count ?? 8
-            );
-            const isVerified =
-              likes > 250 ||
-              FB_FEATURED_CREATOR_SLUGS.some((s) => s.toLowerCase() === ownerHandle.toLowerCase());
-            out.push({
-              id: `fb_${rawPid}`,
-              source: 'facebook',
-              externalId: rawPid,
-              originalUrl: permalink,
-              countryCode: taggedCountry,
-              author: {
-                id: `fb_${actorId || ownerHandle}`,
-                username: ownerHandle,
-                displayName: actorName,
-                avatar: buildFbImageProxyUrl(actorAvatarRaw) || actorAvatarRaw,
-                isVerified,
-              },
-              content: msgText,
-              mediaType: allImgs.length > 0 ? 'image' : 'none',
-              mediaUrl: allImgs[0] || undefined,
-              images: allImgs.length >= 2 ? allImgs.slice(0, 8) : undefined,
-              mediaAspectRatio: allImgs.length > 0 ? '1:1' : undefined,
-              thumbnailUrl: allImgs[0] || undefined,
-              hashtags: ['Facebook', allImgs.length >= 2 ? 'Album' : allImgs.length === 1 ? 'Photo' : 'Status'],
-              audience: 'public',
-              createdAt: node.creation_time ? new Date(Number(node.creation_time) * 1000).toISOString() : new Date().toISOString(),
-              stats: { likes, comments, shares, views: Math.max(likes * 8, 250) },
-            });
-          }
-        }
-      }
-      for (const val of Object.values(node)) walkFb(val);
-    };
-    for (const blk of blocks) walkFb(blk);
-    void pageHint;
-    return out;
-  };
-
-  for (const [htmlStr, slugHint] of [
-    [htmlFeatA, slugFeaturedA],
-    [htmlFeatB, slugFeaturedB],
-    [htmlCountryWatch, slugA],
-    [htmlD, slugD],
-  ] as const) {
-    if (!htmlStr) continue;
-    const timelinePosts = extractFbTimelinePostsFromHtml(htmlStr, slugHint, countryTag);
-    for (const tp of timelinePosts.slice(0, 12)) {
-      if (!posts.some((x) => x.id === tp.id)) {
-        posts.push(tp);
-        indexAuthorPostGlobal(byAuthorKey, tp.author.username, tp);
-        indexAuthorPostGlobal(byAuthorKey, tp.author.id, tp);
-        indexAuthorPostGlobal(byAuthorKey, tp.author.displayName, tp);
-      }
-    }
-  }
-
-  // Also fetch one public Meta timeline page for rich Facebook text statuses & photo collages
-  if (!fullCreatorMode) {
-    try {
-      const metaTopic = FB_WATCH_SEARCH_TOPICS[(fbPageIdx + 3) % FB_WATCH_SEARCH_TOPICS.length];
-      const metaHtml = await fetchThreadsHtml(
-        `https://www.threads.com/search?q=${encodeURIComponent(metaTopic)}&serp_type=default`,
-        3200
-      );
-      if (metaHtml) {
-        const blocks = extractJsonScriptBlocksFromHtml(metaHtml);
-        const visM = new Set<any>();
-        const fbMetaSeen = new Set<string>(posts.map((p) => p.externalId || p.id));
-        let fbPhotoQuota = 0;
-        let fbTextQuota = 0;
-        const walkMetaForFb = (node: any) => {
-          if (!node || typeof node !== 'object' || visM.has(node) || (fbPhotoQuota >= 10 && fbTextQuota >= 10)) {
-            return;
-          }
-          visM.add(node);
-          if (Array.isArray(node)) {
-            for (const it of node) walkMetaForFb(it);
-            return;
-          }
-          const u = node.user;
-          const username = String(u?.username || '').trim();
-          const rawId = String(node.pk || node.id || node.code || '').trim();
-          const captionText = String(node.caption?.text || '').trim();
-          const hasChineseOnly =
-            /[\u4e00-\u9fff\u3400-\u4dbf]/.test(captionText) &&
-            !/[\u3040-\u30ff\uac00-\ud7af]/.test(captionText);
-          if (
-            u &&
-            username &&
-            !/^user_\d+$/i.test(username) &&
-            rawId &&
-            !fbMetaSeen.has(`fbm_${rawId}`) &&
-            !node.video_versions &&
-            !hasChineseOnly &&
-            (captionText.length >= 16 || Array.isArray(node.carousel_media) || Array.isArray(node.image_versions2?.candidates))
-          ) {
-            const imgs: string[] = [];
-            if (Array.isArray(node.carousel_media)) {
-              for (const s of node.carousel_media) {
-                const su = String(s?.image_versions2?.candidates?.[0]?.url || '').trim();
-                const proxied = buildFbImageProxyUrl(su);
-                if (proxied && !imgs.includes(proxied)) imgs.push(proxied);
-              }
-            } else if (Array.isArray(node.image_versions2?.candidates)) {
-              const cand = node.image_versions2.candidates[0];
-              const su = String(cand?.url || '').trim();
-              const cw = Number(node.original_width || cand?.width || 0);
-              if (su && (cw === 0 || cw >= 200)) {
-                const proxied = buildFbImageProxyUrl(su);
-                if (proxied) imgs.push(proxied);
-              }
-            }
-            const isPhotoEntry = imgs.length > 0;
-            const quotaOk = isPhotoEntry ? fbPhotoQuota < 10 : fbTextQuota < 10 && captionText.length >= 18;
-            if (quotaOk) {
-              if (isPhotoEntry) fbPhotoQuota += 1;
-              else fbTextQuota += 1;
-              fbMetaSeen.add(`fbm_${rawId}`);
-              const displayName = String(u.full_name || username).trim();
-              const avatarRaw = String(u.profile_pic_url || '').trim();
-              const avatar = buildFbImageProxyUrl(avatarRaw) || avatarRaw;
-              const isVerified = Boolean(u.is_verified);
-              const likes = Number(node.like_count || 0);
-              const comments = Number(node.text_post_app_info?.direct_reply_count || node.comment_count || 0);
-              const shares = Number(node.text_post_app_info?.repost_count || 0);
-              const takenAt = Number(node.taken_at || 0);
-              const fbPost: Post = {
-                id: `fb_meta_${rawId}`,
-                source: 'facebook',
-                externalId: `meta_${rawId}`,
-                originalUrl: `https://www.threads.net/@${encodeURIComponent(username)}/post/${encodeURIComponent(rawId)}`,
-                countryCode: countryTag,
-                author: {
-                  id: `fb_${String(u.pk || u.id || username)}`,
-                  username,
-                  displayName,
-                  avatar,
-                  isVerified,
-                },
-                content: captionText || `${displayName} shared an update`,
-                mediaType: imgs.length > 0 ? 'image' : 'none',
-                mediaUrl: imgs[0] || undefined,
-                images: imgs.length >= 2 ? imgs.slice(0, 6) : undefined,
-                mediaAspectRatio: imgs.length > 0 ? '1:1' : undefined,
-                thumbnailUrl: imgs[0] || undefined,
-                hashtags: ['Facebook', imgs.length >= 2 ? 'Album' : imgs.length === 1 ? 'Photo' : 'Status'],
-                audience: 'public',
-                createdAt: takenAt > 0 ? new Date(takenAt * 1000).toISOString() : new Date().toISOString(),
-                stats: { likes, comments, shares, views: Math.max(likes * 10, 300) },
-              };
-              posts.push(fbPost);
-              indexAuthorPostGlobal(byAuthorKey, username, fbPost);
-              indexAuthorPostGlobal(byAuthorKey, fbPost.author.id, fbPost);
-              indexAuthorPostGlobal(byAuthorKey, displayName, fbPost);
-              const cKey = `facebook:${username.toLowerCase()}`;
-              if (!creatorsMap.has(cKey)) {
-                creatorsMap.set(cKey, {
-                  id: fbPost.author.id,
-                  displayName,
-                  username,
-                  avatar,
-                  source: 'facebook',
-                  followersCount: Math.max(1200, likes * 30),
-                  isVerified,
-                });
-              }
-            }
-          }
-          if (Array.isArray(node.carousel_media)) return;
-          for (const val of Object.values(node)) walkMetaForFb(val);
-        };
-        for (const blk of blocks) walkMetaForFb(blk);
-      }
-    } catch {
-      // Non-fatal Meta timeline harvest fallback
-    }
-  }
-
   return {
     posts,
     creators: Array.from(creatorsMap.values()),
@@ -4838,21 +4398,8 @@ function mergeMultiPlatformSocialCache(
   }
 
   // Partition each platform with generous capacity so deep infinite scrolling never hits artificial caps
-  // and keep multi-format IG/FB posts separate from video short/long quotas
   const partitionPlatformBucket = (src: Post['source']) => {
     const srcPosts = combinedPosts.filter((p) => p.source === src);
-    if (src === 'instagram' || src === 'facebook') {
-      const shortVideos = srcPosts
-        .filter((p) => p.mediaType === 'video' && getSocialPostDurationSeconds(p) <= 120)
-        .slice(0, 320);
-      const longVideos = srcPosts
-        .filter((p) => p.mediaType === 'video' && getSocialPostDurationSeconds(p) > 120)
-        .slice(0, 220);
-      const nonVideos = srcPosts
-        .filter((p) => p.mediaType === 'image' || p.mediaType === 'none')
-        .slice(0, 260);
-      return [...shortVideos, ...nonVideos, ...longVideos];
-    }
     const shortBucket = srcPosts.filter((p) => getSocialPostDurationSeconds(p) <= 120).slice(0, 450);
     const longBucket = srcPosts.filter((p) => getSocialPostDurationSeconds(p) > 120).slice(0, 300);
     return [...shortBucket, ...longBucket];
@@ -5241,11 +4788,9 @@ export async function fetchMixedSocialDiscoveryFeed(preferredCountry?: string): 
   const biliShortCount = biliPosts.filter((p) => getSocialPostDurationSeconds(p) <= 120).length;
   const biliLongCount = biliPosts.filter((p) => getSocialPostDurationSeconds(p) > 120).length;
   const tkLongCount = tikPosts.filter((p) => getSocialPostDurationSeconds(p) > 120).length;
-  const igLongCount = igPosts.filter((p) => p.mediaType === 'video' && getSocialPostDurationSeconds(p) > 120).length;
-  const igNonVideoCount = igPosts.filter((p) => p.mediaType === 'image').length;
-  const fbShortCount = fbPosts.filter((p) => p.mediaType === 'video' && getSocialPostDurationSeconds(p) <= 120).length;
-  const fbLongCount = fbPosts.filter((p) => p.mediaType === 'video' && getSocialPostDurationSeconds(p) > 120).length;
-  const fbNonVideoCount = fbPosts.filter((p) => p.mediaType === 'image' || p.mediaType === 'none').length;
+  const igLongCount = igPosts.filter((p) => getSocialPostDurationSeconds(p) > 120).length;
+  const fbShortCount = fbPosts.filter((p) => getSocialPostDurationSeconds(p) <= 120).length;
+  const fbLongCount = fbPosts.filter((p) => getSocialPostDurationSeconds(p) > 120).length;
   const allFourPresent =
     biliPosts.length >= 2 &&
     tikPosts.length >= 2 &&
@@ -5254,9 +4799,7 @@ export async function fetchMixedSocialDiscoveryFeed(preferredCountry?: string): 
   const missingAnyPlatform =
     tikPosts.length < 10 ||
     igPosts.length < 10 ||
-    igNonVideoCount < 6 ||
     fbShortCount < 8 ||
-    fbNonVideoCount < 6 ||
     biliShortCount < 16 ||
     biliLongCount < 14 ||
     tkLongCount < 1 ||
