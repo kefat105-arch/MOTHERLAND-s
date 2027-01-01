@@ -119,6 +119,11 @@ export const GlassSkinKeyboard: React.FC<GlassSkinKeyboardProps> = ({
   // Phonetic composition buffer (Avro Bangla, Pinyin, Romaji, Hindi Phonetic)
   const [phoneticBuffer, setPhoneticBuffer] = useState('');
   const [phoneticRenderedLen, setPhoneticRenderedLen] = useState(0);
+  // Bumps whenever target text or caret position changes so predictive bar always re-evaluates
+  const [contextSyncTick, setContextSyncTick] = useState(0);
+  const bumpContextSync = useCallback(() => {
+    setContextSyncTick((t) => (t + 1) % 1000000);
+  }, []);
 
   // Key press bubble & long-press popover
   const [activeKeyPopup, setActiveKeyPopup] = useState<{
@@ -167,12 +172,21 @@ export const GlassSkinKeyboard: React.FC<GlassSkinKeyboardProps> = ({
       setIsDarkDoc(document.documentElement.classList.contains('dark'));
     });
     observer.observe(document.documentElement, { attributes: true, attributeFilter: ['class'] });
+
+    const onDocInputOrCaret = () => bumpContextSync();
+    document.addEventListener('input', onDocInputOrCaret, true);
+    document.addEventListener('selectionchange', onDocInputOrCaret);
+    document.addEventListener('focusin', onDocInputOrCaret, true);
+
     return () => {
       window.removeEventListener(KEYBOARD_SETTINGS_CHANGED_EVENT, onSettingsChanged);
       unsubColorPrefs();
       observer.disconnect();
+      document.removeEventListener('input', onDocInputOrCaret, true);
+      document.removeEventListener('selectionchange', onDocInputOrCaret);
+      document.removeEventListener('focusin', onDocInputOrCaret, true);
     };
-  }, []);
+  }, [bumpContextSync]);
 
   useEffect(() => {
     return () => {
@@ -275,6 +289,7 @@ export const GlassSkinKeyboard: React.FC<GlassSkinKeyboardProps> = ({
           setPhoneticBuffer(nextBuf);
           setPhoneticRenderedLen(nextBuf.length);
           if (shiftMode === 'once') setShiftMode('off');
+          bumpContextSync();
           return;
         }
 
@@ -285,6 +300,7 @@ export const GlassSkinKeyboard: React.FC<GlassSkinKeyboardProps> = ({
           setPhoneticBuffer(nextBuf);
           setPhoneticRenderedLen(nextBangla.length);
           if (shiftMode === 'once') setShiftMode('off');
+          bumpContextSync();
           return;
         }
 
@@ -295,6 +311,7 @@ export const GlassSkinKeyboard: React.FC<GlassSkinKeyboardProps> = ({
           setPhoneticBuffer(nextBuf);
           setPhoneticRenderedLen(nextHindi.length);
           if (shiftMode === 'once') setShiftMode('off');
+          bumpContextSync();
           return;
         }
 
@@ -305,6 +322,7 @@ export const GlassSkinKeyboard: React.FC<GlassSkinKeyboardProps> = ({
           setPhoneticBuffer(nextBuf);
           setPhoneticRenderedLen(nextKana.length);
           if (shiftMode === 'once') setShiftMode('off');
+          bumpContextSync();
           return;
         }
       }
@@ -316,6 +334,7 @@ export const GlassSkinKeyboard: React.FC<GlassSkinKeyboardProps> = ({
         const composed = applyHangulKey(tail, rawChar);
         onInsertText(composed.replaceLen, composed.text);
         if (shiftMode === 'once') setShiftMode('off');
+        bumpContextSync();
         return;
       }
 
@@ -326,6 +345,7 @@ export const GlassSkinKeyboard: React.FC<GlassSkinKeyboardProps> = ({
         const telex = applyTelexKey(tail, rawChar);
         onInsertText(telex.replaceLen, telex.text);
         if (shiftMode === 'once') setShiftMode('off');
+        bumpContextSync();
         return;
       }
 
@@ -334,6 +354,7 @@ export const GlassSkinKeyboard: React.FC<GlassSkinKeyboardProps> = ({
       if (shiftMode === 'once') {
         setShiftMode('off');
       }
+      bumpContextSync();
     },
     [
       triggerFeedback,
@@ -345,6 +366,7 @@ export const GlassSkinKeyboard: React.FC<GlassSkinKeyboardProps> = ({
       shiftMode,
       getContextBeforeCaret,
       commitPhoneticReset,
+      bumpContextSync,
     ]
   );
 
@@ -363,12 +385,14 @@ export const GlassSkinKeyboard: React.FC<GlassSkinKeyboardProps> = ({
         }
         setPhoneticBuffer('');
         setPhoneticRenderedLen(0);
+        bumpContextSync();
         return;
       }
       if (mode === 'pinyin-zh') {
         onBackspace();
         setPhoneticBuffer(nextBuf);
         setPhoneticRenderedLen(nextBuf.length);
+        bumpContextSync();
         return;
       }
       const nextOut =
@@ -380,6 +404,7 @@ export const GlassSkinKeyboard: React.FC<GlassSkinKeyboardProps> = ({
       onInsertText(phoneticRenderedLen, nextOut);
       setPhoneticBuffer(nextBuf);
       setPhoneticRenderedLen(nextOut.length);
+      bumpContextSync();
       return;
     }
 
@@ -389,11 +414,13 @@ export const GlassSkinKeyboard: React.FC<GlassSkinKeyboardProps> = ({
       const reduced = backspaceHangulChar(tail);
       if (reduced) {
         onInsertText(1, reduced);
+        bumpContextSync();
         return;
       }
     }
 
     onBackspace();
+    bumpContextSync();
   }, [
     triggerFeedback,
     activeLang.scriptMode,
@@ -402,6 +429,7 @@ export const GlassSkinKeyboard: React.FC<GlassSkinKeyboardProps> = ({
     onBackspace,
     onInsertText,
     getContextBeforeCaret,
+    bumpContextSync,
   ]);
 
   const handleSpacePress = useCallback(() => {
@@ -412,6 +440,7 @@ export const GlassSkinKeyboard: React.FC<GlassSkinKeyboardProps> = ({
         onInsertText(phoneticRenderedLen, candidates[0]);
         recordLearnedWord(activeLang.id, candidates[0]);
         commitPhoneticReset();
+        bumpContextSync();
         return;
       }
     }
@@ -423,6 +452,7 @@ export const GlassSkinKeyboard: React.FC<GlassSkinKeyboardProps> = ({
     if (settings.autoCaps && before.trimEnd().endsWith('.')) {
       setShiftMode('once');
     }
+    bumpContextSync();
   }, [
     triggerFeedback,
     activeLang,
@@ -432,13 +462,15 @@ export const GlassSkinKeyboard: React.FC<GlassSkinKeyboardProps> = ({
     commitPhoneticReset,
     getContextBeforeCaret,
     settings.autoCaps,
+    bumpContextSync,
   ]);
 
   const handleEnterPress = useCallback(() => {
     triggerFeedback('fn');
     commitPhoneticReset();
     onEnter();
-  }, [triggerFeedback, commitPhoneticReset, onEnter]);
+    bumpContextSync();
+  }, [triggerFeedback, commitPhoneticReset, onEnter, bumpContextSync]);
 
   const handleSuggestionTap = useCallback(
     (word: string) => {
@@ -447,6 +479,7 @@ export const GlassSkinKeyboard: React.FC<GlassSkinKeyboardProps> = ({
         onInsertText(phoneticRenderedLen, word + (activeLang.scriptMode === 'pinyin-zh' ? '' : ' '));
         recordLearnedWord(activeLang.id, word);
         commitPhoneticReset();
+        bumpContextSync();
         return;
       }
       const before = getContextBeforeCaret?.() || '';
@@ -454,6 +487,7 @@ export const GlassSkinKeyboard: React.FC<GlassSkinKeyboardProps> = ({
       const replaceLen = match ? match[1].length : 0;
       onInsertText(replaceLen, word + ' ');
       recordLearnedWord(activeLang.id, word);
+      bumpContextSync();
     },
     [
       triggerFeedback,
@@ -463,6 +497,7 @@ export const GlassSkinKeyboard: React.FC<GlassSkinKeyboardProps> = ({
       activeLang.scriptMode,
       commitPhoneticReset,
       getContextBeforeCaret,
+      bumpContextSync,
     ]
   );
 
@@ -532,6 +567,7 @@ export const GlassSkinKeyboard: React.FC<GlassSkinKeyboardProps> = ({
         const transcript = event?.results?.[0]?.[0]?.transcript;
         if (transcript) {
           onInsertText(0, transcript + ' ');
+          bumpContextSync();
         }
       };
       rec.onerror = () => setIsListeningVoice(false);
@@ -549,16 +585,29 @@ export const GlassSkinKeyboard: React.FC<GlassSkinKeyboardProps> = ({
     commitPhoneticReset();
     onInsertText(0, insertValue);
     setRecentEmojis(pushRecentKeyboardEmoji({ kind, value: idOrChar }));
+    bumpContextSync();
   };
 
-  // Current context suggestions
+  // Current context suggestions (re-evaluates synchronously whenever contextSyncTick updates)
   const precedingText = getContextBeforeCaret?.() || '';
   const trailingWordMatch = precedingText.match(/([^\s]+)$/);
   const trailingWord = trailingWordMatch ? trailingWordMatch[1] : '';
-  const suggestions = useMemo(
-    () => getSuggestionsForContext(activeLang, phoneticBuffer, trailingWord),
-    [activeLang, phoneticBuffer, trailingWord]
-  );
+  const wordsBeforeCaret = precedingText.trimEnd().split(/\s+/).filter(Boolean);
+  const previousCommittedWord = trailingWord
+    ? wordsBeforeCaret.length >= 2
+      ? wordsBeforeCaret[wordsBeforeCaret.length - 2]
+      : ''
+    : wordsBeforeCaret[wordsBeforeCaret.length - 1] || '';
+
+  const suggestions = useMemo(() => {
+    void contextSyncTick;
+    return getSuggestionsForContext(
+      activeLang,
+      phoneticBuffer,
+      trailingWord,
+      previousCommittedWord
+    );
+  }, [activeLang, phoneticBuffer, trailingWord, previousCommittedWord, contextSyncTick]);
 
   // Active key rows
   const currentRows = useMemo(() => {
@@ -726,102 +775,125 @@ export const GlassSkinKeyboard: React.FC<GlassSkinKeyboardProps> = ({
         }}
       />
 
-      <div className={`${oneHandedMarginClass} max-w-2xl px-1.5 sm:px-2.5 pt-1.5 pb-2 space-y-1.5`}>
-        {/* TOP STRIP: Quick Tools + Live Predictive Word Suggestions */}
-        <div className="flex items-center gap-1 overflow-x-auto no-scrollbar pb-0.5">
-          {/* Fire Emoji Button */}
-          <button
-            type="button"
-            onPointerDown={(e) => e.preventDefault()}
-            onClick={() => {
-              triggerFeedback('fn');
-              setEmojiTab('fire');
-              setSubPanel((p) => (p === 'emoji' && emojiTab === 'fire' ? 'keys' : 'emoji'));
-            }}
-            title="MOTHERLAND Fire Emojis (229)"
-            aria-label="Fire Emojis"
-            className={`h-9 px-2.5 rounded-xl flex items-center gap-1 shrink-0 text-xs font-bold transition-transform active:scale-95 ${
-              subPanel === 'emoji' && emojiTab === 'fire' ? 'ring-1 ring-amber-400/70' : ''
-            }`}
-            style={{
-              backgroundColor:
-                subPanel === 'emoji' && emojiTab === 'fire' ? skin.accentBg : fnKeyBg,
-              color:
-                subPanel === 'emoji' && emojiTab === 'fire' ? skin.accentText : textColor,
-            }}
+      <div className={`${oneHandedMarginClass} max-w-2xl px-1.5 sm:px-2.5 pt-1 pb-2 space-y-1.5`}>
+        {/* DEDICATED PREDICTIVE WORD SUGGESTION STRIP (Always full-width & unobscured) */}
+        {subPanel === 'keys' && (
+          <div
+            data-testid="keyboard-suggestion-bar"
+            className="flex items-center gap-1 overflow-x-auto no-scrollbar py-1 border-b"
+            style={{ borderColor: skin.borderTint }}
           >
-            <Flame className="w-4 h-4 text-amber-400" />
-          </button>
+            {phoneticBuffer && (
+              <span
+                className="px-2 py-0.5 rounded-lg text-[11px] font-mono font-bold shrink-0 border"
+                style={{
+                  borderColor: skin.accentBg,
+                  backgroundColor: fnKeyBg,
+                  color: textColor,
+                }}
+              >
+                {phoneticBuffer}
+              </span>
+            )}
+            {suggestions.slice(0, 5).map((word, idx) => (
+              <button
+                key={`${word}_${idx}`}
+                type="button"
+                onPointerDown={(e) => e.preventDefault()}
+                onClick={() => handleSuggestionTap(word)}
+                className={`h-8 px-3 rounded-lg text-xs sm:text-[13px] whitespace-nowrap transition-transform active:scale-95 shrink-0 flex-1 min-w-fit text-center ${
+                  idx === 0 && (phoneticBuffer || trailingWord)
+                    ? 'font-bold border'
+                    : 'font-semibold'
+                }`}
+                style={{
+                  backgroundColor:
+                    idx === 0 && (phoneticBuffer || trailingWord) ? keyBg : fnKeyBg,
+                  borderColor:
+                    idx === 0 && (phoneticBuffer || trailingWord)
+                      ? skin.accentBg
+                      : 'transparent',
+                  color: textColor,
+                }}
+              >
+                {word}
+              </button>
+            ))}
+          </div>
+        )}
 
-          {/* Unicode Emoji Button */}
-          <button
-            type="button"
-            onPointerDown={(e) => e.preventDefault()}
-            onClick={() => {
-              triggerFeedback('fn');
-              setEmojiTab('unicode');
-              setSubPanel((p) => (p === 'emoji' && emojiTab === 'unicode' ? 'keys' : 'emoji'));
-            }}
-            title="World Unicode Emojis"
-            aria-label="Unicode Emojis"
-            className="h-9 px-2.5 rounded-xl flex items-center shrink-0 text-xs font-bold transition-transform active:scale-95"
-            style={{
-              backgroundColor:
-                subPanel === 'emoji' && emojiTab === 'unicode' ? skin.accentBg : fnKeyBg,
-              color:
-                subPanel === 'emoji' && emojiTab === 'unicode' ? skin.accentText : textColor,
-            }}
-          >
-            <Smile className="w-4 h-4" />
-          </button>
+        {/* TOP TOOLBAR STRIP */}
+        <div className="flex items-center justify-between gap-1 overflow-x-auto no-scrollbar pb-0.5">
+          <div className="flex items-center gap-1 shrink-0">
+            {/* Fire Emoji Button */}
+            <button
+              type="button"
+              onPointerDown={(e) => e.preventDefault()}
+              onClick={() => {
+                triggerFeedback('fn');
+                setEmojiTab('fire');
+                setSubPanel((p) => (p === 'emoji' && emojiTab === 'fire' ? 'keys' : 'emoji'));
+              }}
+              title="MOTHERLAND Fire Emojis (229)"
+              aria-label="Fire Emojis"
+              className={`h-8 px-2.5 rounded-xl flex items-center gap-1 shrink-0 text-xs font-bold transition-transform active:scale-95 ${
+                subPanel === 'emoji' && emojiTab === 'fire' ? 'ring-1 ring-amber-400/70' : ''
+              }`}
+              style={{
+                backgroundColor:
+                  subPanel === 'emoji' && emojiTab === 'fire' ? skin.accentBg : fnKeyBg,
+                color:
+                  subPanel === 'emoji' && emojiTab === 'fire' ? skin.accentText : textColor,
+              }}
+            >
+              <Flame className="w-4 h-4 text-amber-400" />
+            </button>
 
-          {/* World Language Switcher Button */}
-          <button
-            type="button"
-            onPointerDown={(e) => e.preventDefault()}
-            onClick={() => {
-              triggerFeedback('fn');
-              setSubPanel((p) => (p === 'languages' ? 'keys' : 'languages'));
-            }}
-            title="Switch World Language"
-            aria-label="Languages"
-            className="h-9 px-2.5 rounded-xl flex items-center gap-1 shrink-0 text-[11px] font-bold transition-transform active:scale-95"
-            style={{
-              backgroundColor: subPanel === 'languages' ? skin.accentBg : fnKeyBg,
-              color: subPanel === 'languages' ? skin.accentText : textColor,
-            }}
-          >
-            <Globe className="w-3.5 h-3.5" />
-            <span>{activeLang.flag}</span>
-          </button>
+            {/* Unicode Emoji Button */}
+            <button
+              type="button"
+              onPointerDown={(e) => e.preventDefault()}
+              onClick={() => {
+                triggerFeedback('fn');
+                setEmojiTab('unicode');
+                setSubPanel((p) => (p === 'emoji' && emojiTab === 'unicode' ? 'keys' : 'emoji'));
+              }}
+              title="World Unicode Emojis"
+              aria-label="Unicode Emojis"
+              className="h-8 px-2.5 rounded-xl flex items-center shrink-0 text-xs font-bold transition-transform active:scale-95"
+              style={{
+                backgroundColor:
+                  subPanel === 'emoji' && emojiTab === 'unicode' ? skin.accentBg : fnKeyBg,
+                color:
+                  subPanel === 'emoji' && emojiTab === 'unicode' ? skin.accentText : textColor,
+              }}
+            >
+              <Smile className="w-4 h-4" />
+            </button>
 
-          {/* Predictive Word Strip / Phonetic Candidate Strip */}
-          {subPanel === 'keys' && (
-            <div className="flex-1 flex items-center gap-1 overflow-x-auto no-scrollbar min-w-0 px-0.5">
-              {phoneticBuffer && (
-                <span
-                  className="px-2 py-1 rounded-lg text-[11px] font-mono opacity-80 shrink-0 border"
-                  style={{ borderColor: skin.borderTint }}
-                >
-                  {phoneticBuffer}
-                </span>
-              )}
-              {suggestions.slice(0, 4).map((word) => (
-                <button
-                  key={word}
-                  type="button"
-                  onPointerDown={(e) => e.preventDefault()}
-                  onClick={() => handleSuggestionTap(word)}
-                  className="h-8 px-2.5 rounded-lg text-xs font-semibold whitespace-nowrap transition-transform active:scale-95 shrink-0"
-                  style={{ backgroundColor: keyBg }}
-                >
-                  {word}
-                </button>
-              ))}
-            </div>
-          )}
+            {/* World Language Switcher Button */}
+            <button
+              type="button"
+              onPointerDown={(e) => e.preventDefault()}
+              onClick={() => {
+                triggerFeedback('fn');
+                setSubPanel((p) => (p === 'languages' ? 'keys' : 'languages'));
+              }}
+              title="Switch World Language"
+              aria-label="Languages"
+              className="h-8 px-2.5 rounded-xl flex items-center gap-1 shrink-0 text-[11px] font-bold transition-transform active:scale-95"
+              style={{
+                backgroundColor: subPanel === 'languages' ? skin.accentBg : fnKeyBg,
+                color: subPanel === 'languages' ? skin.accentText : textColor,
+              }}
+            >
+              <Globe className="w-3.5 h-3.5" />
+              <span>{activeLang.flag}</span>
+              <span className="hidden sm:inline opacity-80">{activeLang.code.toUpperCase()}</span>
+            </button>
+          </div>
 
-          {subPanel !== 'keys' && <div className="flex-1" />}
+          <div className="flex items-center gap-1 shrink-0">
 
           {/* Clipboard */}
           <button
@@ -899,12 +971,13 @@ export const GlassSkinKeyboard: React.FC<GlassSkinKeyboardProps> = ({
               onClick={onClose}
               title="Hide Keyboard"
               aria-label="Hide Keyboard"
-              className="h-9 w-9 rounded-xl flex items-center justify-center shrink-0 transition-transform active:scale-95"
+              className="h-8 w-8 rounded-xl flex items-center justify-center shrink-0 transition-transform active:scale-95"
               style={{ backgroundColor: fnKeyBg }}
             >
               <ChevronDown className="w-4 h-4" />
             </button>
           )}
+          </div>
         </div>
 
         {/* ========================================================= */}
@@ -1218,6 +1291,7 @@ export const GlassSkinKeyboard: React.FC<GlassSkinKeyboardProps> = ({
                   if (Math.abs(diff) >= 16) {
                     spaceSwipeMovedRef.current = true;
                     onMoveCaret(diff > 0 ? 1 : -1);
+                    bumpContextSync();
                     spaceSwipeStartXRef.current = e.clientX;
                   }
                 }}

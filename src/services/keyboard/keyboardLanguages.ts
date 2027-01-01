@@ -100,7 +100,7 @@ export const WORLD_KEYBOARD_LANGUAGES: KeyboardLanguage[] = [
       r: ['র', 'ড়', 'ঢ়', 'ৃ'],
       '.': ['।', '...', ','],
     },
-    suggestions: ['আমি', 'তুমি', 'বাংলাদেশ', 'ভালোবাসি', 'কেমন', 'ধন্যবাদ', 'মাদারল্যান্ড', 'সুন্দর'],
+    suggestions: ['আমি', 'তুমি', 'বাংলাদেশ', 'ভালোবাসি', 'কেমন', 'ধন্যবাদ', 'অসাধারণ', 'সুন্দর', 'একদম', 'ভাই'],
     aliases: ['bengali', 'bangladesh', 'kolkata', 'avro', 'phonetic', 'বাংলা'],
   },
   {
@@ -137,7 +137,7 @@ export const WORLD_KEYBOARD_LANGUAGES: KeyboardLanguage[] = [
       'া': ['ি', 'ী', 'ু', 'ূ', 'ে', 'ৈ', 'ো', 'ৌ', '্'],
       'র': ['ড়', 'ঢ়', 'ৃ', '্র'],
     },
-    suggestions: ['বাংলা', 'সালাম', 'ভালো আছি', 'ধন্যবাদ', 'সুন্দর', 'সবাই', 'আমার'],
+    suggestions: ['আমি', 'বাংলা', 'ভালো আছি', 'ধন্যবাদ', 'সুন্দর', 'সবাই', 'আমার', 'কেমন', 'অসাধারণ', 'সালাম'],
     aliases: ['bengali', 'provat', 'bijoy', 'unijoy', 'বাংলা'],
   },
   {
@@ -154,7 +154,7 @@ export const WORLD_KEYBOARD_LANGUAGES: KeyboardLanguage[] = [
     rows: QWERTY_LOWER,
     shiftRows: QWERTY_UPPER,
     longPress: LATIN_LONG_PRESS,
-    suggestions: ['the', 'and', 'you', 'thank you', 'hello', 'awesome', 'motherland', 'great'],
+    suggestions: ['the', 'thank you', 'awesome', 'love', 'nice', 'hello', 'great', 'really', 'amazing', 'good'],
     aliases: ['usa', 'america', 'canada', 'australia', 'international'],
   },
   {
@@ -171,7 +171,7 @@ export const WORLD_KEYBOARD_LANGUAGES: KeyboardLanguage[] = [
     rows: QWERTY_LOWER,
     shiftRows: QWERTY_UPPER,
     longPress: { ...LATIN_LONG_PRESS, e: ['£', '€', 'é', 'è', 'ê'] },
-    suggestions: ['cheers', 'lovely', 'colour', 'favourite', 'brilliant', 'thank you'],
+    suggestions: ['cheers', 'lovely', 'brilliant', 'thank you', 'colour', 'favourite', 'awesome', 'great'],
     aliases: ['britain', 'england', 'scotland', 'wales'],
   },
   {
@@ -200,7 +200,7 @@ export const WORLD_KEYBOARD_LANGUAGES: KeyboardLanguage[] = [
       'त': ['थ', 'ट', 'ठ', 'त्र'],
       'क': ['ख', 'क्ष'],
     },
-    suggestions: ['नमस्ते', 'धन्यवाद', 'भारत', 'अच्छा', 'कैसे हो', 'शुक्रिया'],
+    suggestions: ['नमस्ते', 'धन्यवाद', 'भारत', 'अच्छा', 'कैसे हो', 'शुक्रिया', 'बहुत', 'सुंदर'],
     aliases: ['india', 'hindi', 'devanagari'],
   },
   {
@@ -216,7 +216,7 @@ export const WORLD_KEYBOARD_LANGUAGES: KeyboardLanguage[] = [
     digits: DEVANAGARI_DIGITS,
     rows: QWERTY_LOWER,
     shiftRows: QWERTY_UPPER,
-    suggestions: ['नमस्ते', 'भारत', 'धन्यवाद', 'प्यार', 'कैसे', 'बढ़िया'],
+    suggestions: ['नमस्ते', 'भारत', 'धन्यवाद', 'प्यार', 'कैसे', 'बढ़िया', 'अच्छा', 'दोस्त'],
     aliases: ['hinglish', 'india', 'hindi phonetic'],
   },
   {

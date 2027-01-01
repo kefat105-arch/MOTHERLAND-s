@@ -33,7 +33,11 @@ export type FeedShownBucket =
   | 'shorts'
   | 'shorts_consumed'
   | 'live'
-  | 'youtube';
+  | 'youtube'
+  | 'facebook'
+  | 'instagram'
+  | 'tiktok'
+  | 'bilibili';
 
 // In-memory session-only tracker of recently displayed items (synced with persistent impression registry)
 const sessionShownFeedIds: Record<FeedShownBucket, string[]> = {
@@ -45,6 +49,10 @@ const sessionShownFeedIds: Record<FeedShownBucket, string[]> = {
   shorts_consumed: [],
   live: [],
   youtube: [],
+  facebook: [],
+  instagram: [],
+  tiktok: [],
+  bilibili: [],
 };
 
 export function setWatchSuppressionUserId(userId?: string | null): void {
@@ -326,6 +334,10 @@ export function getCrossSectionExcludeIds(targetBucket: FeedShownBucket): string
     video_shorts: ['home', 'video', 'shorts_consumed'],
     live: ['shorts_consumed'],
     youtube: ['shorts_consumed'],
+    facebook: ['shorts_consumed'],
+    instagram: ['shorts_consumed'],
+    tiktok: ['shorts_consumed'],
+    bilibili: ['shorts_consumed'],
   };
   const crossBuckets = new Set<FeedShownBucket>(crossBucketsMap[targetBucket] || ['shorts_consumed']);
   const ordered = new Set<string>();

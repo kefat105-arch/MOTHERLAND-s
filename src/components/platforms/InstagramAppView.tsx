@@ -4,7 +4,10 @@ import {
   ChevronRight,
   Film,
   Home,
+  Layers,
   Loader2,
+  Maximize2,
+  MoreHorizontal,
   Play,
   PlusSquare,
   Search,
@@ -30,6 +33,7 @@ import {
   yieldPrewarmForActivePlayback,
 } from '../../utils/instantVideoPreloader';
 import { unwrapDirectMediaUrl } from '../../services/standaloneSocialFeedService';
+import { getSectionExcludeIdsSet, recordShownFeedIds } from '../../services/watchSuppression';
 import {
   formatCompactCount,
   PlatformQuickSwitcher,
@@ -49,6 +53,23 @@ const IG_EXPLORE_CATEGORIES = [
   { id: 'cricket', label: 'Sports', q: 'cricket' },
   { id: 'comedy', label: 'Comedy', q: 'comedy' },
 ];
+
+function getIgPhotoList(post: Post): string[] {
+  const urls: string[] = [];
+  const pushUnique = (raw?: string | null) => {
+    const clean = unwrapDirectMediaUrl(raw || undefined) || String(raw || '').trim();
+    if (!clean || clean.startsWith('blob:') || clean.startsWith('data:text')) return;
+    if (!urls.includes(clean)) urls.push(clean);
+  };
+  if (Array.isArray(post.images)) {
+    for (const img of post.images) pushUnique(img);
+  }
+  if (post.mediaType === 'image') {
+    pushUnique(post.mediaUrl);
+    pushUnique(post.thumbnailUrl);
+  }
+  return urls;
+}
 
 export const InstagramAppView: React.FC<PlatformWorkspaceProps> = ({
   currentUser,
@@ -84,16 +105,20 @@ export const InstagramAppView: React.FC<PlatformWorkspaceProps> = ({
   const [userReactions, setUserReactions] = useState<Record<string, ReactionType>>({});
   const [pickerPostId, setPickerPostId] = useState<string | null>(null);
   const [savedIds, setSavedIds] = useState<Record<string, boolean>>({});
+  const [carouselIdxMap, setCarouselIdxMap] = useState<Record<string, number>>({});
+  const [expandedCaptions, setExpandedCaptions] = useState<Record<string, boolean>>({});
   const [playingId, setPlayingId] = useState<string | null>(null);
   const [muted, setMuted] = useState(false);
   const [reelIdx, setReelIdx] = useState(0);
   const [reelFrameReady, setReelFrameReady] = useState(false);
   const [heartBurstPostId, setHeartBurstPostId] = useState<string | null>(null);
   const [storyIdx, setStoryIdx] = useState<number | null>(null);
+  const [photoLightbox, setPhotoLightbox] = useState<{ post: Post; photos: string[]; index: number } | null>(null);
   const [activityOpen, setActivityOpen] = useState(false);
   const [toast, setToast] = useState('');
   const sentinelRef = useRef<HTMLDivElement | null>(null);
   const lastTapRef = useRef<{ id: string; t: number }>({ id: '', t: 0 });
+  const carouselTouchXRef = useRef<{ id: string; x: number } | null>(null);
   const touchStartYRef = useRef<number | null>(null);
   const touchStartXRef = useRef<number | null>(null);
   const touchStartTimeRef = useRef<number>(0);
@@ -105,6 +130,7 @@ export const InstagramAppView: React.FC<PlatformWorkspaceProps> = ({
   const loadingMoreRef = useRef(false);
   const playingIdRef = useRef<string | null>(null);
   const reelIdxRef = useRef(0);
+  const reelsBootstrappedRef = useRef(false);
   playingIdRef.current = playingId;
   reelIdxRef.current = reelIdx;
 
@@ -127,7 +153,12 @@ export const InstagramAppView: React.FC<PlatformWorkspaceProps> = ({
   }, [posts]);
 
   const fetchInstagram = useCallback(
-    async (targetPage = 1, append = false, query?: string) => {
+    async (
+      targetPage = 1,
+      append = false,
+      query?: string,
+      mediaOnly?: 'video'
+    ) => {
       if (append) {
         if (loadingMoreRef.current) return;
         loadingMoreRef.current = true;
@@ -149,13 +180,31 @@ export const InstagramAppView: React.FC<PlatformWorkspaceProps> = ({
         const maxTries = append && !query ? 2 : 1;
 
         for (let attempt = 0; attempt < maxTries; attempt++) {
-          const res = await api.getSocialMixedFeed(attemptPage, 20, undefined, {
+          const excludeSet =
+            append && !query
+              ? new Set([...getSectionExcludeIdsSet('instagram', true), ...loadedIdsRef.current])
+              : getSectionExcludeIdsSet('instagram', true);
+          let res = await api.getSocialMixedFeed(attemptPage, 20, undefined, {
+            bucket: 'instagram',
             sourceFilter: 'instagram',
+            mediaOnly,
             query: query || undefined,
-            excludeIds: append && !query ? new Set(loadedIdsRef.current) : undefined,
-            strictExclude: false,
+            excludeIds: !query ? excludeSet : undefined,
+            strictExclude: !query && attempt === 0,
           });
-          const fetched = (res.posts || []).filter((p: Post) => p.source === 'instagram');
+          if ((!res.posts || res.posts.length === 0) && !query && attempt === 0) {
+            res = await api.getSocialMixedFeed(attemptPage, 20, undefined, {
+              bucket: 'instagram',
+              sourceFilter: 'instagram',
+              mediaOnly,
+              excludeIds: append ? new Set(loadedIdsRef.current) : undefined,
+              strictExclude: false,
+            });
+          }
+
+          const fetched = (res.posts || []).filter(
+            (p: Post) => p.source === 'instagram' && p.mediaType !== 'none'
+          );
           if (Array.isArray(res.creators)) {
             fetchedCreators = res.creators.filter((c) => c.source === 'instagram');
           }
@@ -168,6 +217,13 @@ export const InstagramAppView: React.FC<PlatformWorkspaceProps> = ({
           attemptPage += 1;
         }
 
+        if (finalFetched.length > 0 && !query) {
+          recordShownFeedIds(
+            'instagram',
+            finalFetched.flatMap((p) => [p.id, p.externalId])
+          );
+        }
+
         if (query && !append) {
           setSearchCreators(fetchedCreators);
         }
@@ -177,8 +233,15 @@ export const InstagramAppView: React.FC<PlatformWorkspaceProps> = ({
             if (query) return finalFetched;
             if (finalFetched.length === 0) return prev;
             if (prev.length === 0) return finalFetched;
+            if (mediaOnly === 'video') {
+              const seen = new Set(finalFetched.map((x) => x.externalId || x.id));
+              const rest = prev.filter((x) => !seen.has(x.externalId || x.id));
+              return [...finalFetched, ...rest];
+            }
             const activeFeed = playingIdRef.current ? prev.find((p) => p.id === playingIdRef.current) : null;
-            const activeReel = prev[Math.min(reelIdxRef.current, prev.length - 1)];
+            const activeReel = prev.filter((p) => p.mediaType === 'video')[
+              Math.min(reelIdxRef.current, Math.max(0, prev.filter((p) => p.mediaType === 'video').length - 1))
+            ];
             const pinned = activeFeed || activeReel;
             if (!pinned) return finalFetched;
             const pinnedKey = pinned.externalId || pinned.id;
@@ -225,8 +288,22 @@ export const InstagramAppView: React.FC<PlatformWorkspaceProps> = ({
   }, []);
 
   useEffect(() => {
-    void fetchInstagram(1, false, submittedSearch || undefined);
-  }, [fetchInstagram, submittedSearch]);
+    void fetchInstagram(1, false, submittedSearch || undefined, tab === 'reels' ? 'video' : undefined);
+  }, [fetchInstagram, submittedSearch, tab]);
+
+  // Reels tab must contain playable video-only Reels
+  const reelPosts = useMemo(
+    () => posts.filter((p) => p.mediaType === 'video' && Boolean(p.mediaUrl)),
+    [posts]
+  );
+
+  useEffect(() => {
+    if (tab !== 'reels' || reelsBootstrappedRef.current) return;
+    if (reelPosts.length < 6) {
+      reelsBootstrappedRef.current = true;
+      void fetchInstagram(1, true, submittedSearch || undefined, 'video');
+    }
+  }, [tab, reelPosts.length, submittedSearch, fetchInstagram]);
 
   // Debounced live IG search in Search tab
   useEffect(() => {
@@ -261,19 +338,20 @@ export const InstagramAppView: React.FC<PlatformWorkspaceProps> = ({
       tab === 'reels' &&
       hasMore &&
       !loadingMoreRef.current &&
-      posts.length > 0 &&
-      reelIdx >= posts.length - 5
+      reelPosts.length > 0 &&
+      reelIdx >= reelPosts.length - 5
     ) {
-      void fetchInstagram(pageRef.current + 1, true, submittedSearch || undefined);
+      void fetchInstagram(pageRef.current + 1, true, submittedSearch || undefined, 'video');
     }
-  }, [tab, reelIdx, posts.length, hasMore, submittedSearch, fetchInstagram]);
+  }, [tab, reelIdx, reelPosts.length, hasMore, submittedSearch, fetchInstagram]);
 
   useEffect(() => {
     if (tab !== 'reels') return;
     const onKeyDown = (e: KeyboardEvent) => {
+      const totalReels = postsRef.current.filter((p) => p.mediaType === 'video' && Boolean(p.mediaUrl)).length;
       if (e.key === 'ArrowDown') {
         e.preventDefault();
-        setReelIdx((i) => Math.min(postsRef.current.length - 1, i + 1));
+        setReelIdx((i) => Math.min(Math.max(0, totalReels - 1), i + 1));
       } else if (e.key === 'ArrowUp') {
         e.preventDefault();
         setReelIdx((i) => Math.max(0, i - 1));
@@ -282,6 +360,25 @@ export const InstagramAppView: React.FC<PlatformWorkspaceProps> = ({
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [tab]);
+
+  useEffect(() => {
+    if (!photoLightbox) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setPhotoLightbox(null);
+      } else if (e.key === 'ArrowRight') {
+        setPhotoLightbox((cur) =>
+          cur ? { ...cur, index: Math.min(cur.photos.length - 1, cur.index + 1) } : null
+        );
+      } else if (e.key === 'ArrowLeft') {
+        setPhotoLightbox((cur) =>
+          cur ? { ...cur, index: Math.max(0, cur.index - 1) } : null
+        );
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [photoLightbox]);
 
   const storyItems = useMemo(() => {
     const seen = new Set<string>();
@@ -343,8 +440,9 @@ export const InstagramAppView: React.FC<PlatformWorkspaceProps> = ({
     return Array.from(map.values()).slice(0, 10);
   }, [tab, searchQuery, searchCreators, filteredPosts]);
 
-  const activeReel = posts[reelIdx] || posts[0] || null;
-  const nextReel = posts[reelIdx + 1] || null;
+  const safeReelIdx = Math.min(reelIdx, Math.max(0, reelPosts.length - 1));
+  const activeReel = reelPosts[safeReelIdx] || null;
+  const nextReel = reelPosts[safeReelIdx + 1] || null;
 
   useEffect(() => {
     setReelFrameReady(false);
@@ -392,11 +490,53 @@ export const InstagramAppView: React.FC<PlatformWorkspaceProps> = ({
     }
     const url = post.originalUrl || window.location.href;
     if (navigator.share) {
-      await navigator.share({ title: post.content || 'Instagram Reel', url }).catch(() => {});
+      await navigator.share({ title: post.content || 'Instagram', url }).catch(() => {});
     } else if (navigator.clipboard) {
       await navigator.clipboard.writeText(url).catch(() => {});
       showToast('Link copied');
     }
+  };
+
+  const openPostComments = (post: Post, hasLiveTopStage = false) => {
+    onOpenComments({
+      postId: post.id,
+      source: 'instagram',
+      externalUrl: post.originalUrl || post.mediaUrl,
+      originalUrl: post.originalUrl,
+      title: post.content?.slice(0, 45),
+      creatorId: post.author.id,
+      creatorName: post.author.displayName,
+      creatorUsername: post.author.username,
+      creatorAvatar: post.author.avatar,
+      mediaType: post.mediaType,
+      videoUrl: post.mediaType === 'video' ? post.mediaUrl : undefined,
+      thumbnailUrl: post.thumbnailUrl || getIgPhotoList(post)[0],
+      ...(hasLiveTopStage ? { hasLiveTopStage: true } : {}),
+    });
+  };
+
+  const openGridTile = (post: Post) => {
+    if (post.mediaType === 'video' && post.mediaUrl) {
+      const rIdx = reelPosts.findIndex((x) => x.id === post.id);
+      if (rIdx >= 0) {
+        setReelIdx(rIdx);
+        setTab('reels');
+        return;
+      }
+    }
+    const photos = getIgPhotoList(post);
+    if (photos.length > 0) {
+      setPhotoLightbox({ post, photos, index: 0 });
+    } else if (post.thumbnailUrl) {
+      setPhotoLightbox({ post, photos: [post.thumbnailUrl], index: 0 });
+    }
+  };
+
+  const triggerDoubleTapHeart = (post: Post) => {
+    setUserReactions((p) => ({ ...p, [post.id]: 'love' }));
+    onReact?.(post.id, 'love');
+    setHeartBurstPostId(post.id);
+    window.setTimeout(() => setHeartBurstPostId(null), 650);
   };
 
   return (
@@ -410,7 +550,7 @@ export const InstagramAppView: React.FC<PlatformWorkspaceProps> = ({
       )}
 
       {/* Authentic Instagram Header */}
-      <header className="sticky top-0 z-40 bg-white/75 dark:bg-[#121620]/80 backdrop-blur-md border-b border-amber-500/20 px-3 sm:px-5 py-2 shadow-[0_6px_20px_rgba(15,23,42,0.08)]">
+      <header className="sticky top-0 z-40 bg-white/85 dark:bg-[#0D1017]/90 backdrop-blur-md border-b border-zinc-200/70 dark:border-white/10 px-3 sm:px-5 py-2 shadow-[0_2px_12px_rgba(15,23,42,0.06)]">
         <div className="max-w-3xl mx-auto flex items-center justify-between gap-2">
           <div className="flex items-center gap-2.5">
             <PlatformQuickSwitcher
@@ -427,7 +567,7 @@ export const InstagramAppView: React.FC<PlatformWorkspaceProps> = ({
             <button
               type="button"
               onClick={() => (currentUser ? onOpenCreate('post') : onOpenAuth())}
-              className="w-10 h-10 rounded-xl ml-glass-icon flex items-center justify-center cursor-pointer"
+              className="w-11 h-11 rounded-xl ml-glass-icon flex items-center justify-center cursor-pointer"
               aria-label="Create post"
             >
               <PlusSquare className="w-5 h-5" />
@@ -435,18 +575,18 @@ export const InstagramAppView: React.FC<PlatformWorkspaceProps> = ({
             <button
               type="button"
               onClick={() => setActivityOpen(true)}
-              className="relative w-10 h-10 rounded-xl ml-glass-icon flex items-center justify-center cursor-pointer"
+              className="relative w-11 h-11 rounded-xl ml-glass-icon flex items-center justify-center cursor-pointer"
               aria-label="Activity"
             >
               <FireLikeIcon size={20} active={Object.values(likedIds).some(Boolean)} />
               {Object.values(likedIds).some(Boolean) && (
-                <span className="absolute top-1.5 right-1.5 w-2 h-2 rounded-full bg-orange-500" />
+                <span className="absolute top-2 right-2 w-2 h-2 rounded-full bg-orange-500" />
               )}
             </button>
             <button
               type="button"
               onClick={() => (currentUser ? onOpenMessages?.() : onOpenAuth())}
-              className="w-10 h-10 rounded-xl ml-glass-icon flex items-center justify-center cursor-pointer"
+              className="w-11 h-11 rounded-xl ml-glass-icon flex items-center justify-center cursor-pointer"
               aria-label="Direct messages"
             >
               <Send className="w-5 h-5" />
@@ -472,7 +612,7 @@ export const InstagramAppView: React.FC<PlatformWorkspaceProps> = ({
                   type="search"
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder="Search Instagram Reels, tags & creators..."
+                  placeholder="Search Instagram photos, reels & creators..."
                   className="w-full h-11 pl-10 pr-8 rounded-xl bg-zinc-100 dark:bg-zinc-900 text-sm focus:outline-none focus:ring-2 focus:ring-[#DD2A7B]/50"
                 />
                 {searchQuery && (
@@ -510,7 +650,7 @@ export const InstagramAppView: React.FC<PlatformWorkspaceProps> = ({
                     setSearchQuery(q);
                     setSubmittedSearch(q);
                   }}
-                  className={`h-9 px-3.5 rounded-xl text-xs font-bold whitespace-nowrap cursor-pointer ${
+                  className={`h-10 px-3.5 rounded-xl text-xs font-bold whitespace-nowrap cursor-pointer ${
                     exploreCat === cat.id
                       ? 'ml-glass-chip ring-1 ring-[#DD2A7B]/60 text-[#DD2A7B] dark:text-amber-300'
                       : 'ml-glass-chip hover:brightness-95'
@@ -527,7 +667,7 @@ export const InstagramAppView: React.FC<PlatformWorkspaceProps> = ({
               </div>
             ) : filteredPosts.length === 0 && matchingSearchCreators.length === 0 ? (
               <div className="py-14 text-center space-y-2">
-                <p className="text-sm font-bold">No matching Reels or accounts found</p>
+                <p className="text-sm font-bold">No matching posts or accounts found</p>
                 <button
                   type="button"
                   onClick={() => {
@@ -588,26 +728,30 @@ export const InstagramAppView: React.FC<PlatformWorkspaceProps> = ({
                 )}
 
                 {filteredPosts.length > 0 && (
-                  <div className="grid grid-cols-3 gap-2">
+                  <div className="grid grid-cols-3 gap-0.5 sm:gap-1.5">
                     {filteredPosts.map((p) => {
-                      const fullIdx = posts.findIndex((x) => x.id === p.id);
+                      const photos = getIgPhotoList(p);
+                      const isCarousel = photos.length >= 2;
+                      const isVideo = p.mediaType === 'video';
+                      const thumb = p.thumbnailUrl || photos[0];
                       return (
                         <button
                           key={p.id}
                           type="button"
-                          onClick={() => {
-                            setReelIdx(fullIdx >= 0 ? fullIdx : 0);
-                            setTab('reels');
-                          }}
-                          className="relative aspect-square rounded-xl bg-zinc-900 ml-floating-tile overflow-hidden group cursor-pointer"
+                          onClick={() => openGridTile(p)}
+                          className="relative aspect-square rounded-lg bg-zinc-900 ml-floating-tile overflow-hidden group cursor-pointer"
                         >
                           <SafeThumbImg
-                            src={p.thumbnailUrl}
+                            src={thumb}
                             alt={p.content}
                             className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
                             fallbackLabel="IG"
                           />
-                          <Play className="w-4 h-4 text-white fill-white/80 absolute top-2 right-2 drop-shadow" />
+                          {isCarousel ? (
+                            <Layers className="w-4 h-4 text-white absolute top-2 right-2 drop-shadow" />
+                          ) : isVideo ? (
+                            <Play className="w-4 h-4 text-white fill-white/80 absolute top-2 right-2 drop-shadow" />
+                          ) : null}
                         </button>
                       );
                     })}
@@ -653,7 +797,7 @@ export const InstagramAppView: React.FC<PlatformWorkspaceProps> = ({
                 if (startY === null) return;
                 const endY = e.changedTouches[0]?.clientY ?? startY;
                 const delta = startY - endY;
-                if (delta > 50) setReelIdx((i) => Math.min(posts.length - 1, i + 1));
+                if (delta > 50) setReelIdx((i) => Math.min(Math.max(0, reelPosts.length - 1), i + 1));
                 else if (delta < -50) setReelIdx((i) => Math.max(0, i - 1));
               }}
               onWheel={(e) => {
@@ -661,7 +805,7 @@ export const InstagramAppView: React.FC<PlatformWorkspaceProps> = ({
                 if (now - lastReelWheelRef.current < 360) return;
                 if (Math.abs(e.deltaY) > 35) {
                   lastReelWheelRef.current = now;
-                  if (e.deltaY > 0) setReelIdx((i) => Math.min(posts.length - 1, i + 1));
+                  if (e.deltaY > 0) setReelIdx((i) => Math.min(Math.max(0, reelPosts.length - 1), i + 1));
                   else setReelIdx((i) => Math.max(0, i - 1));
                 }
               }}
@@ -729,160 +873,167 @@ export const InstagramAppView: React.FC<PlatformWorkspaceProps> = ({
                 />
               )}
               {!isCommentsOpen && (
-              <div className="pointer-events-none absolute inset-x-0 bottom-0 h-44 bg-gradient-to-t from-black/85 to-transparent" />
+                <div className="pointer-events-none absolute inset-x-0 bottom-0 h-44 bg-gradient-to-t from-black/85 to-transparent" />
               )}
 
               {!isCommentsOpen && (
-              <div className="absolute left-3.5 right-20 bottom-4 text-white space-y-1.5">
-                <button
-                  type="button"
-                  onClick={() =>
-                    onOpenCreator({
-                      id: activeReel.author.id,
-                      name: activeReel.author.displayName,
-                      username: activeReel.author.username,
-                      avatar: activeReel.author.avatar,
-                      source: 'instagram',
-                    })
-                  }
-                  className="flex items-center gap-2 cursor-pointer"
-                >
-                  <SafeAvatarImg
-                    src={activeReel.author.avatar}
-                    name={activeReel.author.displayName}
-                    className="w-8 h-8 rounded-full border border-white/60"
-                  />
-                  <span className="text-xs font-bold">
-                    {activeReel.author.username || activeReel.author.displayName}
-                  </span>
-                </button>
-                <p className="text-xs text-white/95 line-clamp-2">
-                  <TranslatableText text={activeReel.content || ''} showToggle={false} />
-                </p>
-              </div>
-              )}
-
-              {!isCommentsOpen && (
-              <div className="absolute right-2.5 bottom-4 flex flex-col items-center gap-3 text-white">
-                {/* MOTHERLAND Fire Reaction */}
-                <div className="relative flex flex-col items-center">
-                  {pickerPostId === activeReel.id && (
-                    <div className="absolute right-14 top-1/2 -translate-y-1/2 z-30 flex items-center gap-1 p-1.5 rounded-2xl ml-glass-elevated bg-zinc-950/90 shadow-2xl">
-                      {FIRE_REACTIONS.map((rx) => (
-                        <button
-                          key={rx.type}
-                          type="button"
-                          onClick={() => reactToPost(activeReel.id, rx.type)}
-                          className="p-1 rounded-xl hover:scale-125 transition-transform cursor-pointer"
-                          title={rx.label}
-                        >
-                          <img src={rx.assetUrl} alt={rx.label} className="w-7 h-7 object-contain" />
-                        </button>
-                      ))}
-                    </div>
-                  )}
+                <div className="absolute left-3.5 right-20 bottom-4 text-white space-y-1.5">
                   <button
                     type="button"
-                    onClick={() => reactToPost(activeReel.id, userReactions[activeReel.id] || 'like')}
-                    onContextMenu={(e) => {
-                      e.preventDefault();
-                      setPickerPostId((cur) => (cur === activeReel.id ? null : activeReel.id));
-                    }}
+                    onClick={() =>
+                      onOpenCreator({
+                        id: activeReel.author.id,
+                        name: activeReel.author.displayName,
+                        username: activeReel.author.username,
+                        avatar: activeReel.author.avatar,
+                        source: 'instagram',
+                      })
+                    }
+                    className="flex items-center gap-2 cursor-pointer"
+                  >
+                    <SafeAvatarImg
+                      src={activeReel.author.avatar}
+                      name={activeReel.author.displayName}
+                      className="w-8 h-8 rounded-full border border-white/60"
+                    />
+                    <span className="text-xs font-bold">
+                      {activeReel.author.username || activeReel.author.displayName}
+                    </span>
+                  </button>
+                  <p className="text-xs text-white/95 line-clamp-2">
+                    <TranslatableText text={activeReel.content || ''} showToggle={false} />
+                  </p>
+                </div>
+              )}
+
+              {!isCommentsOpen && (
+                <div className="absolute right-2.5 bottom-4 flex flex-col items-center gap-3 text-white">
+                  {/* MOTHERLAND Fire Reaction */}
+                  <div className="relative flex flex-col items-center">
+                    {pickerPostId === activeReel.id && (
+                      <div className="absolute right-14 top-1/2 -translate-y-1/2 z-30 flex items-center gap-1 p-1.5 rounded-2xl ml-glass-elevated bg-zinc-950/90 shadow-2xl">
+                        {FIRE_REACTIONS.map((rx) => (
+                          <button
+                            key={rx.type}
+                            type="button"
+                            onClick={() => reactToPost(activeReel.id, rx.type)}
+                            className="p-1 rounded-xl hover:scale-125 transition-transform cursor-pointer"
+                            title={rx.label}
+                          >
+                            <img src={rx.assetUrl} alt={rx.label} className="w-7 h-7 object-contain" />
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => reactToPost(activeReel.id, userReactions[activeReel.id] || 'like')}
+                      onContextMenu={(e) => {
+                        e.preventDefault();
+                        setPickerPostId((cur) => (cur === activeReel.id ? null : activeReel.id));
+                      }}
+                      className="min-w-[44px] flex flex-col items-center justify-center gap-0.5 cursor-pointer"
+                    >
+                      <span className="w-11 h-11 rounded-2xl ml-glass-icon-dark flex items-center justify-center">
+                        {(() => {
+                          const rx = FIRE_REACTIONS.find((r) => r.type === userReactions[activeReel.id]);
+                          return rx ? (
+                            <img src={rx.assetUrl} alt={rx.label} className="w-6 h-6 object-contain drop-shadow-[0_0_8px_rgba(255,140,0,0.85)]" />
+                          ) : (
+                            <FireLikeIcon size={24} active={false} />
+                          );
+                        })()}
+                      </span>
+                      <span className="text-[10px] font-semibold tabular-nums drop-shadow">
+                        {formatCompactCount((activeReel.stats?.likes || 0) + (likedIds[activeReel.id] ? 1 : 0))}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setPickerPostId((cur) => (cur === activeReel.id ? null : activeReel.id))}
+                      className="mt-0.5 text-[10px] text-orange-300 font-bold leading-none px-2 py-1 rounded-lg ml-glass-icon-dark cursor-pointer"
+                      aria-label="Choose fire reaction"
+                    >
+                      +🔥
+                    </button>
+                  </div>
+
+                  {/* MOTHERLAND Talk Comment */}
+                  <button
+                    type="button"
+                    onClick={() => openPostComments(activeReel, true)}
                     className="min-w-[44px] flex flex-col items-center justify-center gap-0.5 cursor-pointer"
                   >
                     <span className="w-11 h-11 rounded-2xl ml-glass-icon-dark flex items-center justify-center">
-                      {(() => {
-                        const rx = FIRE_REACTIONS.find((r) => r.type === userReactions[activeReel.id]);
-                        return rx ? (
-                          <img src={rx.assetUrl} alt={rx.label} className="w-6 h-6 object-contain drop-shadow-[0_0_8px_rgba(255,140,0,0.85)]" />
-                        ) : (
-                          <FireLikeIcon size={24} active={false} />
-                        );
-                      })()}
+                      <TalkIcon size={24} />
                     </span>
                     <span className="text-[10px] font-semibold tabular-nums drop-shadow">
-                      {formatCompactCount((activeReel.stats?.likes || 0) + (likedIds[activeReel.id] ? 1 : 0))}
+                      {formatCompactCount(activeReel.stats?.comments)}
                     </span>
                   </button>
+
+                  {/* MOTHERLAND Boost Share */}
                   <button
                     type="button"
-                    onClick={() => setPickerPostId((cur) => (cur === activeReel.id ? null : activeReel.id))}
-                    className="mt-0.5 text-[10px] text-orange-300 font-bold leading-none px-2 py-1 rounded-lg ml-glass-icon-dark cursor-pointer"
-                    aria-label="Choose fire reaction"
+                    onClick={() => void handleShare(activeReel)}
+                    className="min-w-[44px] flex flex-col items-center justify-center gap-0.5 cursor-pointer"
+                    aria-label="Share"
                   >
-                    +🔥
+                    <span className="w-11 h-11 rounded-2xl ml-glass-icon-dark flex items-center justify-center">
+                      <BoostIcon size={24} />
+                    </span>
+                    <span className="text-[10px] font-semibold tabular-nums drop-shadow">
+                      {formatCompactCount(activeReel.stats?.shares)}
+                    </span>
+                  </button>
+
+                  {/* MOTHERLAND Vault Save */}
+                  <button
+                    type="button"
+                    onClick={() => handleToggleSavePost(activeReel.id)}
+                    className="min-w-[44px] flex flex-col items-center justify-center gap-0.5 cursor-pointer"
+                    aria-label="Save"
+                  >
+                    <span className="w-11 h-11 rounded-2xl ml-glass-icon-dark flex items-center justify-center">
+                      <VaultIcon size={23} active={Boolean(savedIds[activeReel.id] || activeReel.userInteractions?.isSaved)} />
+                    </span>
+                    <span className="text-[10px] font-semibold drop-shadow">
+                      {savedIds[activeReel.id] ? 'Saved' : 'Save'}
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setMuted((m) => !m)}
+                    className="w-10 h-10 rounded-full ml-glass-icon-dark flex items-center justify-center cursor-pointer"
+                    aria-label="Toggle mute"
+                  >
+                    {muted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
                   </button>
                 </div>
-
-                {/* MOTHERLAND Talk Comment */}
-                <button
-                  type="button"
-                  onClick={() =>
-                    onOpenComments({
-                      postId: activeReel.id,
-                      source: 'instagram',
-                      externalUrl: activeReel.originalUrl || activeReel.mediaUrl,
-                      originalUrl: activeReel.originalUrl,
-                      title: activeReel.content?.slice(0, 45),
-                      creatorId: activeReel.author.id,
-                      creatorName: activeReel.author.displayName,
-                      creatorUsername: activeReel.author.username,
-                      creatorAvatar: activeReel.author.avatar,
-                      hasLiveTopStage: true,
-                    })
-                  }
-                  className="min-w-[44px] flex flex-col items-center justify-center gap-0.5 cursor-pointer"
-                >
-                  <span className="w-11 h-11 rounded-2xl ml-glass-icon-dark flex items-center justify-center">
-                    <TalkIcon size={24} />
-                  </span>
-                  <span className="text-[10px] font-semibold tabular-nums drop-shadow">
-                    {formatCompactCount(activeReel.stats?.comments)}
-                  </span>
-                </button>
-
-                {/* MOTHERLAND Boost Share */}
-                <button
-                  type="button"
-                  onClick={() => void handleShare(activeReel)}
-                  className="min-w-[44px] flex flex-col items-center justify-center gap-0.5 cursor-pointer"
-                  aria-label="Share"
-                >
-                  <span className="w-11 h-11 rounded-2xl ml-glass-icon-dark flex items-center justify-center">
-                    <BoostIcon size={24} />
-                  </span>
-                  <span className="text-[10px] font-semibold tabular-nums drop-shadow">
-                    {formatCompactCount(activeReel.stats?.shares)}
-                  </span>
-                </button>
-
-                {/* MOTHERLAND Vault Save */}
-                <button
-                  type="button"
-                  onClick={() => handleToggleSavePost(activeReel.id)}
-                  className="min-w-[44px] flex flex-col items-center justify-center gap-0.5 cursor-pointer"
-                  aria-label="Save"
-                >
-                  <span className="w-11 h-11 rounded-2xl ml-glass-icon-dark flex items-center justify-center">
-                    <VaultIcon size={23} active={Boolean(savedIds[activeReel.id] || activeReel.userInteractions?.isSaved)} />
-                  </span>
-                  <span className="text-[10px] font-semibold drop-shadow">
-                    {savedIds[activeReel.id] ? 'Saved' : 'Save'}
-                  </span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => setMuted((m) => !m)}
-                  className="w-10 h-10 rounded-full ml-glass-icon-dark flex items-center justify-center cursor-pointer"
-                  aria-label="Toggle mute"
-                >
-                  {muted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
-                </button>
-              </div>
               )}
             </div>
-          ) : null
+          ) : (
+            <div className="py-20 flex flex-col items-center gap-2 text-zinc-500">
+              {loading ? (
+                <>
+                  <Loader2 className="w-7 h-7 animate-spin text-[#DD2A7B]" />
+                  <span className="text-xs">Loading Instagram Reels...</span>
+                </>
+              ) : (
+                <>
+                  <p className="text-sm font-bold">No Reels loaded yet</p>
+                  <button
+                    type="button"
+                    onClick={() => void fetchInstagram(1, true, undefined, 'video')}
+                    className="h-10 px-4 rounded-xl bg-[#DD2A7B] text-white text-xs font-bold cursor-pointer"
+                  >
+                    Load Reels
+                  </button>
+                </>
+              )}
+            </div>
+          )
         ) : (
           <>
             {/* Instagram Stories Rainbow Ring Tray */}
@@ -950,7 +1101,7 @@ export const InstagramAppView: React.FC<PlatformWorkspaceProps> = ({
                         : 'border-transparent text-zinc-400'
                     }`}
                   >
-                    Reels ({posts.length})
+                    Posts ({posts.length})
                   </button>
                   <button
                     type="button"
@@ -975,38 +1126,55 @@ export const InstagramAppView: React.FC<PlatformWorkspaceProps> = ({
             ) : tab === 'profile' ? (
               filteredPosts.length === 0 ? (
                 <div className="py-16 text-center space-y-2">
-                  <p className="text-sm font-bold">No saved Reels yet</p>
+                  <p className="text-sm font-bold">No saved posts yet</p>
                 </div>
               ) : (
                 <div className="grid grid-cols-3 gap-0.5 p-0.5">
                   {filteredPosts.map((p) => {
-                    const fullIdx = posts.findIndex((x) => x.id === p.id);
+                    const photos = getIgPhotoList(p);
+                    const isCarousel = photos.length >= 2;
+                    const isVideo = p.mediaType === 'video';
                     return (
                       <button
                         key={p.id}
                         type="button"
-                        onClick={() => {
-                          setReelIdx(fullIdx >= 0 ? fullIdx : 0);
-                          setTab('reels');
-                        }}
+                        onClick={() => openGridTile(p)}
                         className="relative aspect-square bg-zinc-900 overflow-hidden cursor-pointer"
                       >
-                        <SafeThumbImg src={p.thumbnailUrl} alt={p.content} className="w-full h-full object-cover" />
-                        <Play className="w-4 h-4 text-white fill-white/80 absolute top-2 right-2" />
+                        <SafeThumbImg
+                          src={p.thumbnailUrl || photos[0]}
+                          alt={p.content}
+                          className="w-full h-full object-cover"
+                        />
+                        {isCarousel ? (
+                          <Layers className="w-4 h-4 text-white absolute top-2 right-2 drop-shadow" />
+                        ) : isVideo ? (
+                          <Play className="w-4 h-4 text-white fill-white/80 absolute top-2 right-2 drop-shadow" />
+                        ) : null}
                       </button>
                     );
                   })}
                 </div>
               )
             ) : (
-              <div className="px-2.5 sm:px-0 py-2 space-y-3.5">
+              <div className="px-2.5 sm:px-0 py-2 space-y-4">
                 {filteredPosts.map((post, idx) => {
                   const isPlaying = playingId === post.id;
                   const liked = Boolean(likedIds[post.id]);
                   const saved = Boolean(savedIds[post.id] || post.userInteractions?.isSaved);
+                  const photos = getIgPhotoList(post);
+                  const isCarousel = photos.length >= 2;
+                  const slideIdx = Math.min(carouselIdxMap[post.id] || 0, Math.max(0, photos.length - 1));
+                  const caption = String(post.content || '').trim();
+                  const isLongCaption = caption.length > 130;
+                  const isExpanded = Boolean(expandedCaptions[post.id]);
+                  const visibleCaption =
+                    isLongCaption && !isExpanded ? `${caption.slice(0, 124).trimEnd()}...` : caption;
+
                   return (
                     <React.Fragment key={post.id}>
                       <article className="ml-glass ml-perf-card rounded-2xl overflow-hidden pb-3.5">
+                        {/* Authentic IG Header */}
                         <div className="px-3 py-2.5 flex items-center justify-between gap-2">
                           <button
                             type="button"
@@ -1019,31 +1187,147 @@ export const InstagramAppView: React.FC<PlatformWorkspaceProps> = ({
                                 source: 'instagram',
                               })
                             }
-                            className="flex items-center gap-2.5 min-w-0 cursor-pointer"
+                            className="flex items-center gap-2.5 min-w-0 text-left cursor-pointer"
                           >
-                            <div className="p-[1.5px] rounded-full bg-gradient-to-tr from-[#FDF497] via-[#FD5949] to-[#D6249F]">
+                            <div className="p-[1.5px] rounded-full bg-gradient-to-tr from-[#FDF497] via-[#FD5949] to-[#D6249F] shrink-0">
                               <SafeAvatarImg
                                 src={post.author.avatar}
                                 name={post.author.displayName}
                                 className="w-8 h-8 rounded-full border border-white dark:border-black"
                               />
                             </div>
-                            <span className="text-xs sm:text-sm font-bold truncate">
-                              {post.author.username || post.author.displayName}
-                            </span>
+                            <div className="min-w-0">
+                              <p className="text-xs sm:text-sm font-bold truncate flex items-center gap-1">
+                                <span className="truncate">
+                                  {post.author.username || post.author.displayName}
+                                </span>
+                                {post.author.isVerified && (
+                                  <span className="w-3.5 h-3.5 rounded-full bg-[#0095F6] text-white inline-flex items-center justify-center text-[9px] shrink-0">
+                                    ✓
+                                  </span>
+                                )}
+                              </p>
+                              <p className="text-[11px] text-zinc-500 dark:text-zinc-400 truncate">
+                                {post.mediaType === 'video'
+                                  ? `Original audio · ${post.author.displayName}`
+                                  : post.categoryLabel || 'Instagram'}
+                              </p>
+                            </div>
                           </button>
-                          <SupportButton
-                            creatorId={post.author.id}
-                            source="instagram"
-                            displayName={post.author.displayName}
-                            username={post.author.username}
-                            avatar={post.author.avatar}
-                            size="xs"
-                          />
+                          <div className="flex items-center gap-1">
+                            <SupportButton
+                              creatorId={post.author.id}
+                              source="instagram"
+                              displayName={post.author.displayName}
+                              username={post.author.username}
+                              avatar={post.author.avatar}
+                              size="xs"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => openGridTile(post)}
+                              className="w-9 h-9 rounded-full flex items-center justify-center text-zinc-500 hover:bg-black/5 dark:hover:bg-white/5 cursor-pointer"
+                              aria-label="Inspect post"
+                            >
+                              <MoreHorizontal className="w-4 h-4" />
+                            </button>
+                          </div>
                         </div>
 
-                        <div className="relative aspect-[4/5] max-h-[540px] w-full bg-black overflow-hidden">
-                          {isPlaying && post.mediaUrl ? (
+                        {/* Authentic IG Media: Multi-Photo Carousel | Single Photo | Inline Reel Video */}
+                        <div className="relative aspect-[4/5] max-h-[560px] w-full bg-black overflow-hidden">
+                          {photos.length > 0 && post.mediaType !== 'video' ? (
+                            <div
+                              className="relative w-full h-full select-none"
+                              onTouchStart={(e) => {
+                                carouselTouchXRef.current = {
+                                  id: post.id,
+                                  x: e.touches[0]?.clientX ?? 0,
+                                };
+                              }}
+                              onTouchEnd={(e) => {
+                                if (!isCarousel || carouselTouchXRef.current?.id !== post.id) return;
+                                const dx = (e.changedTouches[0]?.clientX ?? 0) - carouselTouchXRef.current.x;
+                                carouselTouchXRef.current = null;
+                                if (dx < -40 && slideIdx < photos.length - 1) {
+                                  setCarouselIdxMap((m) => ({ ...m, [post.id]: slideIdx + 1 }));
+                                } else if (dx > 40 && slideIdx > 0) {
+                                  setCarouselIdxMap((m) => ({ ...m, [post.id]: slideIdx - 1 }));
+                                }
+                              }}
+                              onClick={() => {
+                                const now = Date.now();
+                                if (lastTapRef.current.id === post.id && now - lastTapRef.current.t < 280) {
+                                  triggerDoubleTapHeart(post);
+                                  lastTapRef.current = { id: '', t: 0 };
+                                  return;
+                                }
+                                lastTapRef.current = { id: post.id, t: now };
+                              }}
+                            >
+                              <SafeThumbImg
+                                src={photos[slideIdx]}
+                                alt={post.content}
+                                className="w-full h-full object-cover"
+                                fallbackLabel="IG"
+                              />
+
+                              {/* Carousel 1/N Badge */}
+                              {isCarousel && (
+                                <span className="absolute top-3 right-3 px-2.5 py-0.5 rounded-full bg-black/70 text-white text-[11px] font-bold tabular-nums">
+                                  {slideIdx + 1}/{photos.length}
+                                </span>
+                              )}
+
+                              {/* Lightbox zoom trigger */}
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setPhotoLightbox({ post, photos, index: slideIdx });
+                                }}
+                                className="absolute bottom-3 right-3 w-9 h-9 rounded-full bg-black/55 text-white flex items-center justify-center hover:bg-black/75 cursor-pointer"
+                                aria-label="View full photo"
+                              >
+                                <Maximize2 className="w-4 h-4" />
+                              </button>
+
+                              {/* Carousel Prev / Next Arrows */}
+                              {isCarousel && slideIdx > 0 && (
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setCarouselIdxMap((m) => ({ ...m, [post.id]: Math.max(0, slideIdx - 1) }));
+                                  }}
+                                  className="absolute left-2 top-1/2 -translate-y-1/2 w-10 h-10 flex items-center justify-center cursor-pointer"
+                                  aria-label="Previous slide"
+                                >
+                                  <span className="w-7 h-7 rounded-full bg-black/60 text-white flex items-center justify-center">
+                                    <ChevronLeft className="w-4 h-4" />
+                                  </span>
+                                </button>
+                              )}
+                              {isCarousel && slideIdx < photos.length - 1 && (
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setCarouselIdxMap((m) => ({
+                                      ...m,
+                                      [post.id]: Math.min(photos.length - 1, slideIdx + 1),
+                                    }));
+                                  }}
+                                  className="absolute right-2 top-1/2 -translate-y-1/2 w-10 h-10 flex items-center justify-center cursor-pointer"
+                                  aria-label="Next slide"
+                                >
+                                  <span className="w-7 h-7 rounded-full bg-black/60 text-white flex items-center justify-center">
+                                    <ChevronRight className="w-4 h-4" />
+                                  </span>
+                                </button>
+                              )}
+                            </div>
+                          ) : isPlaying && post.mediaUrl ? (
                             <video
                               key={post.id}
                               src={unwrapDirectMediaUrl(post.mediaUrl) || post.mediaUrl}
@@ -1086,10 +1370,7 @@ export const InstagramAppView: React.FC<PlatformWorkspaceProps> = ({
                               onClick={() => {
                                 const now = Date.now();
                                 if (lastTapRef.current.id === post.id && now - lastTapRef.current.t < 260) {
-                                  setUserReactions((p) => ({ ...p, [post.id]: 'love' }));
-                                  onReact?.(post.id, 'love');
-                                  setHeartBurstPostId(post.id);
-                                  window.setTimeout(() => setHeartBurstPostId(null), 650);
+                                  triggerDoubleTapHeart(post);
                                   lastTapRef.current = { id: '', t: 0 };
                                   return;
                                 }
@@ -1109,8 +1390,14 @@ export const InstagramAppView: React.FC<PlatformWorkspaceProps> = ({
                                   </span>
                                 </div>
                               )}
+                              {post.mediaType === 'video' && (
+                                <span className="absolute top-3 right-3 w-7 h-7 rounded-lg bg-black/60 text-white flex items-center justify-center">
+                                  <Film className="w-3.5 h-3.5" />
+                                </span>
+                              )}
                             </div>
                           )}
+
                           {heartBurstPostId === post.id && (
                             <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
                               <FireLikeIcon size={88} active className="animate-ping" />
@@ -1118,9 +1405,28 @@ export const InstagramAppView: React.FC<PlatformWorkspaceProps> = ({
                           )}
                         </div>
 
-                        {/* MOTHERLAND Standardized 4-Column Action Row (Fire React, Comment, Share, Save) */}
-                        <div className="px-2 pt-2 grid grid-cols-4 gap-1 relative">
-                          <div className="relative flex items-center">
+                        {/* Carousel Pagination Indicator Dots */}
+                        {isCarousel && (
+                          <div className="flex items-center justify-center gap-1.5 pt-2.5">
+                            {photos.slice(0, 10).map((_, dIdx) => (
+                              <button
+                                key={`${post.id}_dot_${dIdx}`}
+                                type="button"
+                                onClick={() => setCarouselIdxMap((m) => ({ ...m, [post.id]: dIdx }))}
+                                aria-label={`Slide ${dIdx + 1}`}
+                                className={`rounded-full transition-all cursor-pointer ${
+                                  dIdx === slideIdx
+                                    ? 'w-2 h-2 bg-[#0095F6]'
+                                    : 'w-1.5 h-1.5 bg-zinc-300 dark:bg-zinc-600'
+                                }`}
+                              />
+                            ))}
+                          </div>
+                        )}
+
+                        {/* Authentic Instagram Left Icons + Right-Aligned Save Action Row */}
+                        <div className="px-3 pt-2 flex items-center justify-between relative">
+                          <div className="flex items-center gap-1 relative">
                             <button
                               type="button"
                               onClick={() => reactToPost(post.id, userReactions[post.id] || 'like')}
@@ -1128,23 +1434,17 @@ export const InstagramAppView: React.FC<PlatformWorkspaceProps> = ({
                                 e.preventDefault();
                                 setPickerPostId((cur) => (cur === post.id ? null : post.id));
                               }}
-                              className={`min-h-[40px] flex-1 flex items-center justify-center gap-1.5 rounded-xl text-xs cursor-pointer ${
-                                liked ? 'ml-flame-box-active font-bold' : 'ml-flame-box font-semibold'
+                              className={`min-h-[44px] px-2.5 flex items-center justify-center gap-1 rounded-xl text-xs cursor-pointer ${
+                                liked ? 'ml-flame-box-active font-bold' : 'hover:bg-black/5 dark:hover:bg-white/5 font-semibold'
                               }`}
                               aria-label="Like"
                             >
                               {(() => {
                                 const rx = FIRE_REACTIONS.find((r) => r.type === userReactions[post.id]);
                                 return rx ? (
-                                  <>
-                                    <img src={rx.assetUrl} alt={rx.label} className="w-4 h-4 object-contain" />
-                                    <span className="truncate">{rx.label}</span>
-                                  </>
+                                  <img src={rx.assetUrl} alt={rx.label} className="w-5 h-5 object-contain" />
                                 ) : (
-                                  <>
-                                    <FireLikeIcon size={17} active={false} />
-                                    <span>Like</span>
-                                  </>
+                                  <FireLikeIcon size={21} active={false} />
                                 );
                               })()}
                             </button>
@@ -1152,13 +1452,13 @@ export const InstagramAppView: React.FC<PlatformWorkspaceProps> = ({
                               type="button"
                               onClick={() => setPickerPostId((cur) => (cur === post.id ? null : post.id))}
                               aria-label="Choose fire reaction"
-                              className="min-h-[40px] px-1.5 ml-1 rounded-xl ml-glass-icon text-[10px] font-bold text-zinc-400 hover:text-orange-400 cursor-pointer"
+                              className="min-h-[44px] px-1.5 rounded-xl text-[10px] font-bold text-zinc-400 hover:text-orange-400 cursor-pointer"
                             >
                               ▾
                             </button>
 
                             {pickerPostId === post.id && (
-                              <div className="absolute bottom-11 left-0 z-30 flex items-center gap-1 p-1.5 ml-glass-elevated rounded-2xl shadow-xl">
+                              <div className="absolute bottom-12 left-0 z-30 flex items-center gap-1 p-1.5 ml-glass-elevated rounded-2xl shadow-xl">
                                 {FIRE_REACTIONS.map((r) => (
                                   <button
                                     key={r.type}
@@ -1172,85 +1472,67 @@ export const InstagramAppView: React.FC<PlatformWorkspaceProps> = ({
                                 ))}
                               </div>
                             )}
+
+                            <button
+                              type="button"
+                              onClick={() => openPostComments(post)}
+                              className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-xl hover:bg-black/5 dark:hover:bg-white/5 cursor-pointer"
+                              aria-label="Comment"
+                            >
+                              <TalkIcon size={21} />
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={() => void handleShare(post)}
+                              className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-xl hover:bg-black/5 dark:hover:bg-white/5 cursor-pointer"
+                              aria-label="Share"
+                            >
+                              <BoostIcon size={21} />
+                            </button>
                           </div>
 
                           <button
                             type="button"
-                            onClick={() =>
-                              onOpenComments({
-                                postId: post.id,
-                                source: 'instagram',
-                                externalUrl: post.originalUrl || post.mediaUrl,
-                                originalUrl: post.originalUrl,
-                                title: post.content?.slice(0, 45),
-                                creatorId: post.author.id,
-                                creatorName: post.author.displayName,
-                                creatorUsername: post.author.username,
-                                creatorAvatar: post.author.avatar,
-                                mediaType: post.mediaType,
-                                videoUrl: post.mediaUrl,
-                                thumbnailUrl: post.thumbnailUrl,
-                              })
-                            }
-                            className="ml-flame-box min-h-[40px] flex items-center justify-center gap-1.5 rounded-xl text-xs font-semibold cursor-pointer"
-                            aria-label="Comment"
-                          >
-                            <TalkIcon size={17} />
-                            <span>Comment</span>
-                          </button>
-
-                          <button
-                            type="button"
-                            onClick={() => void handleShare(post)}
-                            className="ml-flame-box min-h-[40px] flex items-center justify-center gap-1.5 rounded-xl text-xs font-semibold cursor-pointer"
-                            aria-label="Share"
-                          >
-                            <BoostIcon size={17} />
-                            <span>Share</span>
-                          </button>
-
-                          <button
-                            type="button"
                             onClick={() => handleToggleSavePost(post.id)}
-                            className={`min-h-[40px] flex items-center justify-center gap-1.5 rounded-xl text-xs cursor-pointer ${
-                              saved ? 'ml-flame-box-active font-bold' : 'ml-flame-box font-semibold'
-                            }`}
+                            className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-xl hover:bg-black/5 dark:hover:bg-white/5 cursor-pointer"
                             aria-label="Save"
                           >
-                            <VaultIcon size={17} active={Boolean(saved)} />
-                            <span>{saved ? 'Saved' : 'Save'}</span>
+                            <VaultIcon size={21} active={Boolean(saved)} />
                           </button>
                         </div>
 
-                        <div className="px-3 pt-1 space-y-1 text-xs sm:text-[13px]">
+                        {/* Authentic IG Likes + Bold Username & Expandable Caption + View All Comments */}
+                        <div className="px-3.5 pt-0.5 space-y-1 text-xs sm:text-[13px]">
                           <p className="font-bold tabular-nums">
                             {formatCompactCount((post.stats?.likes || 0) + (liked ? 1 : 0))} likes
                           </p>
-                          <p className="leading-snug">
-                            <span className="font-bold mr-1.5">
-                              {post.author.username || post.author.displayName}
-                            </span>
-                            <TranslatableText text={post.content || ''} showToggle={false} />
-                          </p>
+                          {caption && (
+                            <p className="leading-snug">
+                              <span className="font-bold mr-1.5">
+                                {post.author.username || post.author.displayName}
+                              </span>
+                              <TranslatableText text={visibleCaption} showToggle={false} />
+                              {isLongCaption && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setExpandedCaptions((prev) => ({
+                                      ...prev,
+                                      [post.id]: !isExpanded,
+                                    }))
+                                  }
+                                  className="ml-1.5 font-semibold text-zinc-500 dark:text-zinc-400 cursor-pointer"
+                                >
+                                  {isExpanded ? 'less' : 'more'}
+                                </button>
+                              )}
+                            </p>
+                          )}
                           <button
                             type="button"
-                            onClick={() =>
-                              onOpenComments({
-                                postId: post.id,
-                                source: 'instagram',
-                                externalUrl: post.originalUrl || post.mediaUrl,
-                                originalUrl: post.originalUrl,
-                                title: post.content?.slice(0, 45),
-                                creatorId: post.author.id,
-                                creatorName: post.author.displayName,
-                                creatorUsername: post.author.username,
-                                creatorAvatar: post.author.avatar,
-                                mediaType: post.mediaType,
-                                videoUrl: post.mediaUrl,
-                                thumbnailUrl: post.thumbnailUrl,
-                              })
-                            }
-                            className="text-zinc-500 dark:text-zinc-400 text-xs cursor-pointer"
+                            onClick={() => openPostComments(post)}
+                            className="text-zinc-500 dark:text-zinc-400 text-xs cursor-pointer block"
                           >
                             View all {formatCompactCount(post.stats?.comments)} comments
                           </button>
@@ -1323,6 +1605,157 @@ export const InstagramAppView: React.FC<PlatformWorkspaceProps> = ({
         )}
       </main>
 
+      {/* Instagram Photo / Carousel Lightbox Viewer Modal */}
+      {photoLightbox && (
+        <div
+          className="fixed inset-0 z-[75] bg-black/95 text-white flex flex-col"
+          onClick={() => setPhotoLightbox(null)}
+        >
+          <div
+            className="px-3 sm:px-5 py-3 flex items-center justify-between border-b border-white/10"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <button
+              type="button"
+              onClick={() => {
+                const p = photoLightbox.post;
+                setPhotoLightbox(null);
+                onOpenCreator({
+                  id: p.author.id,
+                  name: p.author.displayName,
+                  username: p.author.username,
+                  avatar: p.author.avatar,
+                  source: 'instagram',
+                });
+              }}
+              className="flex items-center gap-2.5 min-w-0 cursor-pointer"
+            >
+              <SafeAvatarImg
+                src={photoLightbox.post.author.avatar}
+                name={photoLightbox.post.author.displayName}
+                className="w-8 h-8 rounded-full"
+              />
+              <span className="text-xs font-bold truncate">
+                {photoLightbox.post.author.username || photoLightbox.post.author.displayName}
+              </span>
+              {photoLightbox.photos.length > 1 && (
+                <span className="text-[11px] text-white/60 tabular-nums">
+                  · {photoLightbox.index + 1}/{photoLightbox.photos.length}
+                </span>
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={() => setPhotoLightbox(null)}
+              className="w-11 h-11 rounded-full ml-glass-icon-dark flex items-center justify-center cursor-pointer"
+              aria-label="Close photo"
+            >
+              <X className="w-5 h-5" />
+            </button>
+          </div>
+
+          <div
+            className="flex-1 relative flex items-center justify-center p-2 sm:p-6 overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <SafeThumbImg
+              src={photoLightbox.photos[photoLightbox.index]}
+              alt={photoLightbox.post.content}
+              className="max-w-full max-h-full object-contain rounded-lg"
+              fallbackLabel="IG"
+            />
+            {photoLightbox.photos.length > 1 && (
+              <>
+                <button
+                  type="button"
+                  disabled={photoLightbox.index === 0}
+                  onClick={() =>
+                    setPhotoLightbox((cur) =>
+                      cur ? { ...cur, index: Math.max(0, cur.index - 1) } : null
+                    )
+                  }
+                  className="absolute left-3 top-1/2 -translate-y-1/2 w-11 h-11 rounded-full ml-glass-icon-dark flex items-center justify-center disabled:opacity-30 cursor-pointer"
+                  aria-label="Previous slide"
+                >
+                  <ChevronLeft className="w-5 h-5" />
+                </button>
+                <button
+                  type="button"
+                  disabled={photoLightbox.index >= photoLightbox.photos.length - 1}
+                  onClick={() =>
+                    setPhotoLightbox((cur) =>
+                      cur
+                        ? { ...cur, index: Math.min(cur.photos.length - 1, cur.index + 1) }
+                        : null
+                    )
+                  }
+                  className="absolute right-3 top-1/2 -translate-y-1/2 w-11 h-11 rounded-full ml-glass-icon-dark flex items-center justify-center disabled:opacity-30 cursor-pointer"
+                  aria-label="Next slide"
+                >
+                  <ChevronRight className="w-5 h-5" />
+                </button>
+              </>
+            )}
+          </div>
+
+          <div
+            className="px-4 py-3 border-t border-white/10 bg-black/80 space-y-2"
+            onClick={(e) => e.stopPropagation()}
+          >
+            {photoLightbox.post.content && (
+              <p className="text-xs sm:text-sm text-white/90 line-clamp-2">
+                <span className="font-bold mr-1.5">
+                  {photoLightbox.post.author.username || photoLightbox.post.author.displayName}
+                </span>
+                {photoLightbox.post.content}
+              </p>
+            )}
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() =>
+                    reactToPost(photoLightbox.post.id, userReactions[photoLightbox.post.id] || 'like')
+                  }
+                  className="min-w-[44px] min-h-[44px] rounded-xl ml-glass-icon-dark flex items-center justify-center cursor-pointer"
+                  aria-label="Like"
+                >
+                  <FireLikeIcon size={20} active={Boolean(likedIds[photoLightbox.post.id])} />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const p = photoLightbox.post;
+                    setPhotoLightbox(null);
+                    openPostComments(p);
+                  }}
+                  className="min-w-[44px] min-h-[44px] rounded-xl ml-glass-icon-dark flex items-center justify-center cursor-pointer"
+                  aria-label="Comment"
+                >
+                  <TalkIcon size={20} />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleShare(photoLightbox.post)}
+                  className="min-w-[44px] min-h-[44px] rounded-xl ml-glass-icon-dark flex items-center justify-center cursor-pointer"
+                  aria-label="Share"
+                >
+                  <BoostIcon size={20} />
+                </button>
+              </div>
+              <button
+                type="button"
+                onClick={() => handleToggleSavePost(photoLightbox.post.id)}
+                className="min-w-[44px] min-h-[44px] rounded-xl ml-glass-icon-dark flex items-center justify-center cursor-pointer"
+                aria-label="Save"
+              >
+                <VaultIcon size={20} active={Boolean(savedIds[photoLightbox.post.id])} />
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Interactive Story Progress Viewer Modal */}
       {storyIdx !== null && storyItems[storyIdx] && (
         <div
@@ -1373,7 +1806,7 @@ export const InstagramAppView: React.FC<PlatformWorkspaceProps> = ({
               <button
                 type="button"
                 onClick={() => setStoryIdx(null)}
-                className="w-9 h-9 rounded-full ml-glass-icon-dark flex items-center justify-center cursor-pointer"
+                className="w-10 h-10 rounded-full ml-glass-icon-dark flex items-center justify-center cursor-pointer"
                 aria-label="Close story"
               >
                 <X className="w-5 h-5" />
@@ -1381,7 +1814,7 @@ export const InstagramAppView: React.FC<PlatformWorkspaceProps> = ({
             </div>
 
             <div className="flex-1 relative flex items-center justify-center bg-black">
-              {storyItems[storyIdx].mediaUrl ? (
+              {storyItems[storyIdx].mediaType === 'video' && storyItems[storyIdx].mediaUrl ? (
                 <video
                   key={storyItems[storyIdx].id}
                   src={unwrapDirectMediaUrl(storyItems[storyIdx].mediaUrl) || storyItems[storyIdx].mediaUrl}
@@ -1402,9 +1835,9 @@ export const InstagramAppView: React.FC<PlatformWorkspaceProps> = ({
                 />
               ) : (
                 <SafeThumbImg
-                  src={storyItems[storyIdx].thumbnailUrl}
+                  src={getIgPhotoList(storyItems[storyIdx])[0] || storyItems[storyIdx].thumbnailUrl}
                   alt={storyItems[storyIdx].content}
-                  className="w-full h-full object-cover"
+                  className="w-full h-full object-contain bg-black"
                 />
               )}
               <button
@@ -1432,14 +1865,20 @@ export const InstagramAppView: React.FC<PlatformWorkspaceProps> = ({
                 type="button"
                 onClick={() => {
                   const target = storyItems[storyIdx];
-                  const idxInPosts = posts.findIndex((p) => p.id === target.id);
                   setStoryIdx(null);
-                  setReelIdx(idxInPosts >= 0 ? idxInPosts : 0);
-                  setTab('reels');
+                  if (target.mediaType === 'video') {
+                    const idxInReels = reelPosts.findIndex((p) => p.id === target.id);
+                    setReelIdx(idxInReels >= 0 ? idxInReels : 0);
+                    setTab('reels');
+                  } else {
+                    const ph = getIgPhotoList(target);
+                    if (ph.length > 0) setPhotoLightbox({ post: target, photos: ph, index: 0 });
+                  }
                 }}
                 className="flex-1 h-10 px-4 rounded-full ml-glass-icon-dark text-xs font-bold text-left truncate cursor-pointer"
               >
-                Watch Reel · {storyItems[storyIdx].content || storyItems[storyIdx].author.displayName}
+                {storyItems[storyIdx].mediaType === 'video' ? 'Watch Reel · ' : 'View Post · '}
+                {storyItems[storyIdx].content || storyItems[storyIdx].author.displayName}
               </button>
               <button
                 type="button"
@@ -1485,7 +1924,7 @@ export const InstagramAppView: React.FC<PlatformWorkspaceProps> = ({
               <button
                 type="button"
                 onClick={() => setActivityOpen(false)}
-                className="w-9 h-9 rounded-full ml-glass-icon flex items-center justify-center cursor-pointer"
+                className="w-10 h-10 rounded-full ml-glass-icon flex items-center justify-center cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -1515,7 +1954,9 @@ export const InstagramAppView: React.FC<PlatformWorkspaceProps> = ({
                     <p className="text-xs font-bold truncate">
                       {item.author.username || item.author.displayName}
                     </p>
-                    <p className="text-[11px] text-zinc-500 truncate">Shared a new Reel</p>
+                    <p className="text-[11px] text-zinc-500 truncate">
+                      {item.mediaType === 'video' ? 'Shared a new Reel' : 'Shared a new Photo'}
+                    </p>
                   </div>
                 </button>
                 <SupportButton
@@ -1541,7 +1982,7 @@ export const InstagramAppView: React.FC<PlatformWorkspaceProps> = ({
       {/* Authentic Instagram Bottom Navigation */}
       <nav
         aria-label="Instagram Bottom Navigation"
-        className="fixed bottom-0 left-0 right-0 z-40 bg-white/78 dark:bg-[#121620]/82 backdrop-blur-md border-t border-amber-500/20 px-2 pt-1 pb-[max(0.45rem,env(safe-area-inset-bottom))]"
+        className="fixed bottom-0 left-0 right-0 z-40 bg-white/85 dark:bg-[#0D1017]/90 backdrop-blur-md border-t border-zinc-200/70 dark:border-white/10 px-2 pt-1 pb-[max(0.45rem,env(safe-area-inset-bottom))]"
       >
         <div className="max-w-lg mx-auto grid grid-cols-5 items-center">
           <button

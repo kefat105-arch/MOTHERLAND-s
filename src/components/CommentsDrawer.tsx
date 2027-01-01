@@ -27,6 +27,7 @@ import {
 import { setCommentsMediaLock } from '../utils/commentsMediaLock';
 import { unwrapDirectMediaUrl } from '../services/standaloneSocialFeedService';
 import { queueTranslation, useTranslationPrefs } from '../services/translationService';
+import { useKeyboardViewportInset } from '../hooks/useKeyboardViewportInset';
 
 const SilentCommentText: React.FC<{
   text: string;
@@ -183,6 +184,7 @@ export const CommentsDrawer: React.FC<CommentsDrawerProps> = ({
   const dragXRef = useRef(0);
   const dragYRef = useRef(0);
   const listScrollRef = useRef<HTMLDivElement | null>(null);
+  const commentInputRef = useRef<HTMLInputElement | null>(null);
   const embeddedVideoRef = useRef<HTMLVideoElement | null>(null);
   const embeddedYtIframeRef = useRef<HTMLIFrameElement | null>(null);
   const embeddedCurrentTimeRef = useRef<number>(0);
@@ -194,6 +196,8 @@ export const CommentsDrawer: React.FC<CommentsDrawerProps> = ({
     fromHeader: boolean;
     axis: 'x' | 'y' | 'scroll' | null;
   } | null>(null);
+
+  const { bottomInsetPx, isAnyKeyboardOpen } = useKeyboardViewportInset(isOpen);
 
   const isYouTube = Boolean(youtubeVideoId);
   const canonicalId = youtubeVideoId ? `yt_${youtubeVideoId}` : (postId || '');
@@ -1204,19 +1208,26 @@ export const CommentsDrawer: React.FC<CommentsDrawerProps> = ({
       onTouchMove={moveDrawerTouch}
       onTouchEnd={endDrawerTouch}
       onTouchCancel={endDrawerTouch}
-      className={`fixed inset-0 z-[55] flex flex-col items-center ${
+      style={bottomInsetPx > 0 ? { paddingBottom: `${bottomInsetPx}px` } : undefined}
+      className={`fixed inset-0 z-[55] flex flex-col items-center transition-[padding] duration-150 ${
         hasLiveTopStage
           ? 'bg-transparent justify-end'
           : hasEmbeddedTopVideo
-          ? 'bg-black/95 justify-end sm:justify-center'
+          ? isAnyKeyboardOpen
+            ? 'bg-black/95 justify-end'
+            : 'bg-black/95 justify-end sm:justify-center'
+          : isAnyKeyboardOpen
+          ? 'bg-black/65 backdrop-blur-sm justify-end'
           : 'bg-black/65 backdrop-blur-sm justify-end sm:justify-center'
       }`}
       onClick={onClose}
     >
-      {/* Keep underlying live video stage cleanly unobstructed at top 38dvh */}
+      {/* Keep underlying live video stage cleanly unobstructed at top (compacts when keyboard opens) */}
       {hasLiveTopStage && (
         <div
-          className="w-full h-[38dvh] shrink-0 bg-transparent"
+          className={`w-full shrink-0 bg-transparent transition-[height] duration-150 ${
+            isAnyKeyboardOpen ? 'h-[125px] sm:h-[160px]' : 'h-[38dvh]'
+          }`}
           onClick={onClose}
           aria-label="Close comments"
         />
@@ -1230,7 +1241,9 @@ export const CommentsDrawer: React.FC<CommentsDrawerProps> = ({
           onTouchStart={(e) => e.stopPropagation()}
           onTouchMove={(e) => e.stopPropagation()}
           onTouchEnd={(e) => e.stopPropagation()}
-          className="w-full max-w-lg sm:max-w-2xl h-[38dvh] shrink-0 bg-black relative flex items-center justify-center overflow-hidden sm:rounded-t-3xl border-b border-white/10"
+          className={`w-full max-w-lg sm:max-w-2xl shrink-0 bg-black relative flex items-center justify-center overflow-hidden sm:rounded-t-3xl border-b border-white/10 transition-[height] duration-150 ${
+            isAnyKeyboardOpen ? 'h-[140px] sm:h-[175px]' : 'h-[38dvh]'
+          }`}
         >
           {isYouTube && youtubeVideoId ? (
             <iframe
@@ -1335,7 +1348,11 @@ export const CommentsDrawer: React.FC<CommentsDrawerProps> = ({
         }}
         className={`w-full ${
           hasLiveTopStage || hasEmbeddedTopVideo
-            ? 'max-w-lg sm:max-w-2xl h-[62dvh] max-h-[62dvh] sm:h-[52dvh] sm:max-h-[52dvh]'
+            ? isAnyKeyboardOpen
+              ? 'max-w-lg sm:max-w-2xl flex-1 min-h-0 max-h-full'
+              : 'max-w-lg sm:max-w-2xl h-[62dvh] max-h-[62dvh] sm:h-[52dvh] sm:max-h-[52dvh]'
+            : isAnyKeyboardOpen
+            ? 'max-w-lg flex-1 min-h-0 max-h-[calc(100%-8px)]'
             : 'max-w-lg h-[85dvh] max-h-[85dvh]'
         } ml-glass-elevated ${
           hasEmbeddedTopVideo ? 'rounded-t-2xl sm:rounded-t-none sm:rounded-b-3xl' : 'rounded-t-3xl sm:rounded-3xl'
@@ -1355,7 +1372,7 @@ export const CommentsDrawer: React.FC<CommentsDrawerProps> = ({
       >
         {/* Drag Handle + Header */}
         <div
-          className="pt-2 px-4 pb-3 border-b border-amber-400/25 bg-[var(--bg-elevated)] touch-none"
+          className="pt-2 px-4 pb-3 border-b border-amber-400/25 bg-[var(--bg-elevated)] touch-none shrink-0"
           onTouchStart={(e) => {
             e.stopPropagation();
             startDrawerTouch(e, true);
@@ -1387,7 +1404,7 @@ export const CommentsDrawer: React.FC<CommentsDrawerProps> = ({
         </div>
 
         {/* Comments List */}
-        <div ref={listScrollRef} className="flex-1 overflow-y-auto touch-pan-y p-4 space-y-4">
+        <div ref={listScrollRef} className="flex-1 min-h-0 overflow-y-auto touch-pan-y p-4 space-y-4">
           {noticeMsg && (
             <div className="p-2.5 rounded-xl bg-[var(--accent-gold-soft)] border border-[var(--accent-gold-border)] text-xs text-[var(--accent-gold)] flex items-center justify-between gap-2">
               <span className="flex-1">{noticeMsg}</span>
@@ -1619,8 +1636,13 @@ export const CommentsDrawer: React.FC<CommentsDrawerProps> = ({
           )}
         </div>
 
-        {/* Universal Comment Input Footer (Never hidden) */}
-        <div className="p-3 bg-[var(--bg-elevated)] border-t border-[var(--border-subtle)] space-y-2 pb-[calc(0.75rem+env(safe-area-inset-bottom))]">
+        {/* Universal Comment Input Footer (Never hidden behind keyboard) */}
+        <div
+          data-keep-keyboard-open="true"
+          className={`shrink-0 p-3 bg-[var(--bg-elevated)] border-t border-[var(--border-subtle)] space-y-2 ${
+            isAnyKeyboardOpen ? 'pb-2.5' : 'pb-[calc(0.75rem+env(safe-area-inset-bottom))]'
+          }`}
+        >
           {(replyingTo || replyingToExternal) && (
             <div className="flex items-center justify-between px-2.5 py-1.5 rounded-xl bg-[var(--accent-primary-soft)] text-xs text-[var(--accent-primary)]">
               <span>
@@ -1660,6 +1682,7 @@ export const CommentsDrawer: React.FC<CommentsDrawerProps> = ({
                   title="Insert Fire Emoji"
                 />
                 <input
+                  ref={commentInputRef}
                   type="text"
                   placeholder={
                     replyingTo || replyingToExternal
