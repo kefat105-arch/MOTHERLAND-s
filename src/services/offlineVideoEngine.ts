@@ -140,13 +140,9 @@ export async function probeMotherlandServerQuick(timeoutMs = 2000): Promise<bool
         signal: controller?.signal,
       });
       if (timer !== null) window.clearTimeout(timer);
-      const ct = res.headers.get('content-type') || '';
-      if (res.ok && ct.includes('application/json')) {
-        const body = await res.json().catch(() => null);
-        if (body && (body.status === 'ok' || body.ok === true || body.healthy === true)) {
-          markMotherlandServerOnline();
-          return true;
-        }
+      if (res.ok) {
+        markMotherlandServerOnline();
+        return true;
       }
     } catch {
       // Background wakeup continues silently
@@ -240,13 +236,9 @@ export function startSilentServerWakeup(): void {
         signal: controller.signal,
       });
       window.clearTimeout(timer);
-      const ct = res.headers.get('content-type') || '';
-      if (res.ok && ct.includes('application/json')) {
-        const body = await res.json().catch(() => null);
-        if (body && (body.status === 'ok' || body.ok === true || body.healthy === true)) {
-          markMotherlandServerOnline();
-          return;
-        }
+      if (res.ok) {
+        markMotherlandServerOnline();
+        return;
       }
     } catch {
       // Continues invisibly until backend is ready

@@ -10,7 +10,6 @@ import {
   X,
 } from 'lucide-react';
 import type { GoogleOverlayPayload } from '../../smartclass/types';
-import { serverlessBrowserEngine } from '../../services/browser/serverlessBrowserEngine';
 
 interface OrganicResult {
   title: string;
@@ -65,49 +64,13 @@ export const SmartBoardGoogleDisplay: React.FC<SmartBoardGoogleDisplayProps> = (
     setReaderPage(null);
     setLoading(true);
     try {
-      let parsed: SearchBundle | null = null;
-      try {
-        const res = await fetch('/api/google/search', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ query: cleanQ, language: targetLang }),
-        });
-        const ct = (res.headers.get('content-type') || '').toLowerCase();
-        if (res.ok && ct.includes('application/json')) {
-          const json = await res.json();
-          if (json && Array.isArray(json.organicResults)) {
-            parsed = json;
-          }
-        }
-      } catch {
-        // fall through to browser-direct search
-      }
-
-      if (!parsed) {
-        const directHits = await serverlessBrowserEngine.searchWebServerless(cleanQ);
-        parsed = {
-          query: cleanQ,
-          normalizedQuery: cleanQ.toLowerCase(),
-          aiOverview: directHits[0]?.snippet || '',
-          knowledgePanel: directHits[0]
-            ? {
-                title: directHits[0].title,
-                subtitle: directHits[0].source,
-                summary: directHits[0].snippet,
-                url: directHits[0].url,
-              }
-            : undefined,
-          organicResults: directHits.map((h) => ({
-            title: h.title,
-            url: h.url,
-            displayUrl: h.url,
-            snippet: h.snippet,
-          })),
-          peopleAlsoAsk: [],
-          relatedSearches: [],
-        };
-      }
-      setBundle(parsed);
+      const res = await fetch('/api/google/search', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ query: cleanQ, language: targetLang }),
+      });
+      const json = await res.json();
+      setBundle(json);
     } catch {
       // ignore error silently
     } finally {
@@ -133,52 +96,13 @@ export const SmartBoardGoogleDisplay: React.FC<SmartBoardGoogleDisplayProps> = (
     setLoading(true);
     setReaderUrlInput(u);
     try {
-      let pageData: ReaderPageData | null = null;
-      try {
-        const res = await fetch('/api/google/read', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ url: u, language: lang }),
-        });
-        const ct = (res.headers.get('content-type') || '').toLowerCase();
-        if (res.ok && ct.includes('application/json')) {
-          pageData = await res.json();
-        }
-      } catch {
-        // fallback below
-      }
-
-      if (!pageData) {
-        const wikiMatch = u.match(/https?:\/\/([a-z-]+)\.wikipedia\.org\/wiki\/([^?#]+)/i);
-        if (wikiMatch) {
-          const summaryRes = await fetch(
-            `https://${wikiMatch[1]}.wikipedia.org/api/rest_v1/page/summary/${wikiMatch[2]}`
-          ).catch(() => null);
-          if (summaryRes?.ok) {
-            const sum = await summaryRes.json().catch(() => null);
-            if (sum?.extract) {
-              pageData = {
-                url: u,
-                title: String(sum.title || decodeURIComponent(wikiMatch[2]).replace(/_/g, ' ')),
-                paragraphs: [String(sum.extract)],
-                links: [],
-              };
-            }
-          }
-        }
-      }
-
-      setReaderPage(
-        pageData || {
-          url: u,
-          title: u,
-          paragraphs: [
-            bundle?.organicResults.find((r) => r.url === u)?.snippet ||
-              'Direct article preview loaded offline.',
-          ],
-          links: [],
-        }
-      );
+      const res = await fetch('/api/google/read', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url: u, language: lang }),
+      });
+      const json = await res.json();
+      setReaderPage(json);
     } catch {
       // fallback minimal card
     } finally {

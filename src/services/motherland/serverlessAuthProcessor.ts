@@ -214,106 +214,59 @@ export const serverlessAuthProcessor = {
     writeVault(vault);
   },
 
-  getFounderStatusServerless(): {
-    hasOwner: boolean;
-    needsBootstrap: boolean;
-    ownerDeferred: boolean;
-    totalUsers: number;
-  } {
+  getFounderStatusServerless(): { hasOwner: boolean; needsBootstrap: boolean; totalUsers: number } {
     const vault = readVault();
     let savedLen = 0;
     try {
       const raw = localStorage.getItem('motherland_saved_accounts');
       const parsed = raw ? JSON.parse(raw) : [];
-      if (Array.isArray(parsed)) {
-        savedLen = parsed.filter((x: any) => x?.role !== 'owner').length;
-      }
+      if (Array.isArray(parsed)) savedLen = parsed.length;
     } catch {
       savedLen = 0;
     }
-    const nonOwnerVault = vault.accounts.filter((a) => a.user.role !== 'owner');
-    const total = Math.max(nonOwnerVault.length, savedLen);
+    const total = Math.max(vault.accounts.length, savedLen);
+    const hasOwner = vault.accounts.some((a) => a.user.role === 'owner' || a.user.role === 'admin');
     return {
-      hasOwner: false,
-      needsBootstrap: false,
-      ownerDeferred: true,
+      hasOwner: hasOwner || total > 0,
+      needsBootstrap: total === 0,
       totalUsers: total,
     };
   },
 
-  purgeOwnerAccountsFromBrowser(): void {
-    try {
-      const vault = readVault();
-      const kept = vault.accounts.filter((a) => a.user.role !== 'owner');
-      if (kept.length !== vault.accounts.length) {
-        writeVault({ ...vault, accounts: kept });
-      }
-      if (typeof localStorage !== 'undefined') {
-        const rawSaved = localStorage.getItem('motherland_saved_accounts');
-        if (rawSaved) {
-          const parsed = JSON.parse(rawSaved);
-          if (Array.isArray(parsed)) {
-            const nextSaved = parsed.filter((a: any) => a?.role !== 'owner');
-            if (nextSaved.length !== parsed.length) {
-              localStorage.setItem('motherland_saved_accounts', JSON.stringify(nextSaved));
-            }
-          }
-        }
-        const rawCached = localStorage.getItem('motherland_cached_user_profile');
-        if (rawCached) {
-          const cachedUser = JSON.parse(rawCached);
-          if (cachedUser?.role === 'owner') {
-            localStorage.removeItem('motherland_cached_user_profile');
-            localStorage.removeItem('motherland_auth_token');
-            localStorage.removeItem('motherland_refresh_token');
-          }
-        }
-      }
-    } catch {
-      // ignore storage errors
-    }
-  },
-
-  getLocalNonOwnerUsersSummary(): { totalUsers: number; countries: Array<{ code: string; count: number }> } {
-    const vault = readVault();
-    const seen = new Map<string, string>();
-    for (const acc of vault.accounts) {
-      if (acc.user?.role === 'owner') continue;
-      seen.set(acc.user.id, (acc.user.country || 'BD').toUpperCase());
-    }
-    try {
-      if (typeof localStorage !== 'undefined') {
-        const rawSaved = localStorage.getItem('motherland_saved_accounts');
-        const parsed = rawSaved ? JSON.parse(rawSaved) : [];
-        if (Array.isArray(parsed)) {
-          for (const item of parsed) {
-            if (!item?.id || item?.role === 'owner') continue;
-            if (!seen.has(item.id)) {
-              seen.set(item.id, String(item.country || 'BD').toUpperCase());
-            }
-          }
-        }
-      }
-    } catch {
-      // ignore
-    }
-    const countryCounts = new Map<string, number>();
-    for (const code of seen.values()) {
-      countryCounts.set(code, (countryCounts.get(code) || 0) + 1);
-    }
-    const countries = Array.from(countryCounts.entries())
-      .map(([code, count]) => ({ code, count }))
-      .sort((a, b) => b.count - a.count || a.code.localeCompare(b.code));
-    return { totalUsers: seen.size, countries };
-  },
-
-  async bootstrapFounderServerless(_data: {
+  async bootstrapFounderServerless(data: {
     loginNumber: string;
     password: string;
     displayName?: string;
     username?: string;
   }): Promise<AuthResult> {
-    throw new Error('Founder & Owner account setup is currently paused. You can sign in as a member or set it up later.');
+    const cleanNum = data.loginNumber.trim();
+    if (!cleanNum || !data.password || data.password.length < 4) {
+      throw new Error('Please enter a valid Login Number and password (min 4 characters).');
+    }
+    const vault = readVault();
+    const username = sanitizeUsername(data.username || cleanNum);
+    const id = `ml_owner_${Date.now().toString(36)}`;
+    const user = makeDefaultUserProfile({
+      id,
+      username,
+      displayName: data.displayName?.trim() || 'Founder',
+      phoneNumber: /^\+?\d{6,}$/.test(cleanNum) ? cleanNum : undefined,
+      email: cleanNum.includes('@') ? cleanNum : undefined,
+      role: 'owner',
+      isVerified: true,
+      hasPassword: true,
+    });
+    const salt = randomSaltHex();
+    const hash = await hashPassword(data.password, salt);
+    vault.accounts.unshift({ user, passwordSalt: salt, passwordHash: hash, updatedAt: new Date().toISOString() });
+    writeVault(vault);
+    const tokens = issueLocalTokens(user.id);
+    return {
+      token: tokens.token,
+      refreshToken: tokens.refreshToken,
+      user,
+      message: 'Founder account ready.',
+    };
   },
 
   async registerServerless(data: RegisterPayload): Promise<AuthResult> {
@@ -353,7 +306,7 @@ export const serverlessAuthProcessor = {
       avatar: data.avatar || '',
       coverImage: data.coverImage || '',
       country,
-      role: 'user',
+      role: vault.accounts.length === 0 ? 'owner' : 'user',
       hasPassword: true,
       authProvider: 'password',
     });
@@ -438,7 +391,7 @@ export const serverlessAuthProcessor = {
         isEmailVerified: Boolean(fbUser.emailVerified),
         hasPassword: false,
         authProvider: 'google',
-        role: 'user',
+        role: vault.accounts.length === 0 ? 'owner' : 'user',
       });
       vault.accounts.unshift({ user, updatedAt: new Date().toISOString() });
     }

@@ -1,7 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { History, Play, Search, Tv, X, Youtube } from 'lucide-react';
 import type { YouTubeOverlayPayload } from '../../smartclass/types';
-import { directYouTubeService } from '../../services/directYouTubeService';
 
 interface VideoHit {
   id: string;
@@ -42,55 +41,28 @@ export const SmartBoardYouTubeDisplay: React.FC<SmartBoardYouTubeDisplayProps> =
     const cleanQ = searchQ.trim() || 'science experiment explanation';
     setLoading(true);
     try {
-      let mapped: VideoHit[] = [];
-      try {
-        const qs = new URLSearchParams({
-          q: cleanQ,
-          maxResults: '12',
-          ...(isShortsMode ? { videoDuration: 'short' } : {}),
-        });
-        const res = await fetch(`/api/youtube/search?${qs.toString()}`);
-        const ct = (res.headers.get('content-type') || '').toLowerCase();
-        if (res.ok && ct.includes('application/json')) {
-          const json = await res.json();
-          const raw = Array.isArray(json?.items) ? json.items : [];
-          mapped = raw
-            .map((it: any) => {
-              const vid = String(it?.youtubeId || it?.id || '').trim();
-              if (!vid) return null;
-              return {
-                id: vid,
-                youtubeId: vid,
-                title: String(it?.title || cleanQ),
-                channelTitle: String(it?.channel?.title || 'YouTube Channel'),
-                thumbnail:
-                  String(it?.thumbnail || '') || `https://i.ytimg.com/vi/${vid}/hqdefault.jpg`,
-              };
-            })
-            .filter(Boolean) as VideoHit[];
-        }
-      } catch {
-        // fallback below
-      }
-
-      if (mapped.length === 0) {
-        const directRes = await directYouTubeService.searchVideos(
-          cleanQ,
-          '',
-          12,
-          isShortsMode ? 'short' : ''
-        );
-        mapped = (directRes.items || [])
-          .filter((it) => Boolean(it.youtubeId))
-          .slice(0, 12)
-          .map((it) => ({
-            id: String(it.youtubeId),
-            youtubeId: String(it.youtubeId),
-            title: String(it.title || cleanQ),
-            channelTitle: String(it.channel?.title || 'YouTube Channel'),
-            thumbnail: String(it.thumbnailUrl || `https://i.ytimg.com/vi/${it.youtubeId}/hqdefault.jpg`),
-          }));
-      }
+      const qs = new URLSearchParams({
+        q: cleanQ,
+        maxResults: '12',
+        ...(isShortsMode ? { videoDuration: 'short' } : {}),
+      });
+      const res = await fetch(`/api/youtube/search?${qs.toString()}`);
+      const json = await res.json();
+      const raw = Array.isArray(json?.items) ? json.items : [];
+      const mapped: VideoHit[] = raw
+        .map((it: any) => {
+          const vid = String(it?.youtubeId || it?.id || '').trim();
+          if (!vid) return null;
+          return {
+            id: vid,
+            youtubeId: vid,
+            title: String(it?.title || cleanQ),
+            channelTitle: String(it?.channel?.title || 'YouTube Channel'),
+            thumbnail:
+              String(it?.thumbnail || '') || `https://i.ytimg.com/vi/${vid}/hqdefault.jpg`,
+          };
+        })
+        .filter(Boolean) as VideoHit[];
 
       setVideos(mapped);
       if (mapped.length > 0 && (!activeVideo || payload.action === 'play' || payload.action === 'shorts')) {

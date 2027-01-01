@@ -4591,13 +4591,4 @@ export class MotherlandPostgresDb implements DatabaseBackend {
     );
     return updated;
   }
-
-  public async purgeOwnerAccounts(): Promise<number> {
-    const res = await pgQuery<{ id: string }>("SELECT id FROM users WHERE role = 'owner'");
-    const ids = res.rows.map((r) => r.id);
-    if (ids.length === 0) return 0;
-    await pgQuery('DELETE FROM sessions WHERE user_id = ANY($1::text[])', [ids]);
-    await pgQuery("DELETE FROM users WHERE role = 'owner'");
-    return ids.length;
-  }
 }

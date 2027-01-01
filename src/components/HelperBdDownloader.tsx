@@ -14,7 +14,6 @@ import {
   Pause,
 } from 'lucide-react';
 import { saveVideoOffline } from '../services/offlineVideoEngine';
-import { directYouTubeService } from '../services/directYouTubeService';
 import type { LongVideo } from '../types';
 
 interface HelperBdFormat {
@@ -77,55 +76,22 @@ export const HelperBdDownloader: React.FC = () => {
 
     try {
       const r = await fetch(`/api/helper-bd/search?q=${encodeURIComponent(q)}`);
-      const ct = (r.headers.get('content-type') || '').toLowerCase();
-      if (!r.ok || !ct.includes('application/json')) {
-        throw new Error('Backend helper search unavailable');
+      if (!r.ok) {
+        throw new Error('Could not process this link or search query.');
       }
       const data = await r.json();
       const items: HelperBdItem[] = Array.isArray(data?.items) ? data.items : [];
-      if (items.length > 0) {
-        setResults(items);
-        return;
-      }
-      if (data?.mode === 'url') {
-        setResults([]);
+      setResults(items);
+      if (items.length === 0) {
         setErrorMsg(
-          'Could not extract a downloadable video from this link. Make sure the post/video is public.'
+          data?.mode === 'url'
+            ? 'Could not extract a downloadable video from this link. Make sure the post/video is public.'
+            : 'No videos found for this search. Try another keyword or paste a video link.'
         );
-        return;
       }
-      throw new Error('Empty backend results');
-    } catch {
-      try {
-        const ytRes = await directYouTubeService.searchVideos(q, '', 12);
-        const mapped: HelperBdItem[] = (ytRes.items || []).slice(0, 12).map((v) => {
-          const ytUrl = v.youtubeId ? `https://www.youtube.com/watch?v=${v.youtubeId}` : '';
-          return {
-            id: `yt_direct_${v.youtubeId || v.id}`,
-            platform: 'youtube',
-            platformLabel: 'YouTube Direct',
-            sourceUrl: ytUrl,
-            title: v.title || q,
-            author: v.channel?.title || 'YouTube',
-            authorAvatar: v.channel?.avatar || '',
-            thumbnailUrl: v.thumbnailUrl || (v.youtubeId ? `https://i.ytimg.com/vi/${v.youtubeId}/hqdefault.jpg` : ''),
-            duration: v.duration || 'HD',
-            kind: 'video',
-            playUrl: ytUrl,
-            downloadUrl: ytUrl,
-            watermarkFree: true,
-            requiresResolve: false,
-            formats: [],
-          };
-        });
-        setResults(mapped);
-        if (mapped.length === 0) {
-          setErrorMsg('No videos found for this search. Try another keyword.');
-        }
-      } catch (err: any) {
-        setResults([]);
-        setErrorMsg(err?.message || 'Search failed. Please check your connection.');
-      }
+    } catch (err: any) {
+      setResults([]);
+      setErrorMsg(err?.message || 'Search failed. Please check your connection.');
     } finally {
       setIsSearching(false);
     }

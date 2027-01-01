@@ -59,7 +59,6 @@ export const COUNTRY_OPTIONS: CountryOption[] = [
 
 const VALID_COUNTRY_CODES = new Set(COUNTRY_OPTIONS.map((c) => c.code));
 const USER_COUNTRY_STORAGE_KEY = 'motherland_user_country_v1';
-const USER_COUNTRY_MANUAL_KEY = 'motherland_user_country_manual_v1';
 export const USER_COUNTRY_CHANGED_EVENT = 'motherland:country-changed';
 
 export function normalizeCountryCode(raw?: string | null, fallback = 'BD'): string {
@@ -124,24 +123,12 @@ export function getStoredUserCountry(): string {
   return 'BD';
 }
 
-export function hasManualCountrySelection(): boolean {
-  if (typeof window === 'undefined') return false;
-  try {
-    return localStorage.getItem(USER_COUNTRY_MANUAL_KEY) === '1';
-  } catch {
-    return false;
-  }
-}
-
-export function setStoredUserCountry(code?: string | null, isManual = true): string {
+export function setStoredUserCountry(code?: string | null): string {
   const normalized = normalizeCountryCode(code, 'BD');
   if (typeof window !== 'undefined') {
     try {
       const prev = localStorage.getItem(USER_COUNTRY_STORAGE_KEY);
       localStorage.setItem(USER_COUNTRY_STORAGE_KEY, normalized);
-      if (isManual) {
-        localStorage.setItem(USER_COUNTRY_MANUAL_KEY, '1');
-      }
       if (prev !== normalized) {
         window.dispatchEvent(
           new CustomEvent(USER_COUNTRY_CHANGED_EVENT, { detail: { country: normalized } })
@@ -152,156 +139,6 @@ export function setStoredUserCountry(code?: string | null, isManual = true): str
     }
   }
   return normalized;
-}
-
-const TIMEZONE_TO_COUNTRY: Record<string, string> = {
-  'Asia/Dhaka': 'BD',
-  'Asia/Dacca': 'BD',
-  'Asia/Kolkata': 'IN',
-  'Asia/Calcutta': 'IN',
-  'Asia/Karachi': 'PK',
-  'Asia/Kathmandu': 'NP',
-  'Asia/Katmandu': 'NP',
-  'Asia/Dubai': 'AE',
-  'Asia/Riyadh': 'SA',
-  'Asia/Kuala_Lumpur': 'MY',
-  'Asia/Kuching': 'MY',
-  'Asia/Singapore': 'SG',
-  'Asia/Jakarta': 'ID',
-  'Asia/Makassar': 'ID',
-  'Asia/Jayapura': 'ID',
-  'Asia/Qatar': 'QA',
-  'Asia/Kuwait': 'KW',
-  'Asia/Muscat': 'OM',
-  'Asia/Bahrain': 'BH',
-  'Asia/Colombo': 'LK',
-  'Indian/Maldives': 'MV',
-  'Asia/Thimphu': 'BT',
-  'Asia/Manila': 'PH',
-  'Asia/Bangkok': 'TH',
-  'Asia/Ho_Chi_Minh': 'VN',
-  'Asia/Saigon': 'VN',
-  'Asia/Tokyo': 'JP',
-  'Asia/Seoul': 'KR',
-  'Asia/Shanghai': 'CN',
-  'Asia/Urumqi': 'CN',
-  'Europe/London': 'GB',
-  'Europe/Berlin': 'DE',
-  'Europe/Paris': 'FR',
-  'Europe/Rome': 'IT',
-  'Europe/Madrid': 'ES',
-  'Europe/Lisbon': 'PT',
-  'Europe/Amsterdam': 'NL',
-  'Europe/Stockholm': 'SE',
-  'Europe/Istanbul': 'TR',
-  'Africa/Cairo': 'EG',
-  'Africa/Lagos': 'NG',
-  'Africa/Johannesburg': 'ZA',
-  'America/New_York': 'US',
-  'America/Chicago': 'US',
-  'America/Denver': 'US',
-  'America/Los_Angeles': 'US',
-  'America/Phoenix': 'US',
-  'America/Toronto': 'CA',
-  'America/Vancouver': 'CA',
-  'America/Sao_Paulo': 'BR',
-  'America/Mexico_City': 'MX',
-  'Australia/Sydney': 'AU',
-  'Australia/Melbourne': 'AU',
-  'Australia/Perth': 'AU',
-  'Pacific/Auckland': 'NZ',
-};
-
-const LANG_SUBTAG_TO_COUNTRY: Record<string, string> = {
-  bn: 'BD',
-  hi: 'IN',
-  ur: 'PK',
-  ne: 'NP',
-  si: 'LK',
-  dv: 'MV',
-  dz: 'BT',
-  ms: 'MY',
-  id: 'ID',
-  tl: 'PH',
-  th: 'TH',
-  vi: 'VN',
-  ja: 'JP',
-  ko: 'KR',
-  zh: 'CN',
-  de: 'DE',
-  fr: 'FR',
-  it: 'IT',
-  es: 'ES',
-  pt: 'BR',
-  nl: 'NL',
-  sv: 'SE',
-  tr: 'TR',
-  ar: 'SA',
-};
-
-export function detectClientCountryCode(): string {
-  try {
-    const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
-    if (tz && TIMEZONE_TO_COUNTRY[tz]) {
-      return TIMEZONE_TO_COUNTRY[tz];
-    }
-  } catch {
-    // ignore Intl error
-  }
-  if (typeof navigator !== 'undefined') {
-    const langs = Array.isArray(navigator.languages) && navigator.languages.length > 0
-      ? navigator.languages
-      : [navigator.language];
-    for (const raw of langs) {
-      const tag = String(raw || '').trim();
-      if (!tag) continue;
-      const parts = tag.split(/[-_]/);
-      if (parts.length >= 2) {
-        const region = parts[parts.length - 1].toUpperCase();
-        if (VALID_COUNTRY_CODES.has(region)) return region;
-      }
-      const primary = parts[0].toLowerCase();
-      if (LANG_SUBTAG_TO_COUNTRY[primary]) return LANG_SUBTAG_TO_COUNTRY[primary];
-    }
-  }
-  return getStoredUserCountry();
-}
-
-export function syncDetectedCountryIfUnset(detectedCode?: string | null): string {
-  if (hasManualCountrySelection()) {
-    return getStoredUserCountry();
-  }
-  const candidate = normalizeCountryCode(detectedCode || detectClientCountryCode(), 'BD');
-  return setStoredUserCountry(candidate, false);
-}
-
-const LOCALIZED_TOTAL_USERS_LABELS: Record<string, string> = {
-  en: 'Total Users',
-  bn: 'মোট ব্যবহারকারী',
-  hi: 'कुल उपयोगकर्ता',
-  ur: 'کل صارفین',
-  ne: 'कुल प्रयोगकर्ताहरू',
-  ar: 'إجمالي المستخدمين',
-  id: 'Total Pengguna',
-  ms: 'Jumlah Pengguna',
-  ja: '総ユーザー数',
-  ko: '전체 사용자',
-  'zh-CN': '总用户数',
-  'zh-TW': '總用戶數',
-  es: 'Total de usuarios',
-  fr: 'Utilisateurs totaux',
-  de: 'Nutzer gesamt',
-  pt: 'Total de usuários',
-  tr: 'Toplam Kullanıcı',
-  vi: 'Tổng người dùng',
-  th: 'ผู้ใช้ทั้งหมด',
-};
-
-export function getLocalizedTotalUsersLabel(lang?: string | null): string {
-  const clean = String(lang || 'en').trim();
-  if (LOCALIZED_TOTAL_USERS_LABELS[clean]) return LOCALIZED_TOTAL_USERS_LABELS[clean];
-  const base = clean.split('-')[0].toLowerCase();
-  return LOCALIZED_TOTAL_USERS_LABELS[base] || LOCALIZED_TOTAL_USERS_LABELS.en;
 }
 
 export function subscribeUserCountryChange(callback: (country: string) => void): () => void {

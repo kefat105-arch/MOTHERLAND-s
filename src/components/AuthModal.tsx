@@ -104,14 +104,29 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     setRegOtpVerified(false);
     setRegOtpPreview('');
     setRegOtpNotice('');
-    setRegCountry(getStoredUserCountry() || 'BD');
-    setNeedsFounderBootstrap(false);
+    let cancelled = false;
+    api
+      .getFounderStatus()
+      .then((status) => {
+        if (cancelled) return;
+        const needsBoot = Boolean(status?.needsBootstrap);
+        setNeedsFounderBootstrap(needsBoot);
+        if (needsBoot) {
+          setActiveTab('founder_setup');
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setNeedsFounderBootstrap(false);
+      });
     if (expiredSessionHint?.username) {
       setActiveTab('login');
       setLoginIdentifier((prev) => prev || expiredSessionHint.username || '');
     } else {
       setActiveTab(initialTab);
     }
+    return () => {
+      cancelled = true;
+    };
   }, [isOpen, initialTab, expiredSessionHint?.username]);
 
   useBackHandler(

@@ -3658,17 +3658,6 @@ export class MotherlandDatabase {
     this.save();
     return updated;
   }
-
-  public purgeOwnerAccounts(): number {
-    const ownerIds = new Set(this.data.users.filter((u) => u.role === 'owner').map((u) => u.id));
-    if (ownerIds.size === 0) return 0;
-    this.data.users = this.data.users.filter((u) => u.role !== 'owner');
-    if (Array.isArray(this.data.sessions)) {
-      this.data.sessions = this.data.sessions.filter((s) => !ownerIds.has(s.userId));
-    }
-    this.save();
-    return ownerIds.size;
-  }
 }
 
 let _lazyDbInstance: MotherlandDatabase | null = null;

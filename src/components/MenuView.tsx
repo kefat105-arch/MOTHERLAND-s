@@ -71,7 +71,6 @@ import {
 import {
   COUNTRY_OPTIONS,
   getCountryOption,
-  getLocalizedTotalUsersLabel,
   getStoredUserCountry,
   normalizeCountryCode,
   setStoredUserCountry,
@@ -166,32 +165,10 @@ export const MenuView: React.FC<MenuViewProps> = ({
     loadDisplayColorPrefs()
   );
   const [isColorPickerOpen, setIsColorPickerOpen] = useState(false);
-  const [usersSummary, setUsersSummary] = useState<{
-    totalUsers: number;
-    countries: Array<{ code: string; name: string; flag: string; count: number }>;
-  }>({ totalUsers: 0, countries: [] });
-  const [showUsersDropdown, setShowUsersDropdown] = useState(false);
 
   useEffect(() => {
     setSelectedCountry(normalizeCountryCode(currentUser?.country || getStoredUserCountry()));
   }, [currentUser?.country]);
-
-  useEffect(() => {
-    let active = true;
-    void api
-      .getUsersSummary()
-      .then((res) => {
-        if (!active) return;
-        setUsersSummary({
-          totalUsers: Math.max(0, Number(res?.totalUsers || 0)),
-          countries: Array.isArray(res?.countries) ? res.countries : [],
-        });
-      })
-      .catch(() => {});
-    return () => {
-      active = false;
-    };
-  }, [currentUser?.id]);
 
   useEffect(() => {
     return subscribeUserCountryChange((code) => {
@@ -298,66 +275,7 @@ export const MenuView: React.FC<MenuViewProps> = ({
     <div className="w-full max-w-2xl mx-auto px-3 sm:px-4 py-4 space-y-4">
       <div className="flex items-center justify-between gap-2">
         <h2 className="text-xl font-extrabold text-[var(--text-primary)]">Menu</h2>
-        <div className="flex items-center gap-2 relative">
-          <button
-            type="button"
-            data-testid="menu-total-users-btn"
-            onClick={() => setShowUsersDropdown((v) => !v)}
-            className="h-9 px-2.5 rounded-xl ml-glass-icon border border-[var(--border-subtle)] flex items-center gap-1.5 text-xs font-bold text-[var(--text-primary)] hover:border-[var(--accent-primary-border)] transition-all whitespace-nowrap"
-            title={getLocalizedTotalUsersLabel(translationPrefs.targetLang)}
-          >
-            <Users className="w-3.5 h-3.5 text-[var(--accent-primary)] shrink-0" />
-            <span className="max-w-[110px] truncate">
-              {getLocalizedTotalUsersLabel(translationPrefs.targetLang)}
-            </span>
-            <span className="px-1.5 py-0.5 rounded-md bg-[var(--accent-primary-soft)] text-[var(--accent-primary)] tabular-nums text-[11px] font-extrabold">
-              {usersSummary.totalUsers.toLocaleString()}
-            </span>
-            {showUsersDropdown ? (
-              <ChevronUp className="w-3.5 h-3.5 text-[var(--text-secondary)] shrink-0" />
-            ) : (
-              <ChevronDown className="w-3.5 h-3.5 text-[var(--text-secondary)] shrink-0" />
-            )}
-          </button>
-
-          {showUsersDropdown && (
-            <div
-              data-testid="menu-total-users-dropdown"
-              className="absolute right-0 top-11 z-40 w-64 max-h-72 overflow-y-auto rounded-2xl ml-glass border border-[var(--border-subtle)] shadow-2xl p-2.5 space-y-1.5"
-            >
-              <div className="flex items-center justify-between px-1.5 pb-1.5 border-b border-[var(--border-subtle)]">
-                <span className="text-[11px] font-extrabold text-[var(--text-primary)]">
-                  {getLocalizedTotalUsersLabel(translationPrefs.targetLang)}
-                </span>
-                <span className="text-xs font-extrabold text-[var(--accent-primary)] tabular-nums">
-                  {usersSummary.totalUsers.toLocaleString()}
-                </span>
-              </div>
-              {usersSummary.countries.length === 0 ? (
-                <p className="text-[11px] text-[var(--text-secondary)] px-1.5 py-2 text-center">
-                  No country counts yet
-                </p>
-              ) : (
-                usersSummary.countries.map((c) => (
-                  <div
-                    key={c.code}
-                    className="flex items-center justify-between gap-2 px-2 py-1.5 rounded-xl bg-[var(--bg-elevated)]/60 text-xs"
-                  >
-                    <span className="flex items-center gap-1.5 min-w-0 truncate font-semibold text-[var(--text-primary)]">
-                      <span>{c.flag}</span>
-                      <span className="truncate">{c.name}</span>
-                    </span>
-                    <span className="font-bold text-[var(--text-secondary)] tabular-nums shrink-0">
-                      {c.count.toLocaleString()}
-                    </span>
-                  </div>
-                ))
-              )}
-            </div>
-          )}
-
-          <PWAInstallButton variant="menu" showAlways />
-        </div>
+        <PWAInstallButton variant="menu" showAlways />
       </div>
 
       {/* 1. Profile Card or Guest Sign-In Card */}

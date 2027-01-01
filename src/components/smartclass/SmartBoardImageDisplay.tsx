@@ -1,7 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { ChevronLeft, ChevronRight, Loader2, Maximize2, Minimize2, X } from 'lucide-react';
 import type { ImageOverlayPayload } from '../../smartclass/types';
-import { isMotherlandServerAvailable } from '../../services/offlineVideoEngine';
 
 interface ImageHit {
   id: string;
@@ -32,57 +31,22 @@ export const SmartBoardImageDisplay: React.FC<SmartBoardImageDisplayProps> = ({ 
     let cancelled = false;
     setLoading(true);
     setFailedIds({});
-    void (async () => {
-      try {
-        let list: ImageHit[] = [];
-        try {
-          const r = await fetch('/api/images/search', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ query: q }),
-          });
-          const ct = (r.headers.get('content-type') || '').toLowerCase();
-          if (r.ok && ct.includes('application/json')) {
-            const json = await r.json();
-            list = Array.isArray(json?.images) ? json.images : [];
-          }
-        } catch {
-          // fallback below
-        }
-        if (list.length === 0) {
-          const wikiRes = await fetch(
-            `https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrnamespace=6&gsrsearch=${encodeURIComponent(
-              q
-            )}&gsrlimit=10&prop=imageinfo&iiprop=url|mime&iiurlwidth=800&format=json&origin=*`
-          ).catch(() => null);
-          if (wikiRes?.ok) {
-            const wJson = await wikiRes.json().catch(() => null);
-            const pages = Object.values((wJson?.query?.pages || {}) as Record<string, any>);
-            list = pages
-              .map((p: any) => {
-                const info = Array.isArray(p?.imageinfo) ? p.imageinfo[0] : null;
-                const url = String(info?.thumburl || info?.url || '').trim();
-                const mime = String(info?.mime || '');
-                if (!url || (mime && !mime.startsWith('image/'))) return null;
-                return {
-                  id: `wiki_${p.pageid || Math.random()}`,
-                  url,
-                  thumbnail: String(info?.thumburl || url),
-                  title: String(p.title || q).replace(/^File:/i, '').replace(/\.[^.]+$/, ''),
-                };
-              })
-              .filter(Boolean) as ImageHit[];
-          }
-        }
+    fetch('/api/images/search', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ query: q }),
+    })
+      .then((r) => r.json())
+      .then((json) => {
         if (cancelled) return;
+        const list = Array.isArray(json?.images) ? json.images : [];
         setImages(list);
         setIdx(0);
-      } catch {
-        // ignore
-      } finally {
+      })
+      .catch(() => {})
+      .finally(() => {
         if (!cancelled) setLoading(false);
-      }
-    })();
+      });
     return () => {
       cancelled = true;
     };
@@ -119,14 +83,11 @@ export const SmartBoardImageDisplay: React.FC<SmartBoardImageDisplayProps> = ({ 
             ? 'justify-center items-end pb-4'
             : 'justify-center items-center';
 
-  const rawImgUrl = active ? (failedIds[active.id] && active.thumbnail ? active.thumbnail : active.url) : '';
-  const activeSrc = !active
-    ? ''
-    : !isMotherlandServerAvailable() || failedIds[`proxy_${active.id}`]
-      ? rawImgUrl
-      : `/api/images/proxy?url=${encodeURIComponent(rawImgUrl)}${
-          active.thumbnail && !failedIds[active.id] ? `&fallback=${encodeURIComponent(active.thumbnail)}` : ''
-        }`;
+  const activeSrc = active
+    ? `/api/images/proxy?url=${encodeURIComponent(
+        failedIds[active.id] && active.thumbnail ? active.thumbnail : active.url,
+      )}${active.thumbnail && !failedIds[active.id] ? `&fallback=${encodeURIComponent(active.thumbnail)}` : ''}`
+    : '';
 
   return (
     <div className={`w-full h-full flex ${alignClass} p-3 pointer-events-none`}>

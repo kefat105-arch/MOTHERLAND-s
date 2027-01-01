@@ -132,8 +132,6 @@ import {
 } from './services/watchSuppression';
 import { interleaveStrictFivePlatforms } from './services/platformOrder';
 import {
-  detectClientCountryCode,
-  getCountryOption,
   getStoredUserCountry,
   setStoredUserCountry,
 } from './services/countryCatalog';
@@ -166,42 +164,28 @@ import { warmVideoStreamFast } from './utils/instantVideoPreloader';
 import { getActiveFocusSection } from './utils/sectionFocusCoordinator';
 import {
   addLocalLiveComment,
-  addLocalMovieComment,
   addLocalPostComment,
   claimLocalGameCenterTask,
   convertRobloxToGameCenterCatalog,
-  createLocalGameRoom,
-  createLocalVoiceRoom,
   deleteLocalCustomGameItem,
   deleteLocalDraft,
-  deleteLocalMovieComment,
   deleteLocalPost,
   deleteLocalPostComment,
   deleteLocalWatchHistoryItem,
   editLocalPostComment,
-  getLocalCalls,
   getLocalCustomGamesList,
   getLocalDrafts,
-  getLocalExploreProfile,
   getLocalGameCenterOverview,
   getLocalGameCenterRankings,
-  getLocalGameRoomsSummary,
   getLocalLiveChannelSocial,
   getLocalLivePrefs,
-  getLocalMovieInteractions,
   getLocalPostComments,
   getLocalPosts,
   getLocalSavedCollection,
-  getLocalVoiceRoomsSummary,
   getLocalWatchHistory,
   isBackendUnavailableError,
   isBackendUnavailableStatus,
-  joinLocalGameRoom,
-  joinLocalVoiceRoom,
-  likeLocalMovieComment,
-  logLocalCall,
   markLocalStoryViewed,
-  reactToLocalMovie,
   recordLocalGameCenterPlayed,
   recordLocalLiveRecent,
   recordLocalWatchProgress,
@@ -212,16 +196,9 @@ import {
   toggleLocalLiveLike,
   toggleLocalPostCommentLike,
   toggleLocalPostReaction,
-  toggleSaveLocalMovie,
   toggleLocalSavePost,
   toggleLocalSaveVideo,
-  updateLocalExploreProfile,
 } from './services/serverlessFallbackStore';
-import {
-  EXTERNAL_GAMES_CATALOG,
-  type ExternalGameCategory,
-  type ExternalGameEntry,
-} from './components/games/externalGamesCatalog';
 import {
   getServerlessLiveCatalog,
   resolveServerlessYoutubeLive,
@@ -745,22 +722,10 @@ async function authFetch(
       if (cachedRes) return cachedRes;
     }
   } else if (res.status < 500) {
-    const resCt = (res.headers.get('content-type') || '').toLowerCase();
-    // Detect static SPA fallback returning index.html for /api/* when Express backend is down
-    if (url.startsWith('/api/') && resCt.includes('text/html')) {
-      markMotherlandServerOffline();
-      if (canUseSnapshot) {
-        const cachedRes = readApiSnapshotResponse(url);
-        if (cachedRes) return cachedRes;
-      }
-      return new Response(JSON.stringify({ error: 'Backend server unavailable' }), {
-        status: 503,
-        headers: { 'Content-Type': 'application/json' },
-      });
-    }
     markMotherlandServerOnline();
     if (canUseSnapshot && res.ok) {
-      if (resCt.includes('application/json')) {
+      const ct = (res.headers.get('content-type') || '').toLowerCase();
+      if (ct.includes('application/json')) {
         void res
           .clone()
           .text()
@@ -792,22 +757,7 @@ async function authFetch(
 }
 
 async function parseJsonOrThrow<T = any>(res: Response): Promise<T> {
-  const ct = (res.headers.get('content-type') || '').toLowerCase();
-  const rawText = await res.text().catch(() => '');
-  if (ct.includes('text/html') || rawText.trimStart().startsWith('<!DOCTYPE') || rawText.trimStart().startsWith('<html')) {
-    markMotherlandServerOffline();
-    const err = new Error('Backend server unavailable') as Error & { status?: number };
-    err.status = 503;
-    throw err;
-  }
-  let data: any = {};
-  if (rawText) {
-    try {
-      data = JSON.parse(rawText);
-    } catch {
-      data = {};
-    }
-  }
+  const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     const err = new Error(data?.error || data?.message || `Request failed (${res.status})`) as Error & {
       status?: number;
@@ -1776,12 +1726,7 @@ export const api = {
   },
 
   // Authentication & Users (Multi-User Sovereign Accounts + 100% Serverless Auth Processor)
-  async getFounderStatus(): Promise<{
-    hasOwner: boolean;
-    needsBootstrap: boolean;
-    ownerDeferred?: boolean;
-    totalUsers: number;
-  }> {
+  async getFounderStatus(): Promise<{ hasOwner: boolean; needsBootstrap: boolean; totalUsers: number }> {
     const localStatus = serverlessAuthProcessor.getFounderStatusServerless();
     if (!isMotherlandServerAvailable()) {
       return localStatus;
@@ -1906,46 +1851,10 @@ export const api = {
   },
 
   async loginWithFirebase(idToken: string, googleAccessToken?: string): Promise<AuthResult> {
-    if (!isMotherlandServerAvailable()) {
-      const cached = getCachedUserProfile();
-      if (cached) {
-        return { token: getStoredAuthToken() || '', refreshToken: getStoredRefreshToken() || '', user: cached };
-      }
-      throw new Error('Backend server unavailable');
-    }
     const res = await authFetch(`${API_BASE}/auth/firebase`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ idToken, googleAccessToken }),
-    });
-    const result = await parseJsonOrThrow<AuthResult>(res);
-    if (result.token) {
-      setStoredAuthToken(result.token);
-      if (result.refreshToken) {
-        setStoredRefreshToken(result.refreshToken);
-      }
-      if (result.user) {
-        if (result.user.country) setStoredUserCountry(result.user.country);
-        setCachedUserProfile(result.user);
-        saveAccount(result.user, result.token, result.refreshToken);
-        void serverlessAuthProcessor.mirrorAuthenticatedSession(result.user);
-      }
-    }
-    return result;
-  },
-
-  async loginWithGoogle(accessToken: string): Promise<AuthResult> {
-    if (!isMotherlandServerAvailable()) {
-      const cached = getCachedUserProfile();
-      if (cached) {
-        return { token: getStoredAuthToken() || '', refreshToken: getStoredRefreshToken() || '', user: cached };
-      }
-      throw new Error('Backend server unavailable');
-    }
-    const res = await authFetch(`${API_BASE}/auth/google`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ accessToken }),
     });
     const result = await parseJsonOrThrow<AuthResult>(res);
     if (result.token) {
@@ -4333,30 +4242,13 @@ export const api = {
     iceServers: { urls: string | string[]; username?: string; credential?: string }[];
     hasTurn: boolean;
   }> {
-    const defaultIce = {
-      iceServers: [{ urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'] }],
-      hasTurn: false,
-    };
-    if (!isMotherlandServerAvailable()) return defaultIce;
-    try {
-      const res = await authFetch(`${API_BASE}/webrtc/config`);
-      if (!res.ok) return defaultIce;
-      return await parseJsonOrThrow(res);
-    } catch {
-      return defaultIce;
-    }
+    const res = await authFetch(`${API_BASE}/webrtc/config`);
+    return parseJsonOrThrow(res);
   },
 
   async getCallHistory(): Promise<{ calls: CallRecord[] }> {
-    const localCalls = getLocalCalls();
-    if (!isMotherlandServerAvailable()) return localCalls;
-    try {
-      const res = await authFetch(`${API_BASE}/calls`);
-      if (!res.ok) return localCalls;
-      return await parseJsonOrThrow(res);
-    } catch {
-      return localCalls;
-    }
+    const res = await authFetch(`${API_BASE}/calls`);
+    return parseJsonOrThrow(res);
   },
 
   async logCall(payload: {
@@ -4367,25 +4259,12 @@ export const api = {
     durationSeconds?: number;
     calleeIds?: string[];
   }): Promise<{ call: CallRecord }> {
-    const localRes = logLocalCall({
-      calleeId: payload.calleeIds?.[0] || payload.callId || 'member',
-      callType: payload.callType || 'audio',
-      status: payload.status || 'ended',
-      durationSeconds: payload.durationSeconds,
-      conversationId: payload.conversationId,
+    const res = await authFetch(`${API_BASE}/calls/log`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
     });
-    if (!isMotherlandServerAvailable()) return localRes;
-    try {
-      const res = await authFetch(`${API_BASE}/calls/log`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      });
-      if (!res.ok) return localRes;
-      return await parseJsonOrThrow(res);
-    } catch {
-      return localRes;
-    }
+    return parseJsonOrThrow(res);
   },
 
   async getConversations(): Promise<{ conversations: Conversation[]; totalUnread?: number }> {
@@ -5301,10 +5180,10 @@ export const api = {
       if (params?.gameId) qs.set('gameId', params.gameId);
       if (params?.search) qs.set('search', params.search);
       const res = await authFetch(`${API_BASE}/game-center/rooms?${qs.toString()}`);
-      if (!res.ok) return getLocalGameRoomsSummary();
+      if (!res.ok) return { rooms: [] };
       return res.json();
     } catch {
-      return getLocalGameRoomsSummary();
+      return { rooms: [] };
     }
   },
 
@@ -5316,20 +5195,12 @@ export const api = {
     password?: string;
     maxPlayers?: number;
   }): Promise<{ room: GameRoomFullState }> {
-    const localRes = createLocalGameRoom(payload, getCachedUserProfile());
-    if (!isMotherlandServerAvailable()) return localRes;
-    try {
-      const res = await authFetch(`${API_BASE}/game-center/rooms`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      });
-      if (isBackendUnavailableStatus(res.status)) return localRes;
-      return await parseJsonOrThrow(res);
-    } catch (err) {
-      if (isBackendUnavailableError(err)) return localRes;
-      throw err;
-    }
+    const res = await authFetch(`${API_BASE}/game-center/rooms`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    return parseJsonOrThrow(res);
   },
 
   async joinGameCenterRoom(payload: {
@@ -5337,40 +5208,24 @@ export const api = {
     roomCode?: string;
     password?: string;
   }): Promise<{ room: GameRoomFullState }> {
-    const localRes = joinLocalGameRoom(payload, getCachedUserProfile());
-    if (!isMotherlandServerAvailable()) return localRes;
-    try {
-      const res = await authFetch(`${API_BASE}/game-center/rooms/join`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      });
-      if (isBackendUnavailableStatus(res.status)) return localRes;
-      return await parseJsonOrThrow(res);
-    } catch (err) {
-      if (isBackendUnavailableError(err)) return localRes;
-      throw err;
-    }
+    const res = await authFetch(`${API_BASE}/game-center/rooms/join`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    return parseJsonOrThrow(res);
   },
 
   async matchmakeGameCenterRoom(payload: {
     gameId: string;
     mode?: string;
   }): Promise<{ room: GameRoomFullState; matchedExisting?: boolean }> {
-    const localRes = { ...createLocalGameRoom(payload, getCachedUserProfile()), matchedExisting: false };
-    if (!isMotherlandServerAvailable()) return localRes;
-    try {
-      const res = await authFetch(`${API_BASE}/game-center/rooms/matchmake`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      });
-      if (isBackendUnavailableStatus(res.status)) return localRes;
-      return await parseJsonOrThrow(res);
-    } catch (err) {
-      if (isBackendUnavailableError(err)) return localRes;
-      throw err;
-    }
+    const res = await authFetch(`${API_BASE}/game-center/rooms/matchmake`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    return parseJsonOrThrow(res);
   },
 
   async inviteToGameCenterRoom(payload: {
@@ -5379,28 +5234,22 @@ export const api = {
     roomCode?: string;
     roomTitle?: string;
   }): Promise<{ ok: boolean }> {
-    if (!isMotherlandServerAvailable()) return { ok: true };
-    try {
-      const res = await authFetch(`${API_BASE}/game-center/rooms/invite`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      });
-      if (!res.ok) return { ok: true };
-      return await parseJsonOrThrow(res);
-    } catch {
-      return { ok: true };
-    }
+    const res = await authFetch(`${API_BASE}/game-center/rooms/invite`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    return parseJsonOrThrow(res);
   },
 
   async getVoiceRooms(): Promise<{ rooms: VoiceRoomSummary[] }> {
-    if (!isMotherlandServerAvailable()) return getLocalVoiceRoomsSummary();
+    if (!isMotherlandServerAvailable()) return { rooms: [] };
     try {
       const res = await authFetch(`${API_BASE}/game-center/voice-rooms`);
-      if (!res.ok) return getLocalVoiceRoomsSummary();
+      if (!res.ok) return { rooms: [] };
       return res.json();
     } catch {
-      return getLocalVoiceRoomsSummary();
+      return { rooms: [] };
     }
   },
 
@@ -5411,20 +5260,12 @@ export const api = {
     isPrivate?: boolean;
     password?: string;
   }): Promise<{ room: VoiceRoomFullState }> {
-    const localRes = createLocalVoiceRoom(payload, getCachedUserProfile());
-    if (!isMotherlandServerAvailable()) return localRes;
-    try {
-      const res = await authFetch(`${API_BASE}/game-center/voice-rooms`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      });
-      if (isBackendUnavailableStatus(res.status)) return localRes;
-      return await parseJsonOrThrow(res);
-    } catch (err) {
-      if (isBackendUnavailableError(err)) return localRes;
-      throw err;
-    }
+    const res = await authFetch(`${API_BASE}/game-center/voice-rooms`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    return parseJsonOrThrow(res);
   },
 
   async joinVoiceRoom(payload: {
@@ -5432,33 +5273,19 @@ export const api = {
     roomCode?: string;
     password?: string;
   }): Promise<{ room: VoiceRoomFullState }> {
-    const localRes = joinLocalVoiceRoom(payload, getCachedUserProfile());
-    if (!isMotherlandServerAvailable()) return localRes;
-    try {
-      const res = await authFetch(`${API_BASE}/game-center/voice-rooms/join`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      });
-      if (isBackendUnavailableStatus(res.status)) return localRes;
-      return await parseJsonOrThrow(res);
-    } catch (err) {
-      if (isBackendUnavailableError(err)) return localRes;
-      throw err;
-    }
+    const res = await authFetch(`${API_BASE}/game-center/voice-rooms/join`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    return parseJsonOrThrow(res);
   },
 
   async deleteVoiceRoom(roomId: string): Promise<{ ok: boolean }> {
-    if (!isMotherlandServerAvailable()) return { ok: true };
-    try {
-      const res = await authFetch(`${API_BASE}/game-center/voice-rooms/${encodeURIComponent(roomId)}`, {
-        method: 'DELETE',
-      });
-      if (isBackendUnavailableStatus(res.status)) return { ok: true };
-      return await parseJsonOrThrow(res);
-    } catch {
-      return { ok: true };
-    }
+    const res = await authFetch(`${API_BASE}/game-center/voice-rooms/${encodeURIComponent(roomId)}`, {
+      method: 'DELETE',
+    });
+    return parseJsonOrThrow(res);
   },
 
   async inviteToVoiceRoom(payload: {
@@ -5467,18 +5294,12 @@ export const api = {
     roomCode?: string;
     roomTitle?: string;
   }): Promise<{ ok: boolean }> {
-    if (!isMotherlandServerAvailable()) return { ok: true };
-    try {
-      const res = await authFetch(`${API_BASE}/game-center/voice-rooms/invite`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      });
-      if (!res.ok) return { ok: true };
-      return await parseJsonOrThrow(res);
-    } catch {
-      return { ok: true };
-    }
+    const res = await authFetch(`${API_BASE}/game-center/voice-rooms/invite`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    return parseJsonOrThrow(res);
   },
 
   async getExplorePlayers(params?: {
@@ -5501,33 +5322,19 @@ export const api = {
   },
 
   async getExploreProfile(): Promise<{ profile: ExploreProfileSettings }> {
-    const localProfile = getLocalExploreProfile();
-    if (!isMotherlandServerAvailable()) return localProfile;
-    try {
-      const res = await authFetch(`${API_BASE}/game-center/explore/profile`);
-      if (!res.ok) return localProfile;
-      return await parseJsonOrThrow(res);
-    } catch {
-      return localProfile;
-    }
+    const res = await authFetch(`${API_BASE}/game-center/explore/profile`);
+    return parseJsonOrThrow(res);
   },
 
   async updateExploreProfile(
     updates: Partial<ExploreProfileSettings>
   ): Promise<{ profile: ExploreProfileSettings }> {
-    const localRes = updateLocalExploreProfile(updates);
-    if (!isMotherlandServerAvailable()) return localRes;
-    try {
-      const res = await authFetch(`${API_BASE}/game-center/explore/profile`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(updates),
-      });
-      if (!res.ok) return localRes;
-      return await parseJsonOrThrow(res);
-    } catch {
-      return localRes;
-    }
+    const res = await authFetch(`${API_BASE}/game-center/explore/profile`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(updates),
+    });
+    return parseJsonOrThrow(res);
   },
 
   async getVideoInteractions(ids: string[]): Promise<{
@@ -6198,18 +6005,17 @@ export const api = {
     commentsCount: number;
     comments: PostComment[];
   }> {
-    const localState = getLocalMovieInteractions(movieId);
     if (!isMotherlandServerAvailable()) {
-      return localState;
+      return { likes: 0, reaction: null, isLiked: false, isSaved: false, commentsCount: 0, comments: [] };
     }
     try {
       const res = await authFetch(`${API_BASE}/movies/${encodeURIComponent(movieId)}/interactions`);
       if (!res.ok) {
-        return localState;
+        return { likes: 0, reaction: null, isLiked: false, isSaved: false, commentsCount: 0, comments: [] };
       }
       return await res.json();
     } catch {
-      return localState;
+      return { likes: 0, reaction: null, isLiked: false, isSaved: false, commentsCount: 0, comments: [] };
     }
   },
 
@@ -6217,33 +6023,19 @@ export const api = {
     movieId: string,
     reaction: ReactionType = 'like'
   ): Promise<{ likes: number; isLiked: boolean; reaction: ReactionType | null }> {
-    const localRes = reactToLocalMovie(movieId, reaction);
-    if (!isMotherlandServerAvailable()) return localRes;
-    try {
-      const res = await authFetch(`${API_BASE}/movies/${encodeURIComponent(movieId)}/react`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ reaction }),
-      });
-      if (!res.ok) return localRes;
-      return await parseJsonOrThrow<{ likes: number; isLiked: boolean; reaction: ReactionType | null }>(res);
-    } catch {
-      return localRes;
-    }
+    const res = await authFetch(`${API_BASE}/movies/${encodeURIComponent(movieId)}/react`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ reaction }),
+    });
+    return parseJsonOrThrow<{ likes: number; isLiked: boolean; reaction: ReactionType | null }>(res);
   },
 
   async toggleSaveMovie(movieId: string): Promise<{ isSaved: boolean }> {
-    const localRes = toggleSaveLocalMovie(movieId);
-    if (!isMotherlandServerAvailable()) return localRes;
-    try {
-      const res = await authFetch(`${API_BASE}/movies/${encodeURIComponent(movieId)}/save`, {
-        method: 'POST',
-      });
-      if (!res.ok) return localRes;
-      return await parseJsonOrThrow<{ isSaved: boolean }>(res);
-    } catch {
-      return localRes;
-    }
+    const res = await authFetch(`${API_BASE}/movies/${encodeURIComponent(movieId)}/save`, {
+      method: 'POST',
+    });
+    return parseJsonOrThrow<{ isSaved: boolean }>(res);
   },
 
   async addMovieComment(
@@ -6251,210 +6043,37 @@ export const api = {
     text: string,
     parentId?: string
   ): Promise<{ comment: PostComment; totalComments: number }> {
-    const localRes = addLocalMovieComment(movieId, text, getCachedUserProfile(), parentId);
-    if (!isMotherlandServerAvailable()) return localRes;
-    try {
-      const res = await authFetch(`${API_BASE}/movies/${encodeURIComponent(movieId)}/comments`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ text, ...(parentId ? { parentId } : {}) }),
-      });
-      if (!res.ok) return localRes;
-      return await parseJsonOrThrow<{ comment: PostComment; totalComments: number }>(res);
-    } catch {
-      return localRes;
-    }
+    const res = await authFetch(`${API_BASE}/movies/${encodeURIComponent(movieId)}/comments`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text, ...(parentId ? { parentId } : {}) }),
+    });
+    return parseJsonOrThrow<{ comment: PostComment; totalComments: number }>(res);
   },
 
   async likeMovieComment(
     movieId: string,
     commentId: string
   ): Promise<{ isLiked: boolean; likesCount: number; comment: PostComment }> {
-    const localRes = likeLocalMovieComment(movieId, commentId);
-    if (!isMotherlandServerAvailable()) return localRes;
-    try {
-      const res = await authFetch(
-        `${API_BASE}/movies/${encodeURIComponent(movieId)}/comments/${encodeURIComponent(commentId)}/like`,
-        {
-          method: 'POST',
-        }
-      );
-      if (!res.ok) return localRes;
-      return await parseJsonOrThrow<{ isLiked: boolean; likesCount: number; comment: PostComment }>(res);
-    } catch {
-      return localRes;
-    }
+    const res = await authFetch(
+      `${API_BASE}/movies/${encodeURIComponent(movieId)}/comments/${encodeURIComponent(commentId)}/like`,
+      {
+        method: 'POST',
+      }
+    );
+    return parseJsonOrThrow<{ isLiked: boolean; likesCount: number; comment: PostComment }>(res);
   },
 
   async deleteMovieComment(
     movieId: string,
     commentId: string
   ): Promise<{ success: boolean; totalComments: number }> {
-    const localRes = deleteLocalMovieComment(movieId, commentId);
-    if (!isMotherlandServerAvailable()) return localRes;
-    try {
-      const res = await authFetch(
-        `${API_BASE}/movies/${encodeURIComponent(movieId)}/comments/${encodeURIComponent(commentId)}`,
-        {
-          method: 'DELETE',
-        }
-      );
-      if (!res.ok) return localRes;
-      return await parseJsonOrThrow<{ success: boolean; totalComments: number }>(res);
-    } catch {
-      return localRes;
-    }
-  },
-
-  // Country-safe Non-PII User Statistics Summary
-  async getUsersSummary(): Promise<{
-    totalUsers: number;
-    detectedCountry: string;
-    countries: Array<{ code: string; name: string; flag: string; count: number }>;
-  }> {
-    const buildLocalFallback = () => {
-      const detected = detectClientCountryCode() || getStoredUserCountry();
-      const local = serverlessAuthProcessor.getLocalNonOwnerUsersSummary();
-      return {
-        totalUsers: local.totalUsers,
-        detectedCountry: detected,
-        countries: local.countries.map((c) => {
-          const opt = getCountryOption(c.code);
-          return {
-            code: opt.code,
-            name: opt.name,
-            flag: opt.flag,
-            count: c.count,
-          };
-        }),
-      };
-    };
-
-    if (!isMotherlandServerAvailable()) {
-      return buildLocalFallback();
-    }
-    try {
-      const res = await authFetch(`${API_BASE}/stats/users-summary`, { timeoutMs: 4000 });
-      if (!res.ok) return buildLocalFallback();
-      const data = await parseJsonOrThrow<{
-        totalUsers: number;
-        detectedCountry?: string;
-        countries?: Array<{ code: string; name: string; flag: string; count: number }>;
-      }>(res);
-      return {
-        totalUsers: Math.max(0, Number(data?.totalUsers || 0)),
-        detectedCountry: data?.detectedCountry || detectClientCountryCode() || getStoredUserCountry(),
-        countries: Array.isArray(data?.countries) ? data.countries : [],
-      };
-    } catch {
-      return buildLocalFallback();
-    }
-  },
-
-  // Worldwide HTML5/WebGL Games Discovery + Quality-First Search
-  async searchGlobalGames(query: string, category?: string): Promise<ExternalGameEntry[]> {
-    const cleanQ = String(query || '').trim();
-    const cleanCat = String(category || 'all').trim();
-
-    if (isMotherlandServerAvailable()) {
-      try {
-        const qs = new URLSearchParams();
-        if (cleanQ) qs.set('q', cleanQ);
-        if (cleanCat && cleanCat !== 'all') qs.set('category', cleanCat);
-        const res = await authFetch(`${API_BASE}/games/search?${qs.toString()}`, { timeoutMs: 5000 });
-        if (res.ok) {
-          const data = await parseJsonOrThrow<{ items?: ExternalGameEntry[] }>(res);
-          if (Array.isArray(data?.items) && data.items.length > 0) {
-            return data.items;
-          }
-        }
-      } catch {
-        // Fall through smoothly to direct GamePix CORS + curated catalog
+    const res = await authFetch(
+      `${API_BASE}/movies/${encodeURIComponent(movieId)}/comments/${encodeURIComponent(commentId)}`,
+      {
+        method: 'DELETE',
       }
-    }
-
-    const qLower = cleanQ.toLowerCase();
-    const words = qLower.split(/\s+/).filter(Boolean);
-    const localMatches = EXTERNAL_GAMES_CATALOG.filter((g) => {
-      if (!qLower) return true;
-      const hay = `${g.title} ${g.genreLabel} ${g.description} ${g.tags.join(' ')} ${g.creator}`.toLowerCase();
-      return hay.includes(qLower) || (words.length > 0 && words.every((w) => hay.includes(w)));
-    });
-
-    const remotePool: ExternalGameEntry[] = [];
-    try {
-      const pages = [1, 2];
-      const settled = await Promise.allSettled(
-        pages.map(async (page) => {
-          const r = await fetch(
-            `https://feeds.gamepix.com/v2/json?sid=1&pagination=96&page=${page}&order=quality`,
-            { signal: AbortSignal.timeout(4500) }
-          );
-          if (!r.ok) return [];
-          const json: any = await r.json().catch(() => null);
-          return Array.isArray(json?.items) ? json.items : [];
-        })
-      );
-      const seenUrl = new Set(localMatches.map((g) => g.playUrl));
-      for (const s of settled) {
-        if (s.status !== 'fulfilled') continue;
-        for (const item of s.value) {
-          const playUrl = String(item?.url || '').trim();
-          const thumb = String(item?.banner_image || item?.image || '').trim();
-          const title = String(item?.title || '').trim();
-          if (!playUrl || !thumb || !title || seenUrl.has(playUrl)) continue;
-          const desc = String(item?.description || '').replace(/\s+/g, ' ').trim();
-          const catRaw = String(item?.category || '').toLowerCase();
-          const hay = `${title} ${catRaw} ${desc}`.toLowerCase();
-          if (qLower && !hay.includes(qLower) && !(words.length > 0 && words.every((w) => hay.includes(w)))) {
-            continue;
-          }
-          seenUrl.add(playUrl);
-          const mappedCat: ExternalGameCategory = /royale|battleground/.test(hay)
-            ? 'battle_royale'
-            : /multiplayer/.test(catRaw)
-              ? 'multiplayer'
-              : /board|card|chess|ludo|carrom/.test(hay)
-                ? 'ludo_board'
-                : /racing|car|drift|moto/.test(hay)
-                  ? 'racing'
-                  : /sport|soccer|football|cricket|basketball/.test(hay)
-                    ? 'sports'
-                    : /shooter|fps|sniper|gun|tank|combat/.test(hay)
-                      ? 'shooter_battle'
-                      : 'action_3d';
-          const qScore = Math.max(0.55, Math.min(0.99, Number(item?.quality_score || 0.78)));
-          const players = Math.max(1200, Math.round(qScore * 6400));
-          remotePool.push({
-            id: `ext_global_${String(item?.id || title.replace(/\W+/g, '_'))}`,
-            title,
-            creator: 'GamePix Global',
-            category: mappedCat,
-            genreLabel: `${catRaw ? catRaw.charAt(0).toUpperCase() + catRaw.slice(1) : 'Global'} · Playable`,
-            description: desc || `Play ${title} directly inside MOTHERLAND Games.`,
-            playUrl,
-            thumbnail: thumb,
-            isMultiplayer: /multiplayer|2 player|online|battle|pvp/i.test(hay),
-            ratingPct: Math.min(98, Math.max(76, Math.round(qScore * 99))),
-            activePlayersLabel: `${(players / 1000).toFixed(1)}K`,
-            activePlayersSort: players,
-            rankScore: Math.round(qScore * 95),
-            tags: [catRaw, 'global', 'online'].filter(Boolean),
-            orientation: item?.orientation === 'portrait' ? 'portrait' : 'landscape',
-          });
-        }
-      }
-    } catch {
-      // keep local matches
-    }
-
-    return [...localMatches, ...remotePool]
-      .sort(
-        (a, b) =>
-          b.rankScore - a.rankScore ||
-          b.ratingPct - a.ratingPct ||
-          b.activePlayersSort - a.activePlayersSort
-      )
-      .slice(0, 72);
+    );
+    return parseJsonOrThrow<{ success: boolean; totalComments: number }>(res);
   },
 };

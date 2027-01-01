@@ -913,8 +913,4 @@ export class MotherlandJsonAdapter implements DatabaseBackend {
   ): Promise<UserRecommendationProfile> {
     return this.inner.recordRecommendationSignal(userId, payload);
   }
-
-  public async purgeOwnerAccounts(): Promise<number> {
-    return this.inner.purgeOwnerAccounts();
-  }
 }

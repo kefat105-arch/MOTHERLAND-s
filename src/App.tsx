@@ -127,10 +127,7 @@ import { isInlineVideoActive, getActiveInlineVideoIds } from './utils/youtubePla
 import { pauseAllFeedAutoplay, setAutoplaySuspended } from './utils/feedAutoplayCoordinator';
 import { HomeShortsCarousel } from './components/HomeShortsCarousel';
 import { HomeLiveCarousel } from './components/HomeLiveCarousel';
-import {
-  FIREBASE_AUTH_SESSION_EVENT,
-  useFirebase,
-} from './contexts/FirebaseContext';
+import { useFirebase } from './contexts/FirebaseContext';
 import {
   BROKEN_VIDEO_DETECTED_EVENT,
   BrokenVideoDetail,
@@ -142,11 +139,7 @@ import {
   SUPPORT_CHANGED_EVENT,
   syncFollowedCreatorsIntoSupportState,
 } from './services/supportState';
-import {
-  subscribeUserCountryChange,
-  syncDetectedCountryIfUnset,
-} from './services/countryCatalog';
-import { serverlessAuthProcessor } from './services/motherland/serverlessAuthProcessor';
+import { subscribeUserCountryChange } from './services/countryCatalog';
 import { SupportButton } from './components/common/SupportButton';
 import {
   setActiveFocusSection,
@@ -911,25 +904,8 @@ export default function App() {
       });
     }
 
-    serverlessAuthProcessor.purgeOwnerAccountsFromBrowser();
-    void api
-      .getUsersSummary()
-      .then((summary) => {
-        syncDetectedCountryIfUnset(summary?.detectedCountry);
-      })
-      .catch(() => {
-        syncDetectedCountryIfUnset();
-      });
     void bootstrapApp();
     void resolveAndOpenDeepLink();
-
-    const onFirebaseAuthSession = (evt: Event) => {
-      const custom = evt as CustomEvent<{ user?: UserProfile }>;
-      if (custom.detail?.user) {
-        handleAuthSuccess(custom.detail.user);
-      }
-    };
-    window.addEventListener(FIREBASE_AUTH_SESSION_EVENT, onFirebaseAuthSession);
 
     // Silent background re-hydration once MOTHERLAND Social Media backend becomes ready
     // NEVER abort the active initial standalone Home/Shorts/Video fetch during boot
@@ -1010,7 +986,6 @@ export default function App() {
     };
     window.addEventListener('popstate', onPopState);
     return () => {
-      window.removeEventListener(FIREBASE_AUTH_SESSION_EVENT, onFirebaseAuthSession);
       window.removeEventListener(SERVER_AWAKE_EVENT, onServerAwake);
       window.removeEventListener('popstate', onPopState);
     };

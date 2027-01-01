@@ -1891,16 +1891,6 @@ const BENGALI_CINEMA_PHRASE_MAP: Array<[RegExp, string]> = [
   [/ডেমন\s*স্লেয়ার|ডেমন\s*স্লেয়ার/g, 'Demon Slayer'],
   [/জুৎসু\s*কাইসেন|জুজুৎসু\s*কাইসেন/g, 'Jujutsu Kaisen'],
   [/ওয়ান\s*পিস|ওয়ান\s*পিস/g, 'One Piece'],
-  [/হ্যারি\s*পটার/g, 'Harry Potter'],
-  [/লর্ড\s*অব\s*দ্য\s*রিংস/g, 'Lord of the Rings'],
-  [/ফাস্ট\s*অ্যান্ড\s*ফিউরিয়াস|ফাস্ট\s*এন্ড\s*ফিউরিয়াস/g, 'Fast and Furious'],
-  [/মিশন\s*ইম্পসিবল/g, 'Mission Impossible'],
-  [/জন\s*উইক/g, 'John Wick'],
-  [/ভৌতিক\s*মুভি|ভুতের\s*মুভি|ভূতের\s*সিনেমা/g, 'Horror movie'],
-  [/কমেডি\s*মুভি|হাসির\s*মুভি/g, 'Comedy movie'],
-  [/রোমান্টিক\s*মুভি|ভালোবাসার\s*মুভি/g, 'Romance movie'],
-  [/অ্যাকশন\s*মুভি|একশন\s*মুভি/g, 'Action movie'],
-  [/সাইন্স\s*ফিকশন|সায়েন্স\s*ফিকশন/g, 'Sci-Fi movie'],
   [/হঠাৎ\s*বৃষ্টি/g, 'Hothat Brishti'],
   [/রংবাজ/g, 'Rangbaaz'],
   [/বাংলা\s*নাটক/g, 'Bangla natok'],
@@ -1967,48 +1957,6 @@ export function normalizeCinemaSearchQuery(raw: string): string {
     }
   }
   return q.trim();
-}
-
-const cinemaQueryTranslationCache = new Map<string, string>();
-
-async function translateCinemaQueryToEnglish(raw: string): Promise<string> {
-  const cleanRaw = String(raw || '').trim();
-  if (!cleanRaw) return '';
-  const hasNonLatin = /[^\u0000-\u024F\s\d.,!?'"():\-_/+&]/.test(cleanRaw);
-  const preNormalized = normalizeCinemaSearchQuery(cleanRaw);
-  if (!hasNonLatin) return preNormalized;
-
-  // If phrase map already fully converted Bengali/non-Latin to English, return immediately
-  const preStillNonLatin = /[^\u0000-\u024F\s\d.,!?'"():\-_/+&]/.test(preNormalized);
-  const hasNonBanglaScript = /[^\u0000-\u024F\u0980-\u09FF\s\d.,!?'"():\-_/+&]/.test(cleanRaw);
-  if (!hasNonBanglaScript && !preStillNonLatin && preNormalized.toLowerCase() !== transliterateBengaliToLatin(cleanRaw).toLowerCase()) {
-    return preNormalized;
-  }
-
-  const cached = cinemaQueryTranslationCache.get(cleanRaw);
-  if (cached) return cached;
-
-  try {
-    const res = await fetch(
-      `https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=en&dt=t&q=${encodeURIComponent(cleanRaw)}`,
-      { signal: AbortSignal.timeout(1800) }
-    );
-    if (res.ok) {
-      const json: any = await res.json().catch(() => null);
-      const translated = Array.isArray(json?.[0])
-        ? json[0].map((seg: any) => String(seg?.[0] || '')).join('').trim()
-        : '';
-      if (translated && translated.length >= 2) {
-        const finalNorm = normalizeCinemaSearchQuery(translated);
-        if (cinemaQueryTranslationCache.size > 400) cinemaQueryTranslationCache.clear();
-        cinemaQueryTranslationCache.set(cleanRaw, finalNorm);
-        return finalNorm;
-      }
-    }
-  } catch {
-    // Fall back silently to static phrase + transliteration
-  }
-  return preNormalized;
 }
 
 function extractSearchRelevanceTokens(q: string): string[] {
@@ -4046,17 +3994,8 @@ async function resolveCastleCinemaStreams(params: {
 
   const runWithKey = async (secKey: string) => {
     let rows = await searchCastleCatalog(secKey, cleanTitle);
-    if (rows.length === 0 && /[:\-–—]/.test(cleanTitle)) {
-      const basePart = cleanTitle.split(/[:\-–—]/)[0].trim();
-      if (basePart.length >= 3) {
-        rows = await searchCastleCatalog(secKey, basePart);
-      }
-    }
-    if (rows.length === 0) {
-      const words = cleanTitle.split(/\s+/).filter(Boolean);
-      if (words.length >= 4) {
-        rows = await searchCastleCatalog(secKey, words.slice(0, 3).join(' '));
-      }
+    if (rows.length === 0 && cleanTitle.includes(':')) {
+      rows = await searchCastleCatalog(secKey, cleanTitle.split(':')[0].trim());
     }
     if (rows.length === 0 && params.year) {
       rows = await searchCastleCatalog(secKey, `${cleanTitle} ${params.year}`);
@@ -4500,9 +4439,8 @@ export async function resolveMovieDirectStream(
             return out;
           }
 
-          // Backup streams if CastleTV doesn't index or times out on a searched movie/series
+          // Backup direct streams if CastleTV doesn't index an obscure title (e.g. regional natok or public-domain film)
           const cleanLookup = cleanCastleTitleForSearch(lookupTitle);
-          const shortLookup = cleanLookup.split(/[:\-–—]/)[0].trim();
           const planHint: Pick<MovieQueryPlan, 'region' | 'regionLabel' | 'contentType' | 'typeLabel' | 'defaultGenre'> = {
             region: lookupRegion === 'bangla_bd' ? 'bangla_bd' : 'hollywood',
             regionLabel: 'Cinema',
@@ -4511,84 +4449,47 @@ export async function resolveMovieDirectStream(
             defaultGenre: 'drama',
           };
           const [dmHits, odyHits, archHits] = await Promise.all([
-            searchDailymotionCinema(shortLookup || cleanLookup, 1, planHint, true).catch(() => []),
-            searchOdyseeCinema(shortLookup || cleanLookup, 1, planHint, true).catch(() => []),
-            fetchArchivePublicDomainMovies(6, 1, shortLookup || cleanLookup, false).catch(() => []),
+            searchDailymotionCinema(cleanLookup, 1, planHint, true).catch(() => []),
+            searchOdyseeCinema(cleanLookup, 1, planHint, true).catch(() => []),
+            fetchArchivePublicDomainMovies(4, 1, cleanLookup, false).catch(() => []),
           ]);
-
-          const matchedBackups = [...archHits, ...odyHits, ...dmHits].filter(
-            (h) =>
-              isCinemaSearchRelevant(h.title, h.description, cleanLookup) ||
-              (shortLookup && isCinemaSearchRelevant(h.title, h.description, shortLookup))
+          const relevantBackup = [...archHits, ...odyHits, ...dmHits].find((h) =>
+            isCinemaSearchRelevant(h.title, h.description, cleanLookup)
           );
-          const orderedBackups = matchedBackups.length > 0 ? matchedBackups : [...archHits, ...odyHits, ...dmHits].slice(0, 3);
-
-          const backupStreams: MovieServerStream[] = [];
-          const seenBackupUrls = new Set<string>();
-          let primaryVideoUrl: string | undefined;
-          let primaryHlsUrl: string | undefined;
-          let fallbackEmbedUrl: string | undefined;
-
-          const pushBackup = (st: MovieServerStream) => {
-            if (!st.url || seenBackupUrls.has(st.url)) return;
-            seenBackupUrls.add(st.url);
-            backupStreams.push(st);
-          };
-
-          for (const candidate of orderedBackups.slice(0, 5)) {
-            if (candidate.videoUrl) {
-              const isHls = candidate.videoUrl.includes('.m3u8');
-              if (!primaryHlsUrl && isHls) primaryHlsUrl = candidate.videoUrl;
-              if (!primaryVideoUrl && !isHls) primaryVideoUrl = candidate.videoUrl;
-              pushBackup({
-                name: `Server ${backupStreams.length + 1}`,
+          if (relevantBackup) {
+            if (relevantBackup.videoUrl) {
+              const s: MovieServerStream = {
+                name: 'Server 1',
                 label: 'Direct Archive HD',
                 quality: 'HD',
-                type: isHls ? 'hls' : 'direct',
-                url: candidate.videoUrl,
-              });
-              continue;
+                type: relevantBackup.videoUrl.includes('.m3u8') ? 'hls' : 'direct',
+                url: relevantBackup.videoUrl,
+              };
+              const out = { videoUrl: relevantBackup.videoUrl, streams: [s] };
+              resolvedStreamCache.set(cacheKey, { ...out, expiresAt: Date.now() + 12 * 60 * 1000 });
+              return out;
             }
-            if (backupStreams.length < 2) {
-              const subResolved = await resolveMovieDirectStream(
-                candidate.source,
-                candidate.id,
-                candidate.embedUrl
-              ).catch(() => null);
-              if (subResolved?.hlsUrl || subResolved?.videoUrl) {
-                const resolvedUrl = subResolved.hlsUrl || subResolved.videoUrl || '';
-                if (subResolved.hlsUrl && !primaryHlsUrl) primaryHlsUrl = subResolved.hlsUrl;
-                if (subResolved.videoUrl && !primaryVideoUrl) primaryVideoUrl = subResolved.videoUrl;
-                pushBackup({
-                  name: `Server ${backupStreams.length + 1}`,
-                  label: 'Direct Cloud HD',
-                  quality: 'HD',
-                  type: subResolved.hlsUrl ? 'hls' : 'direct',
-                  url: resolvedUrl,
-                });
-              }
-            }
-            if (candidate.embedUrl) {
-              if (!fallbackEmbedUrl) fallbackEmbedUrl = candidate.embedUrl;
-              pushBackup({
-                name: `Server ${backupStreams.length + 1}`,
-                label: candidate.source === 'odysee' ? 'Odysee Mirror' : 'Cloud Mirror',
+            const subResolved = await resolveMovieDirectStream(
+              relevantBackup.source,
+              relevantBackup.id,
+              relevantBackup.embedUrl
+            );
+            if (subResolved?.hlsUrl || subResolved?.videoUrl) {
+              const s: MovieServerStream = {
+                name: 'Server 1',
+                label: 'Direct Cloud HD',
                 quality: 'HD',
-                type: 'embed',
-                url: candidate.embedUrl,
-              });
+                type: subResolved.hlsUrl ? 'hls' : 'direct',
+                url: subResolved.hlsUrl || subResolved.videoUrl || '',
+              };
+              const out = {
+                hlsUrl: subResolved.hlsUrl,
+                videoUrl: subResolved.videoUrl,
+                streams: [s],
+              };
+              resolvedStreamCache.set(cacheKey, { ...out, expiresAt: Date.now() + 12 * 60 * 1000 });
+              return out;
             }
-          }
-
-          if (backupStreams.length > 0) {
-            const out = {
-              hlsUrl: primaryHlsUrl,
-              videoUrl: primaryVideoUrl,
-              fallbackEmbedUrl,
-              streams: backupStreams,
-            };
-            resolvedStreamCache.set(cacheKey, { ...out, expiresAt: Date.now() + 12 * 60 * 1000 });
-            return out;
           }
         }
         return null;
@@ -4667,74 +4568,35 @@ export async function resolveMovieDirectStream(
     if (cleanSource === 'dailymotion') {
       const dmId = cleanId.replace(/^dm_mov_/, '');
       if (!dmId) return null;
-      const cleanEmbed =
-        embedUrlHint ||
-        `https://www.dailymotion.com/embed/video/${encodeURIComponent(dmId)}?autoplay=1&mute=0&ui-logo=0&queue-enable=false&sharing-enable=false&endscreen-enable=false`;
-      try {
-        const res = await fetch(`https://www.dailymotion.com/player/metadata/video/${encodeURIComponent(dmId)}`, {
-          headers: { Accept: 'application/json', 'User-Agent': 'Mozilla/5.0' },
-          signal: AbortSignal.timeout(3000),
-        });
-        if (res.ok) {
-          const metaJson: any = await res.json().catch(() => null);
-          const autoList: any[] = Array.isArray(metaJson?.qualities?.auto) ? metaJson.qualities.auto : [];
-          const bestUrl = String(autoList.find((q) => q?.url && String(q.url).includes('.m3u8'))?.url || autoList[0]?.url || '').trim();
-          if (bestUrl && !metaJson?.error) {
-            const hlsUrl = signMovieProxyUrl(bestUrl);
-            const out = {
-              hlsUrl,
-              fallbackEmbedUrl: cleanEmbed,
-              streams: [
-                { name: 'Direct HD', label: 'Direct Stream', quality: 'HD', type: 'hls' as const, url: hlsUrl },
-                { name: 'Server 2', label: 'Cloud Mirror', quality: 'HD', type: 'embed' as const, url: cleanEmbed },
-              ],
-            };
-            resolvedStreamCache.set(cacheKey, { ...out, expiresAt: Date.now() + 12 * 60 * 1000 });
-            return out;
-          }
-        }
-      } catch {
-        // Fall through cleanly to embed backup
-      }
-      return {
-        fallbackEmbedUrl: cleanEmbed,
-        streams: [{ name: 'Server 1', label: 'Cloud Mirror', quality: 'HD', type: 'embed' as const, url: cleanEmbed }],
-      };
+      const res = await fetch(`https://www.dailymotion.com/player/metadata/video/${encodeURIComponent(dmId)}`, {
+        headers: { Accept: 'application/json', 'User-Agent': 'Mozilla/5.0' },
+        signal: AbortSignal.timeout(3000),
+      });
+      if (!res.ok) return null;
+      const metaJson: any = await res.json().catch(() => null);
+      if (metaJson?.error) return null;
+      const autoList: any[] = Array.isArray(metaJson?.qualities?.auto) ? metaJson.qualities.auto : [];
+      const bestUrl = String(autoList.find((q) => q?.url && String(q.url).includes('.m3u8'))?.url || autoList[0]?.url || '').trim();
+      if (!bestUrl) return null;
+      const hlsUrl = signMovieProxyUrl(bestUrl);
+      resolvedStreamCache.set(cacheKey, { hlsUrl, expiresAt: Date.now() + 12 * 60 * 1000 });
+      return { hlsUrl };
     }
 
     if (cleanSource === 'rutube') {
       const rtId = cleanId.replace(/^rt_mov_/, '');
       if (!rtId) return null;
-      const cleanEmbed = embedUrlHint || `https://rutube.ru/play/embed/${encodeURIComponent(rtId)}?p=1`;
-      try {
-        const res = await fetch(`https://rutube.ru/api/play/options/${encodeURIComponent(rtId)}/?no_404=true&referer=https://rutube.ru`, {
-          headers: { Accept: 'application/json', 'User-Agent': 'Mozilla/5.0' },
-          signal: AbortSignal.timeout(3000),
-        });
-        if (res.ok) {
-          const metaJson: any = await res.json().catch(() => null);
-          const m3u8Url = String(metaJson?.video_balancer?.m3u8 || '').trim();
-          if (m3u8Url) {
-            const hlsUrl = signMovieProxyUrl(m3u8Url);
-            const out = {
-              hlsUrl,
-              fallbackEmbedUrl: cleanEmbed,
-              streams: [
-                { name: 'Direct HD', label: 'Direct Stream', quality: 'HD', type: 'hls' as const, url: hlsUrl },
-                { name: 'Server 2', label: 'Cloud Mirror', quality: 'HD', type: 'embed' as const, url: cleanEmbed },
-              ],
-            };
-            resolvedStreamCache.set(cacheKey, { ...out, expiresAt: Date.now() + 12 * 60 * 1000 });
-            return out;
-          }
-        }
-      } catch {
-        // Fall through to embed backup
-      }
-      return {
-        fallbackEmbedUrl: cleanEmbed,
-        streams: [{ name: 'Server 1', label: 'Cloud Mirror', quality: 'HD', type: 'embed' as const, url: cleanEmbed }],
-      };
+      const res = await fetch(`https://rutube.ru/api/play/options/${encodeURIComponent(rtId)}/?no_404=true&referer=https://rutube.ru`, {
+        headers: { Accept: 'application/json', 'User-Agent': 'Mozilla/5.0' },
+        signal: AbortSignal.timeout(3000),
+      });
+      if (!res.ok) return null;
+      const metaJson: any = await res.json().catch(() => null);
+      const m3u8Url = String(metaJson?.video_balancer?.m3u8 || '').trim();
+      if (!m3u8Url) return null;
+      const hlsUrl = signMovieProxyUrl(m3u8Url);
+      resolvedStreamCache.set(cacheKey, { hlsUrl, expiresAt: Date.now() + 12 * 60 * 1000 });
+      return { hlsUrl };
     }
 
     if (cleanSource === 'peertube') {
@@ -4794,7 +4656,7 @@ export async function getMoviesCatalog(
   const type: MovieFormatType = params.type === 'song' ? 'all' : params.type || 'all';
   const genre: MovieGenre = params.genre || 'all';
   const rawQ = String(params.q || '').trim();
-  const q = rawQ ? await translateCinemaQueryToEnglish(rawQ) : '';
+  const q = normalizeCinemaSearchQuery(rawQ);
   const page = Math.max(1, Number(params.page || 1));
 
   const cacheKey = `movies_moviebox_v2:${normRegion}:${type}:${genre}:${q.toLowerCase()}:${page}`;
@@ -5125,7 +4987,7 @@ export async function getMovieDetailWithEpisodes(
         season: effectiveMovie.contentType !== 'movie' ? 1 : undefined,
         episode: effectiveMovie.contentType !== 'movie' ? 1 : undefined,
       }).catch(() => null),
-      new Promise<null>((r) => setTimeout(() => r(null), 5500)),
+      new Promise<null>((r) => setTimeout(() => r(null), 3500)),
     ]);
 
     if (resolvedDirect?.streams && resolvedDirect.streams.length > 0) {
