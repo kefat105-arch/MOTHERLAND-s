@@ -168,12 +168,17 @@ export const GamesHubView: React.FC<GamesHubViewProps> = ({
   const [searchQuery, setSearchQuery] = useState('');
   const [heroIndex, setHeroIndex] = useState(0);
 
-  // Serverless External Games Catalog (70+ Verified Playable Games)
+  // Serverless External Games Catalog (70+ Verified Playable Games + Global Live Search)
   const [externalGames, setExternalGames] = useState<ExternalGameEntry[]>(() =>
     [...EXTERNAL_GAMES_CATALOG].sort(
-      (a, b) => b.rankScore - a.rankScore || b.activePlayersSort - a.activePlayersSort
+      (a, b) =>
+        b.rankScore - a.rankScore ||
+        b.ratingPct - a.ratingPct ||
+        b.activePlayersSort - a.activePlayersSort
     )
   );
+  const [remoteSearchGames, setRemoteSearchGames] = useState<ExternalGameEntry[]>([]);
+  const [isSearchingGlobal, setIsSearchingGlobal] = useState(false);
   const [favoriteIds, setFavoriteIds] = useState<string[]>(() => loadFavoriteGameIds());
   const [selectedExternalGame, setSelectedExternalGame] = useState<ExternalGameEntry | null>(null);
   const [activeExternalGame, setActiveExternalGame] = useState<ExternalGameEntry | null>(null);
@@ -300,7 +305,10 @@ export const GamesHubView: React.FC<GamesHubViewProps> = ({
       if (!active) return;
       setExternalGames(
         [...merged].sort(
-          (a, b) => b.rankScore - a.rankScore || b.activePlayersSort - a.activePlayersSort
+          (a, b) =>
+            b.rankScore - a.rankScore ||
+            b.ratingPct - a.ratingPct ||
+            b.activePlayersSort - a.activePlayersSort
         )
       );
     });
@@ -308,6 +316,37 @@ export const GamesHubView: React.FC<GamesHubViewProps> = ({
       active = false;
     };
   }, []);
+
+  // Live Global HTML5/WebGL Game Search (Worldwide catalog + works server-on and server-off)
+  useEffect(() => {
+    const cleanQ = searchQuery.trim();
+    if (cleanQ.length < 2) {
+      setRemoteSearchGames([]);
+      setIsSearchingGlobal(false);
+      return;
+    }
+    let cancelled = false;
+    setIsSearchingGlobal(true);
+    const timer = window.setTimeout(() => {
+      void api
+        .searchGlobalGames(cleanQ, genreFilter)
+        .then((items) => {
+          if (!cancelled) {
+            setRemoteSearchGames(Array.isArray(items) ? items : []);
+          }
+        })
+        .catch(() => {
+          if (!cancelled) setRemoteSearchGames([]);
+        })
+        .finally(() => {
+          if (!cancelled) setIsSearchingGlobal(false);
+        });
+    }, 260);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [searchQuery, genreFilter]);
 
   // Load MOTHERLAND friends strip softly if signed in
   useEffect(() => {
@@ -549,10 +588,10 @@ export const GamesHubView: React.FC<GamesHubViewProps> = ({
     }
   };
 
-  // Filtered External Games (Search + Genre)
+  // Filtered External Games (Global Search + Genre + Highest-Quality First Order)
   const filteredExternalGames = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    return externalGames.filter((g) => {
+    const localMatches = externalGames.filter((g) => {
       if (genreFilter === 'favorites' && !favoriteIds.includes(g.id)) return false;
       if (
         genreFilter !== 'all' &&
@@ -566,13 +605,52 @@ export const GamesHubView: React.FC<GamesHubViewProps> = ({
       const hay = `${g.title} ${g.creator} ${g.genreLabel} ${g.description} ${g.tags.join(' ')}`.toLowerCase();
       return q.split(/\s+/).every((tok) => hay.includes(tok));
     });
-  }, [externalGames, genreFilter, favoriteIds, searchQuery]);
 
-  // Sequential Genre Sector Buckets (01. Battle Royale -> 02..07)
+    const sortByQuality = (list: ExternalGameEntry[]) =>
+      [...list].sort(
+        (a, b) =>
+          b.rankScore - a.rankScore ||
+          b.ratingPct - a.ratingPct ||
+          b.activePlayersSort - a.activePlayersSort
+      );
+
+    if (!q || remoteSearchGames.length === 0) {
+      return sortByQuality(localMatches);
+    }
+
+    const byUrl = new Map<string, ExternalGameEntry>();
+    for (const g of localMatches) {
+      byUrl.set(g.playUrl, g);
+    }
+    for (const g of remoteSearchGames) {
+      if (
+        genreFilter !== 'all' &&
+        genreFilter !== 'originals' &&
+        genreFilter !== 'favorites' &&
+        g.category !== genreFilter
+      ) {
+        continue;
+      }
+      if (genreFilter === 'favorites' && !favoriteIds.includes(g.id)) continue;
+      if (!byUrl.has(g.playUrl)) {
+        byUrl.set(g.playUrl, g);
+      }
+    }
+    return sortByQuality(Array.from(byUrl.values()));
+  }, [externalGames, remoteSearchGames, genreFilter, favoriteIds, searchQuery]);
+
+  // Sequential Genre Sector Buckets (01. Battle Royale -> 02..07), always sorted by highest quality first
   const sectorBuckets = useMemo(() => {
     return GAME_SECTORS.map((sector) => ({
       sector,
-      games: externalGames.filter((g) => g.category === sector.id),
+      games: externalGames
+        .filter((g) => g.category === sector.id)
+        .sort(
+          (a, b) =>
+            b.rankScore - a.rankScore ||
+            b.ratingPct - a.ratingPct ||
+            b.activePlayersSort - a.activePlayersSort
+        ),
     }));
   }, [externalGames]);
 
@@ -1549,9 +1627,17 @@ export const GamesHubView: React.FC<GamesHubViewProps> = ({
                   {searchQuery.trim() ? (
                     <section className="space-y-4">
                       <div className="flex flex-wrap items-center justify-between gap-2">
-                        <h2 className="text-base sm:text-lg font-bold text-white">
-                          Results for &quot;{searchQuery.trim()}&quot; ({filteredExternalGames.length})
-                        </h2>
+                        <div className="flex items-center gap-2">
+                          <h2 className="text-base sm:text-lg font-bold text-white">
+                            Results for &quot;{searchQuery.trim()}&quot; ({filteredExternalGames.length})
+                          </h2>
+                          {isSearchingGlobal && (
+                            <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#00B06F]">
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                              Global search...
+                            </span>
+                          )}
+                        </div>
                         <button
                           type="button"
                           onClick={() => {
@@ -1565,13 +1651,20 @@ export const GamesHubView: React.FC<GamesHubViewProps> = ({
                       </div>
 
                       {filteredExternalGames.length === 0 ? (
-                        <div className="rounded-2xl bg-[#191B1F] border border-[#2B2D31] py-12 px-4 text-center space-y-2">
-                          <Gamepad2 className="w-9 h-9 text-[#9AA1AC] mx-auto" />
-                          <p className="text-sm font-bold text-white">No matching games found</p>
-                          <p className="text-xs text-[#9AA1AC]">
-                            Try searching ZombsRoyale, Bloxd, Krunker, Smash Karts, Ludo, or 16 Guti.
-                          </p>
-                        </div>
+                        isSearchingGlobal ? (
+                          <div className="rounded-2xl bg-[#191B1F] border border-[#2B2D31] py-12 px-4 text-center space-y-2">
+                            <Loader2 className="w-8 h-8 text-[#00B06F] animate-spin mx-auto" />
+                            <p className="text-sm font-bold text-white">Searching worldwide games...</p>
+                          </div>
+                        ) : (
+                          <div className="rounded-2xl bg-[#191B1F] border border-[#2B2D31] py-12 px-4 text-center space-y-2">
+                            <Gamepad2 className="w-9 h-9 text-[#9AA1AC] mx-auto" />
+                            <p className="text-sm font-bold text-white">No matching games found</p>
+                            <p className="text-xs text-[#9AA1AC]">
+                              Try searching ZombsRoyale, Bloxd, Krunker, Smash Karts, Ludo, or 16 Guti.
+                            </p>
+                          </div>
+                        )
                       ) : (
                         <div className="grid grid-cols-1 min-[340px]:grid-cols-2 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-2.5 sm:gap-3">
                           {filteredExternalGames.map((game, idx) => renderRobloxGameCard(game, idx + 1))}

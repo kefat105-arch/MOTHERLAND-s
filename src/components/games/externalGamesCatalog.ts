@@ -2093,7 +2093,7 @@ export async function fetchServerlessFreshExternalGames(
   existingCatalog: ExternalGameEntry[]
 ): Promise<ExternalGameEntry[]> {
   try {
-    const res = await fetch('https://feeds.gamepix.com/v2/json?sid=1&pagination=48&page=1', {
+    const res = await fetch('https://feeds.gamepix.com/v2/json?sid=1&pagination=96&page=1&order=quality', {
       signal: AbortSignal.timeout(4500),
     });
     if (!res.ok) return existingCatalog;
@@ -2129,8 +2129,8 @@ export async function fetchServerlessFreshExternalGames(
         ? 'shooter_battle'
         : 'action_3d';
 
-      const q = Number(item?.quality_score || 0.72);
-      const players = Math.max(1200, Math.round(q * 4200));
+      const q = Math.max(0.6, Math.min(0.99, Number(item?.quality_score || 0.78)));
+      const players = Math.max(1200, Math.round(q * 6200));
       extras.push({
         id: `ext_live_${String(item.id || title.replace(/\W+/g, '_'))}`,
         title,
@@ -2143,17 +2143,22 @@ export async function fetchServerlessFreshExternalGames(
         playUrl: url,
         thumbnail: thumb,
         isMultiplayer: /multiplayer|2 player|online|battle/i.test(`${catRaw} ${title}`),
-        ratingPct: Math.min(96, Math.max(84, Math.round(q * 98))),
+        ratingPct: Math.min(98, Math.max(82, Math.round(q * 99))),
         activePlayersLabel: `${(players / 1000).toFixed(1)}K`,
         activePlayersSort: players,
-        rankScore: Math.round(q * 70),
+        rankScore: Math.round(q * 92),
         tags: [catRaw, 'online'].filter(Boolean),
         orientation: item?.orientation === 'portrait' ? 'portrait' : 'landscape',
       });
-      if (extras.length >= 16) break;
+      if (extras.length >= 24) break;
     }
 
-    return [...existingCatalog, ...extras];
+    return [...existingCatalog, ...extras].sort(
+      (a, b) =>
+        b.rankScore - a.rankScore ||
+        b.ratingPct - a.ratingPct ||
+        b.activePlayersSort - a.activePlayersSort
+    );
   } catch {
     return existingCatalog;
   }

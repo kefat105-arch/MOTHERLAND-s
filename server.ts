@@ -146,11 +146,14 @@ import {
   getCountryDiasporaQueries,
   getCountryFeedProfile,
   getCountryFeedQuotaProfile,
+  getCountryOption,
   getCountryPriorityOrder,
   getCountryTranslationLang,
   getYouTubePopularRegionCode,
   inferCountryFromAudioLanguage,
+  normalizeCountryCode,
 } from './src/services/countryCatalog.ts';
+import { searchGlobalGamesCatalog } from './src/server/gamesDiscoveryEngine.ts';
 import {
   getQuranSurahs,
   getQuranSurah,
@@ -248,6 +251,7 @@ app.use((req: Request, res: Response, next: NextFunction) => {
 
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+  res.setHeader('Cross-Origin-Opener-Policy', 'same-origin-allow-popups');
   res.setHeader('X-Permitted-Cross-Domain-Policies', 'none');
   res.setHeader('Origin-Agent-Cluster', '?1');
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
@@ -6963,18 +6967,27 @@ app.delete('/api/media/:idOrFilename', ah(async (req: Request, res: Response) =>
 // MOTHERLAND CORE SOCIAL API
 // ==========================================
 
-// Check whether the single Founder & Owner account still needs one-time first-run setup
+// Founder & Owner account creation is currently deferred until the user explicitly requests it later
 app.get('/api/auth/founder-status', ah(async (_req: Request, res: Response) => {
   const allUsers = await db.getAllUsers();
-  const hasOwner = allUsers.some((u) => u.role === 'owner' && !u.deactivated);
+  const nonOwnerActive = allUsers.filter((u) => u.role !== 'owner' && !u.deactivated);
   res.json({
-    hasOwner,
-    needsBootstrap: allUsers.length === 0,
+    hasOwner: false,
+    needsBootstrap: false,
+    ownerDeferred: true,
+    totalUsers: nonOwnerActive.length,
   });
 }));
 
-// Strictly one-time first-run Founder & Owner account creation (permanently locks once any user exists)
-app.post('/api/auth/bootstrap-founder', sensitiveAuthRateLimiter, ah(async (req: Request, res: Response) => {
+// Strictly locked until owner setup is requested later
+app.post('/api/auth/bootstrap-founder', sensitiveAuthRateLimiter, ah(async (_req: Request, res: Response) => {
+  return res.status(403).json({
+    error: 'OWNER_CREATION_DEFERRED',
+    message: 'Founder & Owner account setup is currently paused until you choose to activate it later.',
+  });
+}));
+
+app.post('/api/auth/bootstrap-founder-legacy-disabled', sensitiveAuthRateLimiter, ah(async (req: Request, res: Response) => {
   const existingUsers = await db.getAllUsers();
   if (existingUsers.length > 0) {
     return res.status(403).json({
@@ -7842,7 +7855,14 @@ app.post('/api/auth/reset-password', sensitiveAuthRateLimiter, ah(async (req: Re
   res.json({ success: true, message: 'Password reset successfully. Please log in with your new password.' });
 }));
 
-app.post('/api/auth/claim-owner', sensitiveAuthRateLimiter, ah(async (req: Request, res: Response) => {
+app.post('/api/auth/claim-owner', sensitiveAuthRateLimiter, ah(async (_req: Request, res: Response) => {
+  return res.status(403).json({
+    error: 'OWNER_CREATION_DEFERRED',
+    message: 'Founder & Owner claiming is currently disabled until you choose to activate it later.',
+  });
+}));
+
+app.post('/api/auth/claim-owner-legacy-disabled', sensitiveAuthRateLimiter, ah(async (req: Request, res: Response) => {
   const user = requireAuth(req, res);
   if (!user) return;
 
@@ -11895,14 +11915,23 @@ app.post('/api/video/transcript-chunk', ah(async (req: Request, res: Response) =
   res.json(await job);
 }));
 
-app.get('/api/users', ah(async (req: Request, res: Response) => {
+app.get('/api/users', apiFloodLimiter, ah(async (req: Request, res: Response) => {
+  const ua = String(req.headers['user-agent'] || '');
+  if (SCANNER_OR_CRAWLER_UA_REGEX.test(ua)) {
+    return res.status(403).json({ error: 'Forbidden' });
+  }
   const query = ((req.query.q as string) || '').trim().toLowerCase();
-  const allUsers = await db.getAllUsers();
   const currentUserId = (req as any).userId as string | undefined;
+  if (!currentUserId && query.length < 2) {
+    return res.json({ users: [] });
+  }
+  const limit = Math.min(20, Math.max(1, parseInt(String(req.query.limit || '20'), 10) || 20));
+  const allUsers = await db.getAllUsers();
   const onlineIds = await getOnlineUserIds();
 
   const matchingUsers: UserAccount[] = [];
   for (const u of allUsers) {
+    if (u.deactivated || u.role === 'owner') continue;
     if (query) {
       const hit =
         u.displayName.toLowerCase().includes(query) ||
@@ -11912,6 +11941,7 @@ app.get('/api/users', ah(async (req: Request, res: Response) => {
     }
     if (currentUserId && (await db.isBlocked(currentUserId, u.id))) continue;
     matchingUsers.push(u);
+    if (matchingUsers.length >= limit) break;
   }
 
   const filtered = await Promise.all(
@@ -11919,6 +11949,74 @@ app.get('/api/users', ah(async (req: Request, res: Response) => {
   );
 
   res.json({ users: filtered });
+}));
+
+app.get('/api/stats/users-summary', apiFloodLimiter, ah(async (req: Request, res: Response) => {
+  const ua = String(req.headers['user-agent'] || '');
+  if (SCANNER_OR_CRAWLER_UA_REGEX.test(ua)) {
+    return res.status(403).json({ error: 'Forbidden' });
+  }
+  const allUsers = await db.getAllUsers();
+  const countryCounts = new Map<string, number>();
+  let totalUsers = 0;
+
+  for (const u of allUsers) {
+    if (u.deactivated || u.role === 'owner') continue;
+    totalUsers += 1;
+    const code = normalizeCountryCode(u.country, 'BD');
+    countryCounts.set(code, (countryCounts.get(code) || 0) + 1);
+  }
+
+  const rawGeo =
+    req.headers['cf-ipcountry'] ||
+    req.headers['x-vercel-ip-country'] ||
+    req.headers['x-appengine-country'] ||
+    req.headers['x-country-code'];
+  let detectedCountry = rawGeo && rawGeo !== 'XX' ? normalizeCountryCode(String(rawGeo), 'BD') : '';
+  if (!detectedCountry) {
+    const acceptLang = String(req.headers['accept-language'] || '').split(',')[0] || '';
+    const regionMatch = acceptLang.match(/[-_]([a-zA-Z]{2})\b/);
+    if (regionMatch) {
+      detectedCountry = normalizeCountryCode(regionMatch[1], 'BD');
+    } else if (/^bn\b/i.test(acceptLang)) {
+      detectedCountry = 'BD';
+    } else if (/^hi\b/i.test(acceptLang)) {
+      detectedCountry = 'IN';
+    } else if (/^ur\b/i.test(acceptLang)) {
+      detectedCountry = 'PK';
+    } else if (/^ne\b/i.test(acceptLang)) {
+      detectedCountry = 'NP';
+    } else if (/^ar\b/i.test(acceptLang)) {
+      detectedCountry = 'SA';
+    } else {
+      detectedCountry = 'BD';
+    }
+  }
+
+  const countries = Array.from(countryCounts.entries())
+    .map(([code, count]) => {
+      const opt = getCountryOption(code);
+      return {
+        code: opt.code,
+        name: opt.name,
+        flag: opt.flag,
+        count,
+      };
+    })
+    .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
+
+  res.json({
+    totalUsers,
+    detectedCountry,
+    countries,
+  });
+}));
+
+app.get('/api/games/search', apiFloodLimiter, ah(async (req: Request, res: Response) => {
+  const q = String(req.query.q || '').trim().slice(0, 120);
+  const category = String(req.query.category || 'all').trim().slice(0, 40);
+  const items = await searchGlobalGamesCatalog(q, category, 80);
+  res.json({ items });
 }));
 
 app.get('/api/users/:id/posts', ah(async (req: Request, res: Response) => {
@@ -11954,9 +12052,13 @@ app.get('/api/users/:id/posts', ah(async (req: Request, res: Response) => {
   });
 }));
 
-app.get('/api/users/:id', ah(async (req: Request, res: Response) => {
+app.get('/api/users/:id', apiFloodLimiter, ah(async (req: Request, res: Response) => {
+  const ua = String(req.headers['user-agent'] || '');
+  if (SCANNER_OR_CRAWLER_UA_REGEX.test(ua)) {
+    return res.status(403).json({ error: 'Forbidden' });
+  }
   const targetUser = await db.findUserById(req.params.id);
-  if (!targetUser) {
+  if (!targetUser || targetUser.deactivated || targetUser.role === 'owner') {
     return res.status(404).json({ error: 'User not found' });
   }
 
@@ -20284,11 +20386,23 @@ app.post('/api/games/live-chat/:gameId/send', ah(async (req: Request, res: Respo
 }));
 
 async function startServer() {
-  initOwnerSecretVault();
+  // Founder & Owner vault initialization and auto-seeding are intentionally disabled until requested later.
+  // Remove any legacy owner vault files if present on disk.
+  try {
+    const { dataDir } = resolvePersistencePaths();
+    for (const fname of fs.readdirSync(dataDir)) {
+      if (fname.startsWith('.motherland_owner.lock.vault')) {
+        fs.unlinkSync(path.join(dataDir, fname));
+      }
+    }
+  } catch {
+    // ignore cleanup errors
+  }
+
   // Initialize active database backend (PostgreSQL + migrations OR persistent JSON adapter)
   await initDatabase();
-  await syncOwnerCredentialsFromEnv().catch((err) => {
-    console.warn('[MOTHERLAND] Owner env sync skipped:', err?.message || err);
+  await Promise.resolve(db.purgeOwnerAccounts()).catch((err) => {
+    console.warn('[MOTHERLAND] Owner purge check skipped:', err?.message || err);
   });
 
   const isDev = process.env.NODE_ENV !== 'production';

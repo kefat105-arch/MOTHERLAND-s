@@ -255,9 +255,32 @@ function restoreFireTokens(translated: string, tokens: string[]): string {
 let translateEndpointBackoffUntil = 0;
 const TRANSLATE_ENDPOINT_BACKOFF_MS = 60_000;
 
+async function translateClientDirectGoogle(maskedText: string, targetLang: string): Promise<string | null> {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return null;
+  try {
+    const res = await fetch(
+      `https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=${encodeURIComponent(
+        targetLang
+      )}&dt=t&q=${encodeURIComponent(maskedText.slice(0, 1500))}`,
+      {
+        signal: typeof AbortSignal !== 'undefined' && 'timeout' in AbortSignal ? AbortSignal.timeout(4500) : undefined,
+      }
+    );
+    if (!res.ok) return null;
+    const json: any = await res.json().catch(() => null);
+    if (!Array.isArray(json?.[0])) return null;
+    const out = json[0].map((seg: any) => String(seg?.[0] || '')).join('').trim();
+    return out || null;
+  } catch {
+    return null;
+  }
+}
+
 export async function translateSingleDirect(maskedText: string, targetLang: string): Promise<string | null> {
   if (typeof navigator !== 'undefined' && navigator.onLine === false) return null;
-  if (Date.now() < translateEndpointBackoffUntil) return null;
+  if (Date.now() < translateEndpointBackoffUntil) {
+    return translateClientDirectGoogle(maskedText, targetLang);
+  }
   try {
     const res = await fetch('/api/translate', {
       method: 'POST',
@@ -268,25 +291,50 @@ export async function translateSingleDirect(maskedText: string, targetLang: stri
         targetLang,
       }),
     });
-    if (!res.ok) {
-      if (res.status === 404 || res.status >= 500) {
+    const ct = res.headers.get('content-type') || '';
+    if (!res.ok || !ct.includes('application/json')) {
+      if (res.status === 404 || res.status >= 500 || ct.includes('text/html')) {
         translateEndpointBackoffUntil = Date.now() + TRANSLATE_ENDPOINT_BACKOFF_MS;
       }
-      return null;
+      return translateClientDirectGoogle(maskedText, targetLang);
     }
     const data = await res.json();
     const out = typeof data?.translatedText === 'string' ? data.translatedText.trim() : '';
-    return out || null;
+    return out || translateClientDirectGoogle(maskedText, targetLang);
   } catch {
     translateEndpointBackoffUntil = Date.now() + TRANSLATE_ENDPOINT_BACKOFF_MS;
-    return null;
+    return translateClientDirectGoogle(maskedText, targetLang);
   }
 }
 
-async function resolveQueueUnchanged(chunk: PendingTranslationItem[]): Promise<void> {
-  for (const item of chunk) {
-    item.resolve({ translatedText: item.text, unchanged: true });
+async function resolveQueueClientFallback(chunk: PendingTranslationItem[], targetLang: string): Promise<void> {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    for (const item of chunk) {
+      item.resolve({ translatedText: item.text, unchanged: true });
+    }
+    return;
   }
+  await Promise.all(
+    chunk.map(async (item) => {
+      const direct = await translateClientDirectGoogle(item.maskedText, targetLang).catch(() => null);
+      if (!direct) {
+        item.resolve({ translatedText: item.text, unchanged: true });
+        return;
+      }
+      const restored = restoreFireTokens(direct, item.tokens);
+      const isSame = restored.trim() === item.text.trim();
+      const outcome: TranslationOutcome = {
+        translatedText: isSame ? item.text : restored,
+        unchanged: isSame,
+        detectedSourceLanguage: isSame ? targetLang : undefined,
+      };
+      if (CLIENT_TRANSLATION_CACHE.size >= MAX_CLIENT_CACHE) {
+        CLIENT_TRANSLATION_CACHE.clear();
+      }
+      CLIENT_TRANSLATION_CACHE.set(item.cacheKey, outcome);
+      item.resolve(outcome);
+    })
+  );
 }
 
 async function flushLangQueue(targetLang: string): Promise<void> {
@@ -301,7 +349,7 @@ async function flushLangQueue(targetLang: string): Promise<void> {
   for (let i = 0; i < queue.length; i += 20) {
     const chunk = queue.slice(i, i + 20);
     if (isOffline || Date.now() < translateEndpointBackoffUntil) {
-      await resolveQueueUnchanged(chunk);
+      await resolveQueueClientFallback(chunk, targetLang);
       continue;
     }
     try {
@@ -317,7 +365,8 @@ async function flushLangQueue(targetLang: string): Promise<void> {
           })),
         }),
       });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const ct = res.headers.get('content-type') || '';
+      if (!res.ok || !ct.includes('application/json')) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
       const resultsMap = new Map<string, any>();
       for (const r of data?.results || []) {
@@ -350,7 +399,7 @@ async function flushLangQueue(targetLang: string): Promise<void> {
       });
     } catch {
       translateEndpointBackoffUntil = Date.now() + TRANSLATE_ENDPOINT_BACKOFF_MS;
-      await resolveQueueUnchanged(chunk);
+      await resolveQueueClientFallback(chunk, targetLang);
     }
   }
 }

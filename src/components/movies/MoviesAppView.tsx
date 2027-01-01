@@ -42,6 +42,7 @@ import {
   fetchFirestoreMovieState,
   toggleFirestoreMovieLike,
 } from '../../services/firebase/firebaseMoviesService';
+import { serverlessMovieHouseEngine } from '../../services/movies/serverlessMovieHouseEngine';
 import {
   hasExplicitMenuLanguagePreference,
   queueTranslation,
@@ -656,34 +657,54 @@ export const MoviesAppView: React.FC<MoviesAppViewProps> = ({
             episode: movie.episodeNumber,
             lang: options?.lang,
           })
-          .then((stream) => {
-            if (theaterSessionRef.current !== sessionId || !stream) return;
-            if (stream.storyboard && Array.isArray(stream.storyboard.urls)) {
-              setResolvedStoryboard(stream.storyboard);
+          .then(async (stream) => {
+            let effective = stream;
+            const hasPlayable = Boolean(
+              effective &&
+                (effective.hlsUrl ||
+                  effective.videoUrl ||
+                  (Array.isArray(effective.streams) && effective.streams.length > 0))
+            );
+            if (!hasPlayable) {
+              effective = await serverlessMovieHouseEngine
+                .resolveClientBackupStreams(movie.source, movie.id, movie.embedUrl, {
+                  title: lookupTitle,
+                  year: movie.year,
+                  region: movie.region,
+                  contentType: movie.contentType,
+                  season: movie.seasonNumber,
+                  episode: movie.episodeNumber,
+                  lang: options?.lang,
+                })
+                .catch(() => null);
             }
-            if (Array.isArray(stream.streams) && stream.streams.length > 0) {
-              setResolvedStreams(stream.streams);
+            if (theaterSessionRef.current !== sessionId || !effective) return;
+            if (effective.storyboard && Array.isArray(effective.storyboard.urls)) {
+              setResolvedStoryboard(effective.storyboard);
+            }
+            if (Array.isArray(effective.streams) && effective.streams.length > 0) {
+              setResolvedStreams(effective.streams);
               const preferredLang =
-                options?.lang || stream.availableLanguages?.[0]?.label || stream.streams[0]?.label;
-              const bestIdx = pickPreferredStreamIdx(stream.streams, preferredLang, '720p');
+                options?.lang || effective.availableLanguages?.[0]?.label || effective.streams[0]?.label;
+              const bestIdx = pickPreferredStreamIdx(effective.streams, preferredLang, '720p');
               setSelectedServerIdx(bestIdx);
-              if (stream.streams[bestIdx]?.label) {
-                setActiveLanguageLabel(stream.streams[bestIdx].label);
+              if (effective.streams[bestIdx]?.label) {
+                setActiveLanguageLabel(effective.streams[bestIdx].label);
               }
             }
-            if (Array.isArray(stream.subtitles) && stream.subtitles.length > 0) {
-              setResolvedSubtitles(stream.subtitles);
+            if (Array.isArray(effective.subtitles) && effective.subtitles.length > 0) {
+              setResolvedSubtitles(effective.subtitles);
             }
-            if (Array.isArray(stream.availableLanguages) && stream.availableLanguages.length > 0) {
-              setResolvedLanguages(stream.availableLanguages);
-              if (!options?.lang && !stream.streams?.length) {
-                setActiveLanguageLabel(stream.availableLanguages[0]?.label || '');
+            if (Array.isArray(effective.availableLanguages) && effective.availableLanguages.length > 0) {
+              setResolvedLanguages(effective.availableLanguages);
+              if (!options?.lang && !effective.streams?.length) {
+                setActiveLanguageLabel(effective.availableLanguages[0]?.label || '');
               }
             }
-            if (stream.hlsUrl) {
-              setResolvedHlsUrl(stream.hlsUrl);
-            } else if (stream.videoUrl) {
-              setResolvedVideoUrl(stream.videoUrl);
+            if (effective.hlsUrl) {
+              setResolvedHlsUrl(effective.hlsUrl);
+            } else if (effective.videoUrl) {
+              setResolvedVideoUrl(effective.videoUrl);
             }
           })
           .finally(() => {

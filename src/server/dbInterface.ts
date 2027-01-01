@@ -435,4 +435,6 @@ export interface DatabaseBackend {
     userId: string,
     payload: RecommendationSignalPayload
   ): Promise<UserRecommendationProfile>;
+
+  purgeOwnerAccounts(): Promise<number> | number;
 }
