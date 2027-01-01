@@ -274,30 +274,18 @@ export const FirebaseConsoleCard: React.FC<FirebaseConsoleCardProps> = ({
 
       {(firebaseError || notice) && (
         <div
-          className={`p-2.5 rounded-xl text-xs space-y-2 ${
+          className={`p-2.5 rounded-xl text-xs flex items-start gap-2 ${
             firebaseError
               ? 'bg-[var(--danger-soft)] border border-[var(--danger)]/35 text-[var(--danger)]'
               : 'bg-[var(--accent-primary-soft)] border border-[var(--accent-primary-border)] text-[var(--accent-primary)]'
           }`}
         >
-          <div className="flex items-start gap-2">
-            {firebaseError ? (
-              <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-            ) : (
-              <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
-            )}
-            <span className="break-words">{firebaseError || notice}</span>
-          </div>
-          {firebaseError && /iframe|full tab|পপ-আপ|popup/i.test(firebaseError) && typeof window !== 'undefined' && (
-            <a
-              href={window.location.href}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[var(--accent-primary)] text-[var(--accent-primary-contrast)] font-bold text-[11px] hover:opacity-90 transition-opacity"
-            >
-              <span>Open in Full Tab for Google Sign-In</span>
-            </a>
+          {firebaseError ? (
+            <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+          ) : (
+            <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
           )}
+          <span className="break-words">{firebaseError || notice}</span>
         </div>
       )}
 

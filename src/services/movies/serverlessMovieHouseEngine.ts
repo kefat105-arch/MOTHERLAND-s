@@ -21,7 +21,6 @@ import type {
   MovieSubtitleTrack,
 } from '../../server/booksAndMoviesEngine';
 import { safeStorageSetItem } from '../../utils/safeStorage';
-import { resolveCastleCinemaInBrowser } from './castleClientResolver';
 
 const MOVIES_CACHE_KEY = 'ml_domain_movies_cache_v4';
 const MOVIE_DETAIL_CACHE_KEY = 'ml_domain_movie_detail_cache_v4';
@@ -95,49 +94,14 @@ async function translateMovieQueryClientFallback(rawQuery: string): Promise<stri
   return q.trim();
 }
 
-function buildClientStreams(params: {
+function buildClientStreams(_params: {
   imdbId?: string;
   tmdbId?: number;
   contentType: 'movie' | 'drama' | 'series' | 'anime';
   seasonNumber?: number;
   episodeNumber?: number;
 }): MovieServerStream[] {
-  const streams: MovieServerStream[] = [];
-  const isSeries = params.contentType !== 'movie';
-  const s = Math.max(1, Number(params.seasonNumber) || 1);
-  const e = Math.max(1, Number(params.episodeNumber) || 1);
-  const tmdb = params.tmdbId && Number(params.tmdbId) > 0 ? Number(params.tmdbId) : undefined;
-  const imdb = params.imdbId && /^tt\d+$/i.test(params.imdbId) ? params.imdbId : undefined;
-
-  if (tmdb) {
-    if (isSeries) {
-      streams.push(
-        { name: 'VidFast HD', label: 'Fast Cloud', quality: '1080p', type: 'embed', url: `https://vidfast.pro/tv/${tmdb}/${s}/${e}?autoPlay=true` },
-        { name: 'VidLink Pro', label: 'Multi Audio', quality: '1080p', type: 'embed', url: `https://vidlink.pro/tv/${tmdb}/${s}/${e}?autoplay=true` },
-        { name: 'VidNest HD', label: 'Backup Server', quality: 'HD', type: 'embed', url: `https://vidnest.fun/tv/${tmdb}/${s}/${e}` },
-        { name: 'CinemaOS', label: 'Cloud Player', quality: 'HD', type: 'embed', url: `https://cinemaos.tech/player/${tmdb}/${s}/${e}` },
-        { name: 'Mapple TV', label: 'Stream Mirror', quality: 'HD', type: 'embed', url: `https://mapple.uk/watch/tv/${tmdb}-${s}-${e}` },
-        { name: 'PrimeSrc', label: 'Backup HD', quality: 'HD', type: 'embed', url: `https://primesrc.me/embed/tv?tmdb=${tmdb}&season=${s}&episode=${e}` }
-      );
-    } else {
-      streams.push(
-        { name: 'VidFast HD', label: 'Fast Cloud', quality: '1080p', type: 'embed', url: `https://vidfast.pro/movie/${tmdb}?autoPlay=true` },
-        { name: 'VidLink Pro', label: 'Multi Audio', quality: '1080p', type: 'embed', url: `https://vidlink.pro/movie/${tmdb}?autoplay=true&title=true` },
-        { name: 'VidNest HD', label: 'Backup Server', quality: 'HD', type: 'embed', url: `https://vidnest.fun/movie/${tmdb}` },
-        { name: 'CinemaOS', label: 'Cloud Player', quality: 'HD', type: 'embed', url: `https://cinemaos.tech/player/${tmdb}` },
-        { name: 'Mapple TV', label: 'Stream Mirror', quality: 'HD', type: 'embed', url: `https://mapple.uk/watch/movie/${tmdb}` },
-        { name: 'PrimeSrc', label: 'Backup HD', quality: 'HD', type: 'embed', url: `https://primesrc.me/embed/movie?tmdb=${tmdb}` }
-      );
-    }
-  }
-  if (imdb) {
-    if (isSeries) {
-      streams.push({ name: 'VidSrc HD', label: 'Global Mirror', quality: 'HD', type: 'embed', url: `https://vidsrc-embed.su/embed/tv?imdb=${imdb}&season=${s}&episode=${e}` });
-    } else {
-      streams.push({ name: 'VidSrc HD', label: 'Global Mirror', quality: 'HD', type: 'embed', url: `https://vidsrc-embed.su/embed/movie?imdb=${imdb}` });
-    }
-  }
-  return streams;
+  return [];
 }
 
 const CURATED_MOVIEBOX_FALLBACK: MovieCatalogItem[] = [
@@ -698,22 +662,6 @@ export const serverlessMovieHouseEngine = {
     const translated = rawTitle ? await translateMovieQueryClientFallback(rawTitle) : '';
     const cleanTitle = cleanLookupPhrase(translated || rawTitle);
 
-    // 1. Primary Direct Stream: Browser-side Castle Cinema resolver (multi-language + subtitles + direct MP4/HLS)
-    if (cleanTitle.length >= 2) {
-      const castleBrowserRes = await resolveCastleCinemaInBrowser({
-        title: cleanTitle,
-        year: meta?.year,
-        region: meta?.region,
-        contentType: meta?.contentType,
-        season: meta?.season,
-        episode: meta?.episode,
-        lang: meta?.lang,
-      }).catch(() => null);
-      if (castleBrowserRes && castleBrowserRes.streams.length > 0) {
-        return castleBrowserRes;
-      }
-    }
-
     const collected: MovieServerStream[] = [];
     const seenUrls = new Set<string>();
     const pushUnique = (st: MovieServerStream) => {
@@ -744,20 +692,11 @@ export const serverlessMovieHouseEngine = {
       }
     }
 
-    if (embedUrl && !/youtube\.com|youtu\.be|youtube-nocookie\.com/i.test(embedUrl)) {
+    if (embedUrl && !/youtube\.com|youtu\.be|vidlink\.pro|vidsrc\./i.test(embedUrl)) {
       pushUnique({ name: `Server ${collected.length + 1}`, label: 'Cloud Mirror', quality: 'HD', type: 'embed', url: embedUrl });
     }
 
-    const imdbMatch = String(id || '').match(/tt\d{5,10}/i);
-    if (imdbMatch) {
-      const clientBackups = buildClientStreams({
-        imdbId: imdbMatch[0],
-        contentType: (meta?.contentType === 'series' || meta?.contentType === 'drama' || meta?.contentType === 'anime' ? meta.contentType : 'movie'),
-        seasonNumber: meta?.season,
-        episodeNumber: meta?.episode,
-      });
-      for (const cb of clientBackups) pushUnique(cb);
-    } else if (cleanTitle.length >= 2) {
+    if (cleanTitle.length >= 2) {
       const seasonHint = meta?.season && meta?.episode ? `${cleanTitle} S${meta.season} E${meta.episode}` : cleanTitle;
       const [archStreams, odyStreams, dmStreams] = await Promise.all([
         resolveBrowserArchiveMp4(cleanTitle),
@@ -770,14 +709,10 @@ export const serverlessMovieHouseEngine = {
     }
 
     if (collected.length === 0) return null;
-    const directFirst = collected.find((s) => s.type === 'direct' || s.type === 'hls');
+    const directFirst = collected.find((s) => s.type === 'direct');
     return {
-      hlsUrl: directFirst?.type === 'hls' ? directFirst.url : null,
-      videoUrl: directFirst?.type === 'direct' ? directFirst.url : null,
-      streams: collected.map((s, idx) => ({
-        ...s,
-        name: s.name || (idx === 0 && (s.type === 'direct' || s.type === 'hls') ? 'Direct HD' : `Server ${idx + 1}`),
-      })),
+      videoUrl: directFirst?.url || null,
+      streams: collected.map((s, idx) => ({ ...s, name: idx === 0 && s.type === 'direct' ? 'Direct HD' : `Server ${idx + 1}` })),
     };
   },
 

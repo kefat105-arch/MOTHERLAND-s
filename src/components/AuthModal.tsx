@@ -444,22 +444,9 @@ export const AuthModal: React.FC<AuthModalProps> = ({
         )}
 
         {authError && activeTab !== 'forgot' && (
-          <div className="mb-4 p-3 bg-[var(--danger-soft)] border border-[var(--danger)]/35 rounded-xl space-y-2 text-[var(--danger)] text-xs">
-            <div className="flex items-start gap-2">
-              <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-              <span>{authError}</span>
-            </div>
-            {/iframe|full tab|পপ-আপ|popup/i.test(authError) && typeof window !== 'undefined' && (
-              <a
-                href={window.location.href}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[var(--accent-primary)] text-[var(--accent-primary-contrast)] font-bold text-[11px] hover:opacity-90 transition-opacity"
-              >
-                <Globe className="w-3.5 h-3.5" />
-                <span>Open in Full Tab for Google Sign-In</span>
-              </a>
-            )}
+          <div className="mb-4 p-3 bg-[var(--danger-soft)] border border-[var(--danger)]/35 rounded-xl flex items-center gap-2 text-[var(--danger)] text-xs">
+            <AlertCircle className="w-4 h-4 shrink-0" />
+            <span>{authError}</span>
           </div>
         )}
 

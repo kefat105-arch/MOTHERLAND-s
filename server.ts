@@ -12902,28 +12902,6 @@ app.get('/api/movies/resolve-stream', ah(async (req: Request, res: Response) => 
   return res.json(resolved);
 }));
 
-app.post('/api/movies/sign-proxy', ah(async (req: Request, res: Response) => {
-  const rawItems: any[] = Array.isArray(req.body?.items) ? req.body.items : [];
-  const signedUrls: Record<string, string> = {};
-  for (const item of rawItems.slice(0, 40)) {
-    const key = String(item?.key || '').trim();
-    const rawUrl = String(item?.url || '').trim();
-    if (!key || !rawUrl) continue;
-    const parsed = isSafePublicHttpsUrl(rawUrl);
-    if (!parsed) continue;
-    signedUrls[key] = signMovieProxyUrl(parsed.toString(), {
-      seg: Boolean(item?.seg),
-      sub: Boolean(item?.sub),
-      audioIdx:
-        typeof item?.audioIdx === 'number' && Number.isFinite(item.audioIdx) && item.audioIdx >= 0
-          ? Math.floor(item.audioIdx)
-          : undefined,
-      audioLang: typeof item?.audioLang === 'string' ? item.audioLang : undefined,
-    });
-  }
-  return res.json({ signedUrls });
-}));
-
 app.get('/api/movies/hls-proxy', ah(async (req: Request, res: Response) => {
   const targetRaw = String(req.query.url || '').trim();
   const sig = String(req.query.sig || '').trim() || undefined;

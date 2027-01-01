@@ -208,17 +208,8 @@ async function establishMotherlandSessionFromFirebaseUser(
   return authRes.user;
 }
 
-function isInsideIframe(): boolean {
-  try {
-    return typeof window !== 'undefined' && window.self !== window.top;
-  } catch {
-    return true;
-  }
-}
-
 function formatFriendlyGoogleError(err: any): string {
   const code = String(err?.code || '');
-  const rawMsg = String(err?.message || '');
   if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
     return 'Google সাইন-ইন বাতিল করা হয়েছে। আবার চেষ্টা করুন।';
   }
@@ -226,28 +217,10 @@ function formatFriendlyGoogleError(err: any): string {
     const host = typeof window !== 'undefined' ? window.location.hostname : '';
     return `এই ডোমেইন (${host}) Firebase Authorized Domains-এ যুক্ত করা নেই।`;
   }
-  if (
-    code === 'auth/popup-blocked' ||
-    code === 'auth/operation-not-supported-in-this-environment' ||
-    code === 'auth/web-storage-unsupported' ||
-    rawMsg.includes('POPUP_IFRAME_BLOCKED')
-  ) {
-    return isInsideIframe()
-      ? 'প্রিভিউ ফ্রেম (iframe)-এর ভেতর ব্রাউজার Google পপ-আপ ব্লক করেছে। নিচের "Open in Full Tab" বাটনে ক্লিক করে নতুন ট্যাবে Google লগইন করুন।'
-      : 'ব্রাউজার Google পপ-আপ ব্লক করেছে। ব্রাউজারে পপ-আপ চালু করুন বা আবার চেষ্টা করুন।';
+  if (code === 'auth/popup-blocked') {
+    return 'ব্রাউজার পপ-আপ ব্লক করেছে। পপ-আপ চালু করুন বা আবার চেষ্টা করুন।';
   }
-  if (code === 'auth/internal-error') {
-    return isInsideIframe()
-      ? 'Google সাইন-ইন পপ-আপ খুলতে পারেনি (iframe বা থার্ড-পার্টি কুকি ব্লক)। নিচের "Open in Full Tab" দিয়ে নতুন ট্যাবে খুলুন।'
-      : 'Google সাইন-ইন সার্ভারে সাময়িক সমস্যা হয়েছে। একটু পর আবার চেষ্টা করুন।';
-  }
-  if (code === 'auth/operation-not-allowed') {
-    return 'Firebase প্রজেক্টে Google Sign-In চালু করা নেই।';
-  }
-  if (code === 'auth/network-request-failed') {
-    return 'নেটওয়ার্ক সংযোগ বিচ্ছিন্ন রয়েছে। ইন্টারনেট চেক করে আবার চেষ্টা করুন।';
-  }
-  return rawMsg || 'Google sign-in failed';
+  return String(err?.message || 'Google sign-in failed');
 }
 
 export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
@@ -258,8 +231,6 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const [firebaseError, setFirebaseError] = useState('');
 
   useEffect(() => {
-    void loadGoogleIdentityScript().catch(() => false);
-
     const unsub = onAuthStateChanged(auth, (user) => {
       setFirebaseUser(user);
       setIsAuthReady(true);
@@ -276,7 +247,7 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         ).catch(() => null);
         if (userProfile && typeof window !== 'undefined') {
           window.dispatchEvent(
-            new CustomEvent(FIREBASE_AUTH_SESSION_EVENT, { detail: { user: userProfile } })
+            new CustomEvent(FIREBASE_AUTH_SESSION_EVENT, { detail: userProfile })
           );
         }
       })
@@ -331,10 +302,7 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
       if (!isUserCancel) {
         // Fallback 1: Google Identity Services token -> Firebase credential OR Google userinfo session
-        const hasGisClient = Boolean(String((firebaseConfig as any)?.oAuthClientId || '').trim());
-        const gisAccessToken = hasGisClient
-          ? await requestGoogleAccessTokenViaGis().catch(() => null)
-          : null;
+        const gisAccessToken = await requestGoogleAccessTokenViaGis().catch(() => null);
         if (gisAccessToken) {
           try {
             const fbCred = GoogleAuthProvider.credential(null, gisAccessToken);
@@ -346,18 +314,14 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           }
         }
 
-        // Fallback 2: Top-level Firebase Redirect flow ONLY outside iframes
-        const blockedOrUnsupported =
+        // Fallback 2: Firebase Redirect flow when popup is blocked or unsupported
+        if (
           code === 'auth/popup-blocked' ||
           code === 'auth/operation-not-supported-in-this-environment' ||
-          code === 'auth/web-storage-unsupported' ||
-          code === 'auth/internal-error';
-        if (blockedOrUnsupported) {
-          if (!isInsideIframe()) {
-            await signInWithRedirect(auth, googleProvider);
-            return await new Promise<UserProfile>(() => {});
-          }
-          throw new Error('POPUP_IFRAME_BLOCKED');
+          code === 'auth/web-storage-unsupported'
+        ) {
+          await signInWithRedirect(auth, googleProvider);
+          throw new Error('Google লগইন পেজে নেওয়া হচ্ছে...');
         }
       }
 
@@ -389,24 +353,16 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           const isCancel =
             code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request';
           if (!isCancel) {
-            const hasGisClient = Boolean(String((firebaseConfig as any)?.oAuthClientId || '').trim());
-            const gisToken = hasGisClient
-              ? await requestGoogleAccessTokenViaGis().catch(() => null)
-              : null;
+            const gisToken = await requestGoogleAccessTokenViaGis().catch(() => null);
             if (gisToken) {
               const fbCred = GoogleAuthProvider.credential(null, gisToken);
               result = await signInWithCredential(auth, fbCred);
             } else if (
               code === 'auth/popup-blocked' ||
-              code === 'auth/operation-not-supported-in-this-environment' ||
-              code === 'auth/web-storage-unsupported' ||
-              code === 'auth/internal-error'
+              code === 'auth/operation-not-supported-in-this-environment'
             ) {
-              if (!isInsideIframe()) {
-                await signInWithRedirect(auth, googleProvider);
-                return await new Promise<FirebaseUser>(() => {});
-              }
-              throw new Error('POPUP_IFRAME_BLOCKED');
+              await signInWithRedirect(auth, googleProvider);
+              throw new Error('Google লগইন পেজে নেওয়া হচ্ছে...');
             }
           }
         }
