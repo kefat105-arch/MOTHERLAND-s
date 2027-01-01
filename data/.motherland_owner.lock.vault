@@ -2,10 +2,10 @@
   "format": "MOTHERLAND_LOCK_VAULT_V1",
   "alg": "aes-256-gcm",
   "kdf": "scrypt",
-  "salt": "b884df1ecfa8a31a24161a9c94b6a62e",
-  "iv": "199043fd142b6932a1f24d4b",
-  "authTag": "e9bc019d28928bcf819c978b9586b3db",
-  "ciphertext": "66368780811cf4121307762282256293be39802cc719ce6a27875a32320d88eb243aab6ce360a5220573f5623f5b7df9e9904b5235a4de8c7757fbc0daecada183",
+  "salt": "cd73047c8e1243b2c443783b68b6b269",
+  "iv": "0420c9d15f2461fc5dcf767c",
+  "authTag": "93c1163ef61cf6300d713da1a30f6a9d",
+  "ciphertext": "0db3c147f5515e3f9c72e99b47697dea6be226c88a61be865c4f40c7d57d8e0bd49f8abd09f090d97131eec16671a0022e5d3af8a199ef5846abc5bdadf4c7b43e",
   "secretCount": 0,
-  "updatedAt": "2026-12-25T18:05:08.668Z"
+  "updatedAt": "2027-01-01T11:56:05.354Z"
 }

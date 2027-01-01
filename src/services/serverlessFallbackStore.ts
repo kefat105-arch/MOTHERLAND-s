@@ -14,14 +14,21 @@ import type {
   ReactionType,
   SavedVideoItem,
   Story,
+  UserProfile,
   WatchHistoryRecord,
+  CallRecord,
 } from '../types';
 import type {
   CoinTransaction,
+  ExploreProfileSettings,
   GameCenterCatalogItem,
+  GameRoomFullState,
+  GameRoomSummary,
   GameTaskItem,
   RankingEntry,
   RecentlyPlayedEntry,
+  VoiceRoomFullState,
+  VoiceRoomSummary,
 } from '../types/gameCenter';
 
 export const DOMAIN_STORAGE_KEYS = {
@@ -32,6 +39,10 @@ export const DOMAIN_STORAGE_KEYS = {
   gameCenter: 'ml_domain_game_center_v1',
   localPosts: 'ml_domain_local_posts_v1',
   localStories: 'ml_domain_local_stories_v1',
+  movieInteractions: 'ml_domain_movie_interactions_v1',
+  localCalls: 'ml_domain_local_calls_v1',
+  localRooms: 'ml_domain_local_rooms_v1',
+  exploreProfile: 'ml_domain_explore_profile_v1',
 } as const;
 
 const memoryStorageFallback = new Map<string, string>();
@@ -995,3 +1006,395 @@ export function markLocalStoryViewed(storyId: string): { success: boolean } {
   }
   return { success: true };
 }
+
+// ============================================================================
+// 8. MOVIE HOUSE SOCIAL INTERACTIONS (ml_domain_movie_interactions_v1)
+// ============================================================================
+
+interface LocalMovieSocialEntry {
+  likes: number;
+  reaction: ReactionType | null;
+  isLiked: boolean;
+  isSaved: boolean;
+  comments: PostComment[];
+}
+
+type LocalMovieSocialMap = Record<string, LocalMovieSocialEntry>;
+
+function getMovieSocialMap(): LocalMovieSocialMap {
+  return readDomainJson<LocalMovieSocialMap>(DOMAIN_STORAGE_KEYS.movieInteractions, {});
+}
+
+function ensureMovieSocialEntry(map: LocalMovieSocialMap, movieId: string): LocalMovieSocialEntry {
+  if (!map[movieId]) {
+    map[movieId] = { likes: 0, reaction: null, isLiked: false, isSaved: false, comments: [] };
+  }
+  return map[movieId];
+}
+
+export function getLocalMovieInteractions(movieId: string): {
+  likes: number;
+  reaction: ReactionType | null;
+  isLiked: boolean;
+  isSaved: boolean;
+  commentsCount: number;
+  comments: PostComment[];
+} {
+  const map = getMovieSocialMap();
+  const entry = map[movieId] || { likes: 0, reaction: null, isLiked: false, isSaved: false, comments: [] };
+  return {
+    likes: entry.likes,
+    reaction: entry.reaction,
+    isLiked: entry.isLiked,
+    isSaved: entry.isSaved,
+    commentsCount: entry.comments.length,
+    comments: entry.comments,
+  };
+}
+
+export function reactToLocalMovie(
+  movieId: string,
+  reaction: ReactionType = 'like'
+): { likes: number; isLiked: boolean; reaction: ReactionType | null } {
+  const map = getMovieSocialMap();
+  const entry = ensureMovieSocialEntry(map, movieId);
+  if (entry.isLiked && entry.reaction === reaction) {
+    entry.isLiked = false;
+    entry.reaction = null;
+    entry.likes = Math.max(0, entry.likes - 1);
+  } else {
+    if (!entry.isLiked) entry.likes += 1;
+    entry.isLiked = true;
+    entry.reaction = reaction;
+  }
+  writeDomainJson(DOMAIN_STORAGE_KEYS.movieInteractions, map);
+  return { likes: entry.likes, isLiked: entry.isLiked, reaction: entry.reaction };
+}
+
+export function toggleSaveLocalMovie(movieId: string): { isSaved: boolean } {
+  const map = getMovieSocialMap();
+  const entry = ensureMovieSocialEntry(map, movieId);
+  entry.isSaved = !entry.isSaved;
+  writeDomainJson(DOMAIN_STORAGE_KEYS.movieInteractions, map);
+  return { isSaved: entry.isSaved };
+}
+
+export function addLocalMovieComment(
+  movieId: string,
+  text: string,
+  user: UserProfile | null,
+  parentId?: string
+): { comment: PostComment; totalComments: number } {
+  const map = getMovieSocialMap();
+  const entry = ensureMovieSocialEntry(map, movieId);
+  const newComment: PostComment = {
+    id: `mcmt_local_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    postId: `movie_${movieId}`,
+    userId: user?.id || 'local_guest',
+    userDisplayName: user?.displayName || 'Guest Member',
+    userUsername: user?.username || 'guest',
+    userAvatar: user?.avatar || '',
+    text: String(text || '').trim().slice(0, 600),
+    createdAt: new Date().toISOString(),
+    likesCount: 0,
+    isLiked: false,
+    parentId,
+    replies: [],
+  };
+  if (parentId) {
+    entry.comments = entry.comments.map((c) =>
+      c.id === parentId ? { ...c, replies: [...(c.replies || []), newComment] } : c
+    );
+  } else {
+    entry.comments = [newComment, ...entry.comments].slice(0, 120);
+  }
+  writeDomainJson(DOMAIN_STORAGE_KEYS.movieInteractions, map);
+  return { comment: newComment, totalComments: entry.comments.length };
+}
+
+export function likeLocalMovieComment(
+  movieId: string,
+  commentId: string
+): { isLiked: boolean; likesCount: number; comment: PostComment } {
+  const map = getMovieSocialMap();
+  const entry = ensureMovieSocialEntry(map, movieId);
+  let found: PostComment | undefined;
+  entry.comments = entry.comments.map((c) => {
+    if (c.id === commentId) {
+      const nextLiked = !c.isLiked;
+      found = { ...c, isLiked: nextLiked, likesCount: Math.max(0, (c.likesCount || 0) + (nextLiked ? 1 : -1)) };
+      return found;
+    }
+    return c;
+  });
+  writeDomainJson(DOMAIN_STORAGE_KEYS.movieInteractions, map);
+  return {
+    isLiked: found?.isLiked || false,
+    likesCount: found?.likesCount || 0,
+    comment: found || {
+      id: commentId,
+      postId: `movie_${movieId}`,
+      userId: 'local_guest',
+      userDisplayName: 'Member',
+      userUsername: 'member',
+      userAvatar: '',
+      text: '',
+      createdAt: new Date().toISOString(),
+      likesCount: 0,
+      isLiked: false,
+      replies: [],
+    },
+  };
+}
+
+export function deleteLocalMovieComment(
+  movieId: string,
+  commentId: string
+): { success: boolean; totalComments: number } {
+  const map = getMovieSocialMap();
+  const entry = ensureMovieSocialEntry(map, movieId);
+  entry.comments = entry.comments.filter((c) => c.id !== commentId);
+  writeDomainJson(DOMAIN_STORAGE_KEYS.movieInteractions, map);
+  return { success: true, totalComments: entry.comments.length };
+}
+
+// ============================================================================
+// 9. LOCAL CALL LOGS, VOICE/GAME ROOMS & EXPLORE PROFILE
+// ============================================================================
+
+export function getLocalCalls(): { calls: CallRecord[] } {
+  return { calls: readDomainJson<CallRecord[]>(DOMAIN_STORAGE_KEYS.localCalls, []) };
+}
+
+export function logLocalCall(payload: {
+  calleeId: string;
+  callType: 'audio' | 'video';
+  status?: CallRecord['status'];
+  durationSeconds?: number;
+  conversationId?: string;
+}): { call: CallRecord } {
+  const calls = readDomainJson<CallRecord[]>(DOMAIN_STORAGE_KEYS.localCalls, []);
+  const call: CallRecord = {
+    id: `call_local_${Date.now()}`,
+    conversationId: payload.conversationId || `conv_local_${payload.calleeId}`,
+    callerId: 'me',
+    callerName: 'Me',
+    callerAvatar: '',
+    calleeIds: [payload.calleeId],
+    calleeName: 'Member',
+    calleeAvatar: '',
+    callType: payload.callType,
+    isGroupCall: false,
+    status: payload.status || 'ended',
+    durationSeconds: payload.durationSeconds || 0,
+    createdAt: new Date().toISOString(),
+  };
+  writeDomainJson(DOMAIN_STORAGE_KEYS.localCalls, [call, ...calls].slice(0, 50));
+  return { call };
+}
+
+interface LocalRoomsStore {
+  gameRooms: GameRoomFullState[];
+  voiceRooms: VoiceRoomFullState[];
+}
+
+function readLocalRoomsStore(): LocalRoomsStore {
+  return readDomainJson<LocalRoomsStore>(DOMAIN_STORAGE_KEYS.localRooms, {
+    gameRooms: [],
+    voiceRooms: [],
+  });
+}
+
+export function getLocalGameRoomsSummary(): { rooms: GameRoomSummary[] } {
+  const store = readLocalRoomsStore();
+  return {
+    rooms: store.gameRooms.map((r) => ({
+      roomId: r.roomId,
+      roomCode: r.roomCode,
+      gameId: r.gameId,
+      title: r.title,
+      mode: r.mode,
+      hostId: r.hostId,
+      hostName: r.players[0]?.displayName || 'Player',
+      isPrivate: r.isPrivate,
+      hasPassword: r.hasPassword,
+      maxPlayers: r.maxPlayers,
+      playerCount: r.players.length,
+      status: r.status,
+      createdAt: new Date().toISOString(),
+      playersPreview: r.players.slice(0, 3).map((p) => ({
+        userId: p.userId,
+        displayName: p.displayName,
+        avatar: p.avatar,
+      })),
+    })),
+  };
+}
+
+export function createLocalGameRoom(
+  payload: { gameId: string; title?: string; mode?: string; isPrivate?: boolean; password?: string; maxPlayers?: number },
+  user: UserProfile | null
+): { room: GameRoomFullState } {
+  const store = readLocalRoomsStore();
+  const code = `ML-${Math.floor(100000 + Math.random() * 900000)}`;
+  const room: GameRoomFullState = {
+    roomId: `gr_local_${Date.now()}`,
+    roomCode: code,
+    gameId: payload.gameId,
+    title: payload.title || `${payload.gameId} Solo/Local Arena`,
+    mode: payload.mode || 'solo',
+    hostId: user?.id || 'local_player',
+    isPrivate: Boolean(payload.isPrivate),
+    hasPassword: Boolean(payload.password),
+    maxPlayers: payload.maxPlayers || 4,
+    status: 'waiting',
+    players: [
+      {
+        userId: user?.id || 'local_player',
+        displayName: user?.displayName || 'MOTHERLAND Player',
+        username: user?.username || 'player',
+        avatar: user?.avatar || '',
+        seatIndex: 0,
+        isHost: true,
+        isReady: true,
+        isConnected: true,
+        score: 0,
+      },
+    ],
+    chat: [],
+    phase: 'lobby',
+    phaseEndsAt: null,
+    serverTime: Date.now(),
+    round: 1,
+    winnerIds: [],
+    publicGameState: {},
+    privateGameState: null,
+  };
+  store.gameRooms = [room, ...store.gameRooms].slice(0, 20);
+  writeDomainJson(DOMAIN_STORAGE_KEYS.localRooms, store);
+  return { room };
+}
+
+export function joinLocalGameRoom(
+  payload: { roomId?: string; roomCode?: string },
+  user: UserProfile | null
+): { room: GameRoomFullState } {
+  const store = readLocalRoomsStore();
+  const existing = store.gameRooms.find(
+    (r) => (payload.roomId && r.roomId === payload.roomId) || (payload.roomCode && r.roomCode === payload.roomCode)
+  );
+  if (existing) return { room: existing };
+  return createLocalGameRoom({ gameId: 'ludo', title: payload.roomCode || 'Offline Practice Room' }, user);
+}
+
+export function getLocalVoiceRoomsSummary(): { rooms: VoiceRoomSummary[] } {
+  const store = readLocalRoomsStore();
+  return {
+    rooms: store.voiceRooms.map((r) => ({
+      roomId: r.roomId,
+      roomCode: r.roomCode,
+      title: r.title,
+      topic: r.topic,
+      coverTheme: r.coverTheme,
+      ownerId: r.ownerId,
+      ownerName: r.ownerName,
+      ownerAvatar: r.ownerAvatar,
+      isPrivate: r.isPrivate,
+      hasPassword: r.hasPassword,
+      locked: r.locked,
+      participantCount: r.participantCount,
+      speakerCount: r.speakerCount,
+      maxSpeakers: r.maxSpeakers,
+      createdAt: r.createdAt,
+    })),
+  };
+}
+
+export function createLocalVoiceRoom(
+  payload: { title: string; topic?: string; coverTheme?: VoiceRoomSummary['coverTheme']; isPrivate?: boolean; password?: string },
+  user: UserProfile | null
+): { room: VoiceRoomFullState } {
+  const store = readLocalRoomsStore();
+  const room: VoiceRoomFullState = {
+    roomId: `vr_local_${Date.now()}`,
+    roomCode: `VR-${Math.floor(100000 + Math.random() * 900000)}`,
+    title: payload.title,
+    topic: payload.topic || 'Squad Chat',
+    coverTheme: payload.coverTheme || 'midnight',
+    ownerId: user?.id || 'local_player',
+    ownerName: user?.displayName || 'MOTHERLAND Player',
+    ownerAvatar: user?.avatar || '',
+    isPrivate: Boolean(payload.isPrivate),
+    hasPassword: Boolean(payload.password),
+    locked: false,
+    participantCount: 1,
+    speakerCount: 1,
+    maxSpeakers: 8,
+    createdAt: new Date().toISOString(),
+    seats: Array.from({ length: 8 }, (_, idx) => ({
+      seatIndex: idx,
+      userId: idx === 0 ? user?.id || 'local_player' : null,
+      displayName: idx === 0 ? user?.displayName || 'MOTHERLAND Player' : undefined,
+      username: idx === 0 ? user?.username || 'player' : undefined,
+      avatar: idx === 0 ? user?.avatar || '' : undefined,
+      isHost: idx === 0,
+      isMuted: false,
+      isSpeaking: false,
+      isLocked: false,
+    })),
+    participants: [
+      {
+        userId: user?.id || 'local_player',
+        displayName: user?.displayName || 'MOTHERLAND Player',
+        username: user?.username || 'player',
+        avatar: user?.avatar || '',
+        isHost: true,
+        seatIndex: 0,
+        isMuted: false,
+        isSpeaking: false,
+        requestedSeat: false,
+      },
+    ],
+    speakerRequests: [],
+    messages: [],
+  };
+  store.voiceRooms = [room, ...store.voiceRooms].slice(0, 15);
+  writeDomainJson(DOMAIN_STORAGE_KEYS.localRooms, store);
+  return { room };
+}
+
+export function joinLocalVoiceRoom(
+  payload: { roomId?: string; roomCode?: string },
+  user: UserProfile | null
+): { room: VoiceRoomFullState } {
+  const store = readLocalRoomsStore();
+  const existing = store.voiceRooms.find(
+    (r) => (payload.roomId && r.roomId === payload.roomId) || (payload.roomCode && r.roomCode === payload.roomCode)
+  );
+  if (existing) return { room: existing };
+  return createLocalVoiceRoom({ title: payload.roomCode || 'Squad Voice Room' }, user);
+}
+
+export function getLocalExploreProfile(): { profile: ExploreProfileSettings } {
+  return {
+    profile: readDomainJson<ExploreProfileSettings>(DOMAIN_STORAGE_KEYS.exploreProfile, {
+      gender: 'prefer_not',
+      ageRange: 'hidden',
+      showAgeRange: false,
+      bio: 'Ready to play on MOTHERLAND!',
+      gpsEnabled: false,
+      coarseArea: '',
+      availableToPlay: true,
+    }),
+  };
+}
+
+export function updateLocalExploreProfile(
+  updates: Partial<ExploreProfileSettings>
+): { profile: ExploreProfileSettings } {
+  const current = getLocalExploreProfile().profile;
+  const next = { ...current, ...updates };
+  writeDomainJson(DOMAIN_STORAGE_KEYS.exploreProfile, next);
+  return { profile: next };
+}
+

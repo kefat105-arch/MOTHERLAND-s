@@ -42,6 +42,8 @@ import {
   fetchFirestoreMovieState,
   toggleFirestoreMovieLike,
 } from '../../services/firebase/firebaseMoviesService';
+import { serverlessMovieHouseEngine } from '../../services/movies/serverlessMovieHouseEngine';
+import { resolveCastleCinemaInBrowser } from '../../services/movies/castleClientResolver';
 import {
   hasExplicitMenuLanguagePreference,
   queueTranslation,
@@ -646,7 +648,70 @@ export const MoviesAppView: React.FC<MoviesAppViewProps> = ({
       if (needsResolve) {
         setIsResolvingStream(true);
         const lookupTitle = options?.seriesTitle || movie.title;
-        void api
+        const applyResolvedPayload = (effective: any) => {
+          if (theaterSessionRef.current !== sessionId || !effective) return;
+          if (effective.storyboard && Array.isArray(effective.storyboard.urls)) {
+            setResolvedStoryboard(effective.storyboard);
+          }
+          if (Array.isArray(effective.streams) && effective.streams.length > 0) {
+            const directOnly = effective.streams.filter(
+              (s: MovieServerStream) => s.type === 'hls' || s.type === 'direct'
+            );
+            const embedOnly = effective.streams.filter(
+              (s: MovieServerStream) => s.type !== 'hls' && s.type !== 'direct'
+            );
+            const ordered = [...directOnly, ...embedOnly];
+            setResolvedStreams((prev) => {
+              const combined = [...ordered];
+              const seen = new Set(combined.map((x) => x.url));
+              for (const p of prev) {
+                if (p.url && !seen.has(p.url)) {
+                  seen.add(p.url);
+                  combined.push(p);
+                }
+              }
+              const dirs = combined.filter((x) => x.type === 'hls' || x.type === 'direct');
+              const embs = combined.filter((x) => x.type !== 'hls' && x.type !== 'direct');
+              return [...dirs, ...embs];
+            });
+            const preferredLang =
+              options?.lang || effective.availableLanguages?.[0]?.label || ordered[0]?.label;
+            const bestIdx = pickPreferredStreamIdx(ordered, preferredLang, '720p');
+            setSelectedServerIdx(bestIdx);
+            if (ordered[bestIdx]?.label) {
+              setActiveLanguageLabel(ordered[bestIdx].label);
+            }
+          }
+          if (Array.isArray(effective.subtitles) && effective.subtitles.length > 0) {
+            setResolvedSubtitles(effective.subtitles);
+          }
+          if (Array.isArray(effective.availableLanguages) && effective.availableLanguages.length > 0) {
+            setResolvedLanguages(effective.availableLanguages);
+            if (!options?.lang && !effective.streams?.length) {
+              setActiveLanguageLabel(effective.availableLanguages[0]?.label || '');
+            }
+          }
+          if (effective.hlsUrl) {
+            setResolvedHlsUrl(effective.hlsUrl);
+          } else if (effective.videoUrl) {
+            setResolvedVideoUrl(effective.videoUrl);
+          }
+        };
+
+        const browserCastlePromise =
+          movie.source === 'cinema'
+            ? resolveCastleCinemaInBrowser({
+                title: lookupTitle,
+                year: movie.year,
+                region: movie.region,
+                contentType: movie.contentType,
+                season: movie.seasonNumber,
+                episode: movie.episodeNumber,
+                lang: options?.lang,
+              }).catch(() => null)
+            : Promise.resolve(null);
+
+        const serverResolvePromise = api
           .resolveMovieStream(movie.source, movie.id, movie.embedUrl, {
             title: lookupTitle,
             year: movie.year,
@@ -656,34 +721,63 @@ export const MoviesAppView: React.FC<MoviesAppViewProps> = ({
             episode: movie.episodeNumber,
             lang: options?.lang,
           })
-          .then((stream) => {
-            if (theaterSessionRef.current !== sessionId || !stream) return;
-            if (stream.storyboard && Array.isArray(stream.storyboard.urls)) {
-              setResolvedStoryboard(stream.storyboard);
+          .catch(() => null);
+
+        // Apply browser Castle immediately as soon as it resolves (user IP bypasses server blacklist)
+        void browserCastlePromise.then((castleRes) => {
+          if (castleRes && castleRes.streams.length > 0) {
+            applyResolvedPayload(castleRes);
+          }
+        });
+
+        void Promise.all([browserCastlePromise, serverResolvePromise])
+          .then(async ([castleRes, serverRes]) => {
+            if (theaterSessionRef.current !== sessionId) return;
+            const castleHasDirect = Boolean(
+              castleRes?.streams?.some((s) => s.type === 'hls' || s.type === 'direct')
+            );
+            const serverHasDirect = Boolean(
+              serverRes?.hlsUrl ||
+                serverRes?.videoUrl ||
+                serverRes?.streams?.some((s) => s.type === 'hls' || s.type === 'direct')
+            );
+
+            if (serverRes && !castleHasDirect) {
+              applyResolvedPayload(serverRes);
+            } else if (serverRes && serverHasDirect && !castleHasDirect) {
+              applyResolvedPayload(serverRes);
+            } else if (serverRes?.streams?.length) {
+              // Merge server backup embeds/streams behind browser Castle direct streams
+              setResolvedStreams((prev) => {
+                const seen = new Set(prev.map((x) => x.url));
+                const next = [...prev];
+                for (const s of serverRes.streams || []) {
+                  if (s.url && !seen.has(s.url)) {
+                    seen.add(s.url);
+                    next.push(s);
+                  }
+                }
+                const dirs = next.filter((x) => x.type === 'hls' || x.type === 'direct');
+                const embs = next.filter((x) => x.type !== 'hls' && x.type !== 'direct');
+                return [...dirs, ...embs];
+              });
             }
-            if (Array.isArray(stream.streams) && stream.streams.length > 0) {
-              setResolvedStreams(stream.streams);
-              const preferredLang =
-                options?.lang || stream.availableLanguages?.[0]?.label || stream.streams[0]?.label;
-              const bestIdx = pickPreferredStreamIdx(stream.streams, preferredLang, '720p');
-              setSelectedServerIdx(bestIdx);
-              if (stream.streams[bestIdx]?.label) {
-                setActiveLanguageLabel(stream.streams[bestIdx].label);
+
+            if (!castleHasDirect && !serverHasDirect && !serverRes?.streams?.length) {
+              const clientBackup = await serverlessMovieHouseEngine
+                .resolveClientBackupStreams(movie.source, movie.id, movie.embedUrl, {
+                  title: lookupTitle,
+                  year: movie.year,
+                  region: movie.region,
+                  contentType: movie.contentType,
+                  season: movie.seasonNumber,
+                  episode: movie.episodeNumber,
+                  lang: options?.lang,
+                })
+                .catch(() => null);
+              if (clientBackup) {
+                applyResolvedPayload(clientBackup);
               }
-            }
-            if (Array.isArray(stream.subtitles) && stream.subtitles.length > 0) {
-              setResolvedSubtitles(stream.subtitles);
-            }
-            if (Array.isArray(stream.availableLanguages) && stream.availableLanguages.length > 0) {
-              setResolvedLanguages(stream.availableLanguages);
-              if (!options?.lang && !stream.streams?.length) {
-                setActiveLanguageLabel(stream.availableLanguages[0]?.label || '');
-              }
-            }
-            if (stream.hlsUrl) {
-              setResolvedHlsUrl(stream.hlsUrl);
-            } else if (stream.videoUrl) {
-              setResolvedVideoUrl(stream.videoUrl);
             }
           })
           .finally(() => {
@@ -745,7 +839,7 @@ export const MoviesAppView: React.FC<MoviesAppViewProps> = ({
     [loadMovieSocialState, watchProgressMap]
   );
 
-  // Build available playback servers (Strictly zero YouTube / zero sandboxed iframe)
+  // Build available playback servers (Strictly zero YouTube; Direct HLS/MP4 prioritized first)
   const activeMetaMovie = detailData.movie || playingMovie;
   const availableStreams = useMemo<MovieServerStream[]>(() => {
     if (!playingMovie) return [];
@@ -759,16 +853,7 @@ export const MoviesAppView: React.FC<MoviesAppViewProps> = ({
       if (
         lower.includes('youtube.com') ||
         lower.includes('youtu.be') ||
-        lower.includes('youtube-nocookie.com') ||
-        lower.includes('vidlink.pro') ||
-        lower.includes('vidsrc.') ||
-        lower.includes('autoembed.me') ||
-        lower.includes('cinemaos.tech') ||
-        lower.includes('mapple.uk') ||
-        lower.includes('vidnest.fun') ||
-        lower.includes('vidfast.pro') ||
-        lower.includes('nontongo.win') ||
-        lower.includes('gdriveplayer.')
+        lower.includes('youtube-nocookie.com')
       ) {
         return;
       }
@@ -829,7 +914,9 @@ export const MoviesAppView: React.FC<MoviesAppViewProps> = ({
       }
     }
 
-    return list;
+    const directs = list.filter((s) => s.type === 'hls' || s.type === 'direct');
+    const embeds = list.filter((s) => s.type !== 'hls' && s.type !== 'direct');
+    return [...directs, ...embeds];
   }, [playingMovie, activeMetaMovie, resolvedHlsUrl, resolvedVideoUrl, resolvedStreams]);
 
   const activeServer = availableStreams[selectedServerIdx] || availableStreams[0] || null;
@@ -899,11 +986,8 @@ export const MoviesAppView: React.FC<MoviesAppViewProps> = ({
       const sessionId = theaterSessionRef.current;
       setIsResolvingStream(true);
       try {
-        const res = await api.resolveMovieStream(
-          playingMovie.source,
-          playingMovie.id,
-          playingMovie.embedUrl,
-          {
+        let res = await api
+          .resolveMovieStream(playingMovie.source, playingMovie.id, playingMovie.embedUrl, {
             title: playingMovie.title,
             year: playingMovie.year,
             region: playingMovie.region,
@@ -911,8 +995,25 @@ export const MoviesAppView: React.FC<MoviesAppViewProps> = ({
             season: playingMovie.seasonNumber,
             episode: playingMovie.episodeNumber,
             lang: langParam,
-          }
+          })
+          .catch(() => null);
+        const hasDirect = Boolean(
+          res?.streams?.some((s) => s.type === 'hls' || s.type === 'direct')
         );
+        if (!hasDirect && playingMovie.source === 'cinema') {
+          const browserRes = await resolveCastleCinemaInBrowser({
+            title: playingMovie.title,
+            year: playingMovie.year,
+            region: playingMovie.region,
+            contentType: playingMovie.contentType,
+            season: playingMovie.seasonNumber,
+            episode: playingMovie.episodeNumber,
+            lang: langParam,
+          }).catch(() => null);
+          if (browserRes && browserRes.streams.length > 0) {
+            res = browserRes;
+          }
+        }
         if (theaterSessionRef.current !== sessionId || !res) return;
         setResumeAtSeconds(playbackPosRef.current || currentPos);
         if (res.storyboard && Array.isArray(res.storyboard.urls)) {
@@ -1610,6 +1711,13 @@ export const MoviesAppView: React.FC<MoviesAppViewProps> = ({
                           allow="autoplay; fullscreen; picture-in-picture; encrypted-media"
                           allowFullScreen
                           referrerPolicy="no-referrer"
+                          sandbox={
+                            /vidlink\.pro|vidfast\.pro|vidnest\.fun|cinemaos\.tech|mapple\.uk|primesrc\.me|vidsrc|vidrock\./i.test(
+                              activeServer.url
+                            )
+                              ? 'allow-scripts allow-same-origin allow-forms allow-presentation'
+                              : undefined
+                          }
                         />
                         <button
                           type="button"

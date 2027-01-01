@@ -43,6 +43,7 @@ import { RotatedLandscapeKeyboard } from './RotatedLandscapeKeyboard';
 import { SmartBoardGoogleDisplay } from './SmartBoardGoogleDisplay';
 import { SmartBoardYouTubeDisplay } from './SmartBoardYouTubeDisplay';
 import { SmartBoardMapDisplay } from './SmartBoardMapDisplay';
+import { serverlessBrowserEngine } from '../../services/browser/serverlessBrowserEngine';
 import { SmartBoardImageDisplay } from './SmartBoardImageDisplay';
 import {
   ensureOneTimeMicrophone,
@@ -395,13 +396,52 @@ export const MadamSmartClassWorkspace: React.FC<MadamSmartClassWorkspaceProps> =
       return;
     }
 
-    // Fallback HTTP route if Live WS unavailable
+    // Fallback HTTP route if Live WS unavailable + browser-direct knowledge fallback if server offline
+    const applyOfflineTeacherReply = async (queryText: string) => {
+      try {
+        const hits = await serverlessBrowserEngine.searchWebServerless(queryText);
+        const top = hits[0];
+        const spokenReplyBn = top?.snippet
+          ? `${top.title}: ${top.snippet.slice(0, 260)}`
+          : `তুমি জানতে চেয়েছ "${queryText}" — এখন সরাসরি অফলাইন ক্লাস মোডে মূল বিষয়টি বোর্ডে দেখানো হলো।`;
+        sceneRef.current?.getSmartBoard().applyBoardCommand({
+          action: 'replace',
+          title: top?.title || queryText,
+          steps: hits
+            .slice(0, 4)
+            .filter((h) => Boolean(h.snippet || h.title))
+            .map((h) => ({ type: 'bullet' as const, text: `${h.title}: ${h.snippet}` })),
+        });
+        appendTranscript('madam', spokenReplyBn);
+        setLiveCaption(spokenReplyBn);
+        if (clientRef.current) {
+          void clientRef.current.speakViaTtsOrSynth(spokenReplyBn);
+        } else if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+          try {
+            window.speechSynthesis.cancel();
+            const utter = new SpeechSynthesisUtterance(spokenReplyBn);
+            utter.lang = 'bn-BD';
+            window.speechSynthesis.speak(utter);
+          } catch {
+            // ignore TTS error
+          }
+        }
+      } catch {
+        // ignore
+      }
+    };
+
     try {
       const res = await fetch('/api/teacher/ask', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ prompt: clean, personaId, classLevel, subject, strictMode }),
       });
+      const ct = (res.headers.get('content-type') || '').toLowerCase();
+      if (!res.ok || !ct.includes('application/json')) {
+        await applyOfflineTeacherReply(clean);
+        return;
+      }
       const data = await res.json();
       if (data?.board) {
         sceneRef.current?.getSmartBoard().applyBoardCommand({ action: 'replace', ...data.board });
@@ -410,8 +450,12 @@ export const MadamSmartClassWorkspace: React.FC<MadamSmartClassWorkspaceProps> =
         appendTranscript('madam', data.spokenReplyBn);
         setLiveCaption(data.spokenReplyBn);
         void clientRef.current?.speakViaTtsOrSynth(data.spokenReplyBn);
+      } else {
+        await applyOfflineTeacherReply(clean);
       }
-    } catch {}
+    } catch {
+      await applyOfflineTeacherReply(clean);
+    }
   };
 
   const handleUploadProblemImage = (file: File) => {
@@ -424,26 +468,39 @@ export const MadamSmartClassWorkspace: React.FC<MadamSmartClassWorkspaceProps> =
         clientRef.current.sendImageProblem(dataUrl, file.type || 'image/jpeg');
       } else {
         void (async () => {
-          const res = await fetch('/api/teacher/ask', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              imageBase64: dataUrl,
-              mimeType: file.type || 'image/jpeg',
-              personaId,
-              classLevel,
-              subject,
-              strictMode,
-            }),
-          });
-          const data = await res.json();
-          if (data?.board) {
-            sceneRef.current?.getSmartBoard().applyBoardCommand({ action: 'replace', ...data.board });
-          }
-          if (data?.spokenReplyBn) {
-            appendTranscript('madam', data.spokenReplyBn);
-            setLiveCaption(data.spokenReplyBn);
-            void clientRef.current?.speakViaTtsOrSynth(data.spokenReplyBn);
+          try {
+            const res = await fetch('/api/teacher/ask', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                imageBase64: dataUrl,
+                mimeType: file.type || 'image/jpeg',
+                personaId,
+                classLevel,
+                subject,
+                strictMode,
+              }),
+            });
+            const ct = (res.headers.get('content-type') || '').toLowerCase();
+            if (!res.ok || !ct.includes('application/json')) {
+              const fallbackMsg = `ছবিটি পাওয়া গেছে (${file.name})। এই প্রশ্নটি টেক্সট করে লিখে দিলে আমি এখনই ধাপে ধাপে বুঝিয়ে দেবো।`;
+              appendTranscript('madam', fallbackMsg);
+              setLiveCaption(fallbackMsg);
+              return;
+            }
+            const data = await res.json();
+            if (data?.board) {
+              sceneRef.current?.getSmartBoard().applyBoardCommand({ action: 'replace', ...data.board });
+            }
+            if (data?.spokenReplyBn) {
+              appendTranscript('madam', data.spokenReplyBn);
+              setLiveCaption(data.spokenReplyBn);
+              void clientRef.current?.speakViaTtsOrSynth(data.spokenReplyBn);
+            }
+          } catch {
+            const fallbackMsg = `ছবিটি পাওয়া গেছে (${file.name})। প্রশ্নটি লিখে পাঠাও, আমি বুঝিয়ে দিচ্ছি।`;
+            appendTranscript('madam', fallbackMsg);
+            setLiveCaption(fallbackMsg);
           }
         })();
       }
